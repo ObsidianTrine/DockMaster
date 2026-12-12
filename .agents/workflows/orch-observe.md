@@ -4,7 +4,7 @@
 
 ## stats 与 follow（引水传令）
 
-- `stats --days 7 [--json] [--cost]`：每卡 wall/turns/调试与审查迭代/重试/watchdog suspect/follow-up/token 峰值（budget_snapshot 口径）+ 各状态卡数与合并率汇总；`--cost` 加燃油账（网关实测 token × 价目 = USD，一次日志扫描 + 一次价目请求服务全部任务，可测任务数与不可测原因如实标注）。JSON 形态：顶层 `summary` 嵌套对象 + `rows`。跨引擎精确对账用 reconcile。汇总含**安全晴雨表**（`summary.near_miss`，人类输出「安全晴雨表」行）：watchdog suspect / 瞬时重试 / 偏航报警（`xte_alarm`，确定性规则只留痕）/ 事故调查包（`incident.md`，VDR 终态自动归档）四类近乎事故计数——险情比事故多，先看晴雨表再定流程调优。
+- `stats --days 7 [--json] [--cost]`：每卡 wall/turns/调试与审查迭代/重试/watchdog suspect/follow-up/合并冲突与回炉/token 峰值（budget_snapshot 口径）+ 整合验证形态（免验证落钩 / 批验 / 全量与整合锁等待）+ 各状态卡数与合并率汇总；`--cost` 加燃油账（网关实测 token × 价目 = USD，一次日志扫描 + 一次价目请求服务全部任务，可测任务数与不可测原因如实标注）。JSON 形态：顶层 `summary` 嵌套对象 + `rows`。跨引擎精确对账用 reconcile。汇总含**安全晴雨表**（`summary.near_miss`，人类输出「安全晴雨表」行）：watchdog suspect / 瞬时重试 / 偏航报警（`xte_alarm`，确定性规则只留痕）/ 事故调查包（`incident.md`，VDR 终态自动归档）四类近乎事故计数——险情比事故多，先看晴雨表再定流程调优。
 - `follow <task-id> "<补充指令>"`：给 running/ 的卡递话，写 `logs/<id>/inbox.md` + `follow_up` 事件，在下一次会话边界（调试返工/审查返工/resume/新 spawn）注入 prompt 尾部（20 条/4000 字符截断，前缀缓存友好）。只对 running 卡开放；awaiting-human 用 `retry --note`，pending 直接改卡文件。`status <task-id>` 会显示待送达条数。
 
 ## metrics（船队绩效办公室：账本 / 漏斗 / 实验 / 制度台账）

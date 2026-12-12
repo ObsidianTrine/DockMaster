@@ -27,7 +27,7 @@ node .agents/scripts/orchestrator.mjs drafts list           # 待审提案箱（
 node .agents/scripts/orchestrator.mjs drafts show <id>      # 看 5-8 行计划摘要
 node .agents/scripts/orchestrator.mjs submit <task-id>      # 提交 Planner 草稿；submit <卡文件路径> = 专家导入
 node .agents/scripts/orchestrator.mjs run <task-id> --worker-backend <船> --approve-backend-switch?   # 单卡闭环（档位对应的船，见第 1 步表）
-node .agents/scripts/orchestrator.mjs drain                  # 多卡清队列（--workers N 并发，按 files_hint 分区互斥）
+node .agents/scripts/orchestrator.mjs drain                  # 多卡清队列（--workers N 并发，按改动面分区互斥）
 ```
 
 **必须后台执行**（Bash `run_in_background`），绝不同步等待。闭环几分钟到几十分钟；引擎起不来（CLI 缺失/429）时**禁止自行换引擎**，退避重试，连续 2 轮失败停下向用户申请批准。后台完成通知到达后进入第 3 步。

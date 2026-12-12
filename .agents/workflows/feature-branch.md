@@ -57,18 +57,18 @@ node .agents/scripts/feature-branch.mjs finish <task-id>
 **禁止手工 `git merge`**：policy 会拦截（绕过 rebase/testCmd/`.finish.lock`/清理）；确需例外用
 `AGENTS_ALLOW_MANUAL_MERGE=1` 前缀单条执行并说明理由。
 
-finish 自动完成：rebase 到最新基准分支（有冲突时脚本提示你在 worktree 内解决后重跑）→ 在 worktree 内跑配置的验证命令 `testCmd`（`.agents/workflow.json`）→ `git merge --no-ff` 合入基准分支（保留完整合并信息）→ 删除 feature 分支和 worktree。**认领的卡随之归位**：finish 成功后若队列里该任务的卡在 `running/`，自动落 `merged/`（写 `manual_merged` 事件）——工作已合并进主干，与编排器闭环的同一终态；卡在其他状态（如 `awaiting-human/`）则不动，归编排器状态机处理。orchestrator 自己的 approve 路径（带 `ORCHESTRATOR_GATE_HEAD` 标记）不受影响，卡仍由闭环状态机落位。分支相对基准分支**零提交**时 finish 显式失败（非零退出、worktree 与分支原样保留供核对补提交）——多为 worker 漏提交，回 worktree 补提交后重跑即可。
+finish 自动完成（**三段式**，2026-12-12）：① rebase 到最新基准分支 → ② 在 worktree 内跑配置的验证命令 `testCmd`（`.agents/workflow.json`）——这两步**不持整合锁** → ③ 持锁只做落钩：先复查基准分支 tip 与本分支 tip 在验证期间都没被推进（合入的必须是验证过的那棵树；被推进过就放锁重新同步验证，连续 3 次失效则回落持锁全量），再 `git merge --no-ff` 合入基准分支（保留完整合并信息）→ 删除 feature 分支和 worktree。**认领的卡随之归位**：finish 成功后若队列里该任务的卡在 `running/`，自动落 `merged/`（写 `manual_merged` 事件）——工作已合并进主干，与编排器闭环的同一终态；卡在其他状态（如 `awaiting-human/`）则不动，归编排器状态机处理。orchestrator 自己的 approve 路径（带 `ORCHESTRATOR_GATE_HEAD` 标记）不受影响，卡仍由闭环状态机落位。分支相对基准分支**零提交**时 finish 显式失败（非零退出、worktree 与分支原样保留供核对补提交）——多为 worker 漏提交，回 worktree 补提交后重跑即可。唯一的例外是分支已被别的整合合入、只是分支与 worktree 没清干净（基准分支上有一笔合并提交的第二父提交正是它的 tip）：这时没有可合入的东西，补完清理即成功收尾。
 
 - **配置来源是主检出**：finish 读取主仓库检出（而非 worktree）的 `.agents/workflow.json` 来解析 `baseBranch` / `testCmd`——在 worktree 内改这两个键不会影响本次 finish；需要换基准分支或验证命令时，先改主检出并提交。
 
-- **并发安全**：合并在主仓库检出上进行，finish 全程持有 `.agents/worktrees/.finish.lock` 串行化——多个 agent 同时 finish，后到者**有界等待**持锁者（轮询 2.5s，默认上限 1500s，`FINISH_LOCK_WAIT_SECONDS` 可调、设 0 恢复立即失败），等待期间持锁者退出则自动接管；超时才提示重跑并**引导改用合并队列**（上限 1500s ≥ 单轮全量门禁的 5–9 分钟持锁时长，并发 finish 在默认参数下就是排队等合并，不再常态超时）。陈锁（属主进程已死）同样自动接管，无需手动清理。
+- **并发安全**：合并在主仓库检出上进行。`.agents/worktrees/.finish.lock` 只罩第 ③ 步「复查 → merge → 清理」（秒级）——rebase 与验证在锁外进行，多个 finish 的验证互不排队；落钩时后到者**有界等待**持锁者（轮询 2.5s，默认上限 1500s，`FINISH_LOCK_WAIT_SECONDS` 可调、设 0 恢复立即失败），等待期间持锁者退出则自动接管；超时才提示重跑并**引导改用合并队列**。陈锁（属主进程已死）同样自动接管，无需手动清理。
 
-- **编排器撞窗防护**（2026-11-22 三连红事故修复）：编排器在 5–9 分钟套件窗口内做卡片流转/worktree 清理，会撞宿主仓 host-guard 哨兵（fail-closed 必红）。两道防线：①**预检快失败**——门禁开跑前扫描活跃编排器任务锁（`.agents/state/.run-<task-id>.lock`，按心跳判活），命中即秒级拒绝并给三个出路（等静默后重跑 / 纯文档改动 `--skip-test` / 强行 `AGENTS_ALLOW_COLLISION_WINDOW=1`）；②**marker 等待重试**——host-guard 归因命中时会在 worktree 落 marker（`node_modules/.orch-collision.flag`），finish 门禁红时读到新鲜 marker（15min 内）→ 每 30s 复扫任务锁等编排器静默（上限 10min；轮询间隔 `FINISH_COLLISION_POLL_MS` 可调，仅供测试收缩，生产不必设）→ 自动重跑门禁一次；重跑仍红且 marker 再现则带归因摘要 die、不再重试；无 marker / marker 陈旧则按真失败照常 die。等待静默是异步的，持锁心跳不停；等待结束与 rebase 之后都会复查 finish 锁仍属自己，已被其他 finish 接管则报「锁已易主」退出、不合并（等接管者完成后重跑 finish）。
+- **编排器撞窗防护**（2026-11-22 三连红事故修复）：编排器在 5–9 分钟套件窗口内做卡片流转/worktree 清理，会撞宿主仓 host-guard 哨兵（fail-closed 必红）。两道防线：①**预检等静默**——验证开跑前扫描活跃编排器任务锁（`.agents/state/.run-<task-id>.lock`，按心跳判活），命中则等编排器静默再开跑（每 30s 复扫，上限 10min；等待在锁外进行，不占 `.finish.lock`），超时才退出并给三个出路（等静默后重跑 / 纯文档改动 `--skip-test` / 强行 `AGENTS_ALLOW_COLLISION_WINDOW=1`）；②**marker 等待重试**——host-guard 归因命中时会在 worktree 落 marker（`node_modules/.orch-collision.flag`），finish 门禁红时读到新鲜 marker（15min 内）→ 每 30s 复扫任务锁等编排器静默（上限 10min；轮询间隔 `FINISH_COLLISION_POLL_MS` 可调，仅供测试收缩，生产不必设）→ 自动重跑门禁一次；重跑仍红且 marker 再现则带归因摘要 die、不再重试；无 marker / marker 陈旧则按真失败照常 die。等待静默在锁外进行，不占整合锁；回落到持锁全量路径时，等待结束与 rebase 之后都会复查 finish 锁仍属自己，已被其他 finish 接管则报「锁已易主」退出、不合并（等接管者完成后重跑 finish）。
 
-- rebase 冲突：在 worktree 内解决 → `git add -A && git rebase --continue` → 重新跑 finish。
-- finish 里的验证失败：回 worktree 修复 → 提交 → 重跑 finish。
+- rebase 冲突：finish 以**退出码 3** 结束，冲突文件清单落 `.agents/state/merge-conflicts/<task-id>.json`（运行态不入库），worktree 停在 rebase 冲突态。在 worktree 内逐个解决 → `git add <文件>` → `git rebase --continue` → 重新跑 finish。`start` 已为仓库打开 `rerere`（同一处冲突再次出现时自动套用上次解法并续跑 rebase）与 `merge.conflictStyle zdiff3`（冲突标记带共同祖先；需 Git ≥ 2.35）——任何作用域显式设过则不覆盖。编排器路径（`--abort-on-conflict`）不保留冲突态：分支还原后把冲突打回 worker 解决（见 [orch-loop.md](orch-loop.md)「合并冲突自愈」）。
+- finish 里的验证失败：**退出码 4**（失败输出尾部随 stderr 返回），分支与 worktree 保留——回 worktree 修复 → 提交 → 重跑 finish。编排器路径（approve / 自动合并）不直接留人：把它打回 worker 回炉（见 [orch-loop.md](orch-loop.md)「合并冲突自愈」）。
 - 运行 finish 前先把终端/会话的工作目录退回主仓库（不要停在 worktree 里）：Windows 下被进程占用的目录删不掉，会让清理留下空壳。脚本启动时会自动把自身 cwd 退回主仓库、清理时也会重试扫尾，但提前退出最稳妥。
-- 纯文档等不影响行为的改动可用 `--skip-test` 跳过验证步骤。orchestrator 自动合并（approve）会带 `--skip-test` + `ORCHESTRATOR_GATE_HEAD` 走**门禁快捷路径**：仅当基准分支未前进且 worktree HEAD 与 gate 记录一致时才真的跳过（gate 验证的就是当前树），否则 finish 内部自动回落全量验证——门禁强度不降。
+- 纯文档等不影响行为的改动可用 `--skip-test` 跳过验证步骤。orchestrator 自动合并（approve）会带 `--skip-test` + `ORCHESTRATOR_GATE_HEAD` 走**门禁快捷路径**：仅当基准分支未前进且 worktree HEAD 与 gate 记录一致时才真的跳过（gate 验证的就是当前树），否则 finish 内部自动回落全量验证——门禁强度不降。`--abort-on-conflict`（冲突时还原分支）、`--capture-output`（验证输出随失败返回）是编排器调 finish 时用的参数；`--message "…"` 自定义合并提交标题。
 
 ### 5. 查看在跑任务
 
@@ -93,7 +93,7 @@ node .agents/scripts/feature-branch.mjs list
 
 ## 合并队列（`queue`）：一次门禁验证一批
 
-`finish` 的并发能力是 1（`.finish.lock` 串行 + 每次全量门禁）。多张卡同时改完时，用合并队列替代逐个 `finish`：
+`finish` 每张卡各跑一次全量门禁。多张卡同时改完时，用合并队列把它们压成一次：
 
 ```bash
 node .agents/scripts/feature-branch.mjs queue --dry-run   # 只看候选与顺序
@@ -101,10 +101,26 @@ node .agents/scripts/feature-branch.mjs queue --limit 5   # 一批最多 5 张
 ```
 
 - **顺序**：`hotfix` > `feature` > `chore` > `spike`；同车道按 task-id 排序。
-- **做法**：在临时集成分支上按顺序 `--no-ff` 合并全部候选 → 跑**一次** `testCmd`；全绿才按同一顺序回放到基准分支，每张卡走与 `finish` 相同的清理与卡归位。
-- **红了怎么办**：缩批重试（去掉队尾再验），直到定位到能过门禁的最大前缀；被**落车**的卡留在原地，单独 `finish <id>` 定位。合并冲突同理。
-- **安全边界**：不碰 orchestrator 的自动合并；主检出必须停在基准分支且干净；有活跃编排器任务锁时拒绝启动；卡在 `running/` 的候选**照常入队但标注警示**（任务锁只在认领窗口持有、开发期不持锁，锁检查查不到在岗 agent——跑 queue 前人工确认在岗 agent 确已停工）；**回放前复查各候选分支 tip** 与收集/验证时一致，验证后 tip 被推进过则整批中止不合入（合入的必须是验证过的那棵树）；全程持 `.finish.lock`。
+- **做法**：在临时集成分支上按顺序 `--no-ff` 合并全部候选 → 跑**一次** `testCmd`；全绿才按同一顺序回放到基准分支，每张卡走与 `finish` 相同的清理、卡归位与回合并欠条（hotfix 车道）。临时集成分支是光秃的检出，批验前先跑一遍 `setupCmd`（同 `start`，按验证命令同款超时收割）——宿主要装依赖才跑得起门禁；setup 失败或超时则不浪费这一轮门禁，直接退回逐张整合（各卡 worktree 在 `start` 时已装过）。
+- **红了怎么办**：**退回逐张整合**——批验红了就把这一批拆开，逐张走与 `finish` 相同的流程（各自同步、验证、落钩），能过的先合入，红的留在原地定位。不再「去掉队尾再验一批」（每减一张就重跑一次门禁，次数线性倍增）。
+- **合并冲突**：与基准分支或前序候选冲突的卡当场**隔离**——只隔离它，后面的卡照常入批；被隔离的卡留在原地，单独 `finish <id>` 定位。
+- **安全边界**：不碰 orchestrator 的自动合并；主检出必须停在基准分支且干净；有活跃编排器任务锁时**等其静默**再开跑（同 finish 的撞窗防护，上限 10min），不再直接拒绝；卡在 `running/` 的候选**照常入队但标注警示**（任务锁只在认领窗口持有、开发期不持锁，锁检查查不到在岗 agent——跑 queue 前人工确认在岗 agent 确已停工）；**回放前复查基准 tip、各候选分支 tip 与批验现场本身**都与验证时一致，被改动过则重新组批验证（至多 3 次，连续失效退回逐张——逐张在放锁之后才跑，各卡自己走三段式）；回放时逐张比对落到基准分支的树与批验验证过的树，不一致立即停报——绝不合入没验证过的树；候选之间冲突但 `rerere` 有既往解法的，建链与回放都按既往解法续跑；回放失败的先把主检出还原（不留 merge 态）再报错；候选分支在批验期间被别处合并并清理的按 `gone` 跳过（不误判冲突）；被别处合入、只是分支与 worktree 没清干净的，按已合并收尾并补完清理；**等合并列车的卡**（最新裁决 `merge_ready`）不进队列，它们归列车整合；验证在锁外进行，`.finish.lock` 只在回放合并期间持有，worktree 清理在放锁之后做；批验现场（`.agents/worktrees/.merge-queue`）同一时间只给一个批量整合用——另一把锁 `.batch.lock` 罩「建现场 → 验证 → 回放」，撞上的后到者有界等待（上限同 `.finish.lock`）；拿着现场锁期间，建现场、建链、等整合锁之后都会复查它是否还在自己手里（这些同步操作会让锁的心跳停更），被接管就作废重来；批验途中失败退出的，临时集成分支在进程退出时一并撤掉（不留残留检出）。
 - **代价**：N 次门禁压成 1 次，但队尾卡要等整批验证；单卡关键路径仍用 `finish`。
+
+## 合并列车（`train`）：编排器的批量整合入口
+
+```bash
+node .agents/scripts/feature-branch.mjs train --result <文件> [--gate <id>=<sha>]... [--fast-path-only] [--lock-owner-pid <pid>] <task-id>...
+```
+
+并发 drain 的父进程用它整合「已就绪的自动合并卡」（见 [orch-loop.md](orch-loop.md)「合并列车」）；人工场景用 `finish` / `queue` 即可。
+
+- 整合点名的任务，逐卡结果写进 `--result` 指向的 JSON（`merged` / `conflict` / `verification_failed` / `deferred` / `skipped` / `gone` 等），**不动任务卡**——卡的落位归编排器状态机。进程中途失败时已定局的结果不丢。
+- 遗留的就绪卡有接续方：drain 父进程崩在半路时，下次 `drain`（串行 / 并发都算）一开始就在静默点整合；`autoapprove` sweep 拿到调度锁时也接续（它不把就绪卡当超时批示），整合不了的留人。
+- 多张一批、一次门禁（做法与 `queue` 相同）；单张走与 `finish` 相同的流程。
+- `--gate <id>=<sha>`：该卡的门禁已对分支 head `<sha>` 全量跑过——基准未前进且分支未变时免验证落钩（门禁快捷路径），否则回落全量。
+- `--fast-path-only`：调用方仍有任务在途（整合测试要求编排器静默）——只做免验证落钩，门禁结论已失效的卡以 `deferred` 原样交回，等静默点再整合。
+- `--lock-owner-pid <pid>`：调用方已持有本批各卡的任务锁（编排器自证归属）——这些锁不算「有 agent 在跑」。
 
 ## 回合并（`backport`）：hotfix 的收尾
 
@@ -184,7 +200,7 @@ node .agents/scripts/host-sync.mjs --install-machine
 
 | 路径 | 作用 |
 |------|------|
-| `.agents/scripts/feature-branch.mjs` | worktree 编排（start/finish/list）。脚本自动向上查找 `.git` 定位仓库根，放其他层级也能跑 |
+| `.agents/scripts/feature-branch.mjs` | worktree 编排（start / finish / queue / train / backport / list）。脚本自动向上查找 `.git` 定位仓库根，放其他层级也能跑 |
 | `.agents/hooks/guard-base.mjs` | 分支守卫 hook（拦基准分支直改、放行 worktree） |
 | `.agents/hosts/claude.json` / `zcode.json` / `dsh.json` | 宿主 hook 注册的**真源**；JSON 配置用合并式，DSH 插件型只校验目录。`claude-machine.json` 是机器级兜底片段 |
 | `.agents/scripts/host-sync.mjs` | 真源 → 宿主配置文件的合并式同步（`--check` 供门禁、`--install-machine` 装机器级） |

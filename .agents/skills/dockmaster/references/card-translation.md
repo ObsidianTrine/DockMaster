@@ -81,7 +81,7 @@ tier: ahead-2                   # 可选：用户说「前进N」才写 ahead-N�
 
 **gate: L1 的语义**：审查 0 阻塞且实际改动分级为 L0/L1 时，orchestrator **自动合并到本地 main**（含最终测试验证），全程不需用户审核；改动落在核心路径（workflow.json `corePaths`）或发布路径（`releasePaths`）会被 L2 分级挡回 awaiting-human，由你在闸门处理（第 3 步）。不要写 L2（声明即被拒）；也不要写 L3——那会让每张卡都停下来等 approve，违背本技能的自动约定。
 
-`budget` 可整体省略（默认 50 轮 / 500k tokens / 60 分钟 / 调试 5 次 / 审查 3 次）。
+`budget` 可整体省略（默认 50 轮 / 500k tokens / 60 分钟 / 调试 5 次 / 审查 3 次 / 合并回炉 2 次）。
 
 **默认路径是 Planner 代写**：`node .agents/scripts/orchestrator.mjs intent "<一句话>" --draft`——产出草稿并打印 5-8 行摘要；本技能要自动合并时，把草稿 gate 改成 L1 后 `submit <id>` 再进闭环。手写模板只作 Planner 不可用时的逃生口。
 

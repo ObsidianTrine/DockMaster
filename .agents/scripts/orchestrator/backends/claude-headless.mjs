@@ -41,6 +41,10 @@ const BASE_TOOL_PATTERNS = [
   'git status',
   'git log',
   'git show',
+  // 合并回炉（2026-12-12 冲突自愈）：预整合 / 合并列车打回的卡要 worker 自己把分支 rebase
+  // 到最新基准并解决冲突——只动自己的 worktree，不触发布动作（push/tag 仍在红线）。
+  // 交互形态（-i / --interactive）headless 下必挂，见 DISALLOWED_PATTERNS。
+  'git rebase',
 ];
 
 /** 单条命令 → [Bash(cmd:*) 形态, PowerShell(cmd:*) 形态]。 */
@@ -89,6 +93,14 @@ const DISALLOWED_PATTERNS = [
   'git push',
   'git tag',
   'git -C * push',
+  // 交互式 rebase 要开编辑器：headless 会话没有 TTY，只会挂到超时；
+  // --exec / -x 会在每个重放的提交上执行任意命令（`git rebase --exec "git push" develop`）——
+  // 是执行任意命令的口子。两者裁决都在 policy.mjs（rebase-args 规则，覆盖缩写 / 引号 / 环境变量
+  // 前缀等变形），本层只是权限墙上的纵深防御。
+  'git rebase -i',
+  'git rebase --interactive',
+  'git rebase -x',
+  'git rebase --exec',
   'npm publish',
   'pnpm publish',
   'yarn publish',

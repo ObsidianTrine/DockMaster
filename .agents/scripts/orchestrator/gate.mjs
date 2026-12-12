@@ -9,19 +9,85 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
+import { statePath } from './paths.mjs';
+
 import { parseCard, cardPath, findCard, moveCard } from './queue.mjs';
 import { appendEvent, readEvents } from './events.mjs';
 import { acquireTaskLock, releaseTaskLock, readTaskLock, taskLockPath, taskLockLooksLive, TASK_LOCK_STALE_MS } from './task-lock.mjs';
+import { EXIT_CONFLICT, EXIT_VERIFY_FAILED, integrateWorstCaseMs, verifyCmdTimeoutMs } from './integration.mjs';
 import { loadWorkflowConfig } from '../workflow-config.mjs';
 import { runArgvTreeSafe } from './gates.mjs';
 import { resetConfigBaseline } from './config-guard.mjs';
 import { supersedeForMerged } from './drafts-gc.mjs';
 import { appendFleetEvent } from './weather.mjs';
+import { mergeCommitOfBranch } from './rebase.mjs';
 import { die, log, orchEnv, settleNotify, worktreePath, archiveIncident, cmdRun } from '../orchestrator.mjs';
 
 // ---------------------------------------------------------------------------
 // 闸门操作（交互与非交互共用）
 // ---------------------------------------------------------------------------
+
+// finish 的结构化退出码：定义在 integration.mjs（feature-branch.mjs 共用同一份），这里转出口给 orchestrator.mjs
+export { EXIT_CONFLICT, EXIT_VERIFY_FAILED };
+
+/** finish 落下的冲突清单（state/merge-conflicts/<task>.json）；不存在/损坏返回 null。 */
+export function readConflictRecord(repoRoot, taskId) {
+  try {
+    return JSON.parse(fs.readFileSync(statePath(repoRoot, 'merge-conflicts', `${taskId}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 最近一次通过的 npm_test 门禁验证过的 worktree HEAD（gate_result.head）——approve 给 finish
+ * 的门禁快捷路径凭据：基准未前进且分支仍是这个 head 时免重跑。取不到返回 null。
+ */
+export function gateVerifiedHead(qdir) {
+  const evts = readEvents(qdir);
+  for (let i = evts.length - 1; i >= 0; i--) {
+    const e = evts[i];
+    if (e.type === 'gate_result' && e.gate === 'npm_test' && e.result === 'pass' && typeof e.head === 'string' && e.head) return e.head;
+  }
+  return null;
+}
+
+/**
+ * finish 的整合预算（闸门调用方的外层超时用它对齐）：取单卡整合的合法最坏耗时
+ * （integrateWorstCaseMs——各项有界等待与重试轮数都算进去）再加余量。外层先于内层上限到期会把
+ * 「还在合法排队 / 等待 / 重试」的 finish 整树杀掉、任务误判失败（2026-12-12 并发优化前外层固定
+ * 35 分钟 < 25 + 20 分钟的内层上限）。它只是兜底网：每一步自身都有界，数值大是为了绝不错杀。
+ * rounds：调用方额外需要的验证轮数。下限保留旧 30min。
+ */
+export function finishBudgetMs(repoRoot, rounds = 0) {
+  const testCmdCount = Math.max(1, loadWorkflowConfig(repoRoot).testCmd?.length ?? 0);
+  return Math.max(30 * 60_000, integrateWorstCaseMs({ testCmdCount }) + rounds * testCmdCount * verifyCmdTimeoutMs() + 5 * 60_000);
+}
+
+/** 冲突待处置的统一文案（CLI approve / 交互闸门 / 超时 sweep 共用）：卡留在闸门，给出两条出路。 */
+export function conflictGuidance(repoRoot, taskId, files, source = 'human') {
+  const base = loadWorkflowConfig(repoRoot).baseBranch || 'develop';
+  const list = files.length ? `冲突文件：${files.join('、')}` : '冲突清单见 finish 输出';
+  const who = source === 'auto' ? '自动合并' : ' approve ';
+  return (
+    `任务 "${taskId}" 的${who}未执行：分支 rebase 到最新基准时冲突（${list}）。任务留在 awaiting-human/，两条出路：\n` +
+    `  1) 人工在 worktree 内解决：cd .agents/worktrees/${taskId} && git rebase ${base}（解决后 git add -A && git rebase --continue），再 approve；\n` +
+    `  2) 打回 worker 解决：node .agents/scripts/orchestrator.mjs retry ${taskId} --note "rebase 冲突，按上方文件清单解决"`
+  );
+}
+
+/** 整合验证失败待处置的统一文案（与 conflictGuidance 同款）：卡留在闸门，给出两条出路 + 失败输出尾部。 */
+export function verifyFailureGuidance(taskId, { failedCmd = null, output = '' } = {}, source = 'human') {
+  const who = source === 'auto' ? '自动合并' : ' approve ';
+  const tail = String(output).split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim()).slice(-15).join('\n');
+  return (
+    `任务 "${taskId}" 的${who}未执行：分支同步到最新基准后，整合验证没有通过（"${failedCmd ?? 'testCmd'}"）——` +
+    `多半是基准分支上别人的改动与本卡的改动语义上不合。任务留在 awaiting-human/，两条出路：\n` +
+    `  1) 人工在 worktree 内修复后重新 approve；\n` +
+    `  2) 打回 worker 解决：node .agents/scripts/orchestrator.mjs retry ${taskId} --note "整合验证失败，对照输出尾部修复"` +
+    (tail ? `\n\n失败输出（尾部）：\n${tail}` : '')
+  );
+}
 
 /**
  * 零提交防假合并门的对账原语：feature 分支相对 base 的提交数。查分支 ref 而非复用
@@ -79,8 +145,12 @@ function guardGateActionLock(repoRoot, taskId, action) {
  * reject 把卡迁 failed/ 而 finish 不知情照常合并；人工 approve 与自动返工撞车后两个进程
  * 同写一个 worktree，随后 finish 还会把它删掉。run 闭环内（自动合并 / 交互闸门）调用时
  * 本进程已持锁，acquireTaskLock 同 pid 重入豁免（深度计数配对，锁文件由最外层释放）。
- * 返回 true = 已落 merged/；false = finish 返回时卡已离开闸门，未记 merged（调用方决定
- * 是否按失败退出——sweep 继续处理余卡，CLI 非零退出）。
+ * 返回 { merged, reason? }：merged=true = 已落 merged/；merged=false 时 reason 为
+ * 'card_left_gate'（finish 返回时卡已离开闸门，未记 merged——调用方决定是否按失败退出：
+ * sweep 继续处理余卡，CLI 非零退出）或 'conflict'（finish 的 rebase 冲突：分支已还原、冲突
+ * 文件在 files——卡留在闸门，调用方按场景决定人工处置还是打回 worker，见 conflictGuidance）
+ * 或 'verification_failed'（finish 同步后的整合验证失败：failedCmd / output——同上，见
+ * verifyFailureGuidance）。
  */
 export async function doApprove(repoRoot, taskId, root, qdir, source = 'human') {
   const lock = acquireTaskLock(repoRoot, taskId, 'approve');
@@ -118,7 +188,10 @@ async function doApproveLocked(repoRoot, taskId, root, qdir, source = 'human') {
   // scratch_only_settle 事件标记（reconcile settledNotMerged 按此豁免）。人工与 auto 两路径
   // 同享；非 scratch_only 卡零提交照旧拒绝，防线零放宽。
   const scratchOnlySettle = commitsAhead === 0 && cardScratchOnly(root, taskId);
-  if (commitsAhead === 0 && !scratchOnlySettle) {
+  // 分支已被别的整合合入（合完分支 / worktree 没清，如合并列车合完就崩、卡没落位）：零提交是
+  // 「已经合过」而不是「漏提交」——不拒，放行给 finish 补完清理，落位时记真正的那笔合并提交
+  const mergedElsewhere = commitsAhead === 0 && !scratchOnlySettle ? mergeCommitOfBranch(repoRoot, `refs/heads/feature/${taskId}`, baseBranch) : null;
+  if (commitsAhead === 0 && !scratchOnlySettle && !mergedElsewhere) {
     moveCard(root, taskId, 'awaiting-human', 'failed');
     appendEvent(qdir, 'failed', { reason: `分支相对 ${baseBranch} 零提交，无可验收产出（防假合并门拒绝记 merged）`, commits_ahead: commitsAhead });
     die(
@@ -134,22 +207,18 @@ async function doApproveLocked(repoRoot, taskId, root, qdir, source = 'human') {
     // 不 resetConfigBaseline（没有合并发生，configGuard 基线不该被无来源重置）、不做 draftsGc
     // 清退（scratch 卡未实现任何 repo 改动面，files_hint 常为 ["**"]，清退会误杀全部提案）。
     await settleNotify(repoRoot, taskId, 'merged', source === 'auto' ? '审查通过，自动出港' : '人工放行出港');
-    return true;
+    return { merged: true };
   }
-  // finish：rebase → testCmd → --no-ff 合并 → 清理分支与 worktree。
+  // finish：rebase → testCmd（锁外）→ 复查基准未变 → --no-ff 合并 → 清理分支与 worktree。
   // 门禁快捷路径：npm_test 门禁通过时记录了 worktree HEAD（gate_result.head），
   // approve 给 finish 带 --skip-test + ORCHESTRATOR_GATE_HEAD——finish 内部校验
-  // 「develop 未前进 且 HEAD 与 gate 一致」成立才跳过锁内重跑，否则自动回落全量
+  // 「develop 未前进 且 HEAD 与 gate 一致」成立才跳过重跑，否则自动回落全量
   // （merge-verify-once：全量测试只跑一次，且不因跳过降低门禁强度）。
-  const gateHead = (() => {
-    const evts = readEvents(qdir);
-    for (let i = evts.length - 1; i >= 0; i--) {
-      const e = evts[i];
-      if (e.type === 'gate_result' && e.gate === 'npm_test' && e.result === 'pass' && typeof e.head === 'string' && e.head) return e.head;
-    }
-    return null;
-  })();
-  const finishArgs = ['finish', taskId];
+  const gateHead = gateVerifiedHead(qdir);
+  // --abort-on-conflict：rebase 冲突时还原分支（冲突由 worker 在自己的会话里解决，或人工
+  // 在 worktree 内 rebase）——现场保留给无人续解只会让下一次 approve 再撞一次；
+  // --capture-output：验证输出随失败返回（打回 worker 时 fixup prompt 的原料）。
+  const finishArgs = ['finish', taskId, '--abort-on-conflict', '--capture-output'];
   const finishEnv = { ...process.env };
   if (gateHead) {
     finishArgs.push('--skip-test');
@@ -164,17 +233,16 @@ async function doApproveLocked(repoRoot, taskId, root, qdir, source = 'human') {
   const maxAttempts = (Number.isInteger(extraAttempts) && extraAttempts >= 0 ? extraAttempts : 2) + 1;
   const retryDelayMs = Number.isInteger(retryDelayRaw) && retryDelayRaw >= 0 ? retryDelayRaw : 60_000;
   const fbScript = path.join(repoRoot, '.agents', 'scripts', 'feature-branch.mjs');
-  // 外层超时按 testCmd 数量动态放宽（P0 修复，2026-11）：finish 内每条验证命令上限
-  // 20min（runCmd），数组多条时旧外层 30min 固定值先到——整树被杀、任务误判失败。
-  // 预算 = N×20min + rebase/merge 余量 15min，下限保留旧 30min。
-  const testCmdCount = loadWorkflowConfig(repoRoot).testCmd?.length ?? 0;
-  const finishTimeoutMs = Math.max(30 * 60_000, testCmdCount * 20 * 60_000 + 15 * 60_000);
+  // 外层超时对齐 finish 自身的有界等待与门禁超时（finishBudgetMs）——外层先到期会把还在
+  // 合法排队/等待的 finish 整树杀掉、任务误判失败。finish 挂死（含内部 testCmd）不能陪跑到底：
+  // 超时按失败走（任务留 awaiting-human 可重试）。
+  const finishTimeoutMs = finishBudgetMs(repoRoot);
   let r = null;
   let lockConflict = false;
   for (let attempt = 1; ; attempt++) {
     // runArgvTreeSafe：detached（unix 进程组）+ 超时 killTree——spawnSync timeout 只杀
     // 直接子进程，finish 挂死时其内部 testCmd 进程树全部孤儿化（Windows 锁 worktree
-    // 句柄致 EBUSY）。finish 挂死（含内部 testCmd）不能陪跑到底：超时按失败走（任务留 awaiting-human 可重试）
+    // 句柄致 EBUSY）。
     r = await runArgvTreeSafe(['node', fbScript, ...finishArgs], {
       cwd: repoRoot,
       env: finishEnv,
@@ -183,6 +251,24 @@ async function doApproveLocked(repoRoot, taskId, root, qdir, source = 'human') {
     // 透传 finish 输出（保持现场可见性）；撞锁凭 stderr 文案识别
     if (r.stdout) process.stdout.write(r.stdout);
     if (r.stderr) process.stderr.write(r.stderr);
+    if (r.status === EXIT_CONFLICT) {
+      // rebase 冲突：结构化出口（退出码 3 + 冲突清单）。分支已还原，卡留在闸门——
+      // 不 die：调用方按场景决定人工处置（CLI approve / 交互闸门 / 超时 sweep）还是
+      // 打回 worker 解决（闭环内自动合并路径，见 cmdRun）。
+      // merge_conflict 事件由 finish 写冲突清单时落过一次（stage=finish），这里只读清单取文件
+      const record = readConflictRecord(repoRoot, taskId);
+      return { merged: false, reason: 'conflict', files: Array.isArray(record?.files) ? record.files : [] };
+    }
+    if (r.status === EXIT_VERIFY_FAILED) {
+      // 整合验证失败（rebase 成功、testCmd 红）：结构化出口（退出码 4）。卡留在闸门——不 die：
+      // 调用方按场景决定打回 worker（闭环内自动合并）还是留人（CLI approve / 交互闸门 / 超时 sweep）
+      const full = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+      // 失败命令从完整输出里认、取最后一个匹配（验证输出先回放到 stdout，摘要在最后——输出里
+      // 若出现同样句式，首个匹配会取错）；回传给 prompt 的只留尾部 80 行
+      const output = full.split('\n').slice(-80).join('\n');
+      const failedCmd = [...full.matchAll(/verification failed on \S+ \("(.+?)"\)/g)].pop()?.[1] ?? null;
+      return { merged: false, reason: 'verification_failed', failedCmd, output };
+    }
     lockConflict = r.status !== 0 && /another finish is (already running|still running after waiting)/.test(r.stderr ?? '');
     if (r.status === 0 || !lockConflict || attempt >= maxAttempts) break;
     log(`finish 撞合并锁（第 ${attempt}/${maxAttempts} 次尝试），${Math.round(retryDelayMs / 1000)}s 后重试……`);
@@ -192,6 +278,20 @@ async function doApproveLocked(repoRoot, taskId, root, qdir, source = 'human') {
     if (lockConflict) appendEvent(qdir, 'merge_lock_wait', { attempts: maxAttempts });
     die(`feature-branch finish 失败（exit ${r.status ?? '?'}${r.timedOut ? '，超时已按进程树收割' : ''}）。任务留在 awaiting-human/，处理后重新 approve。`, r.status ?? 1);
   }
+  const mergeCommit = mergedElsewhere ?? execFileSync('git', ['log', '-1', '--format=%H'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+  // 返回值是结构化结果（调用方读 .merged / .reason）——settleMergedAfterFinish 落位失败
+  // （finish 返回时卡已离开闸门）时是 card_left_gate，不是布尔 false
+  const settled = await settleMergedAfterFinish(repoRoot, taskId, root, qdir, source, mergeCommit);
+  return settled ? { merged: true } : { merged: false, reason: 'card_left_gate' };
+}
+
+/**
+ * 合并成功后的落位（doApprove 与合并列车共用）：卡 awaiting-human → merged、merged 事件、
+ * 配置守卫基线重置、提案清退、通报。调用方负责：finish 已成功合并，且本进程持有该卡的
+ * 任务锁或确认无并发批示（合并列车由 drain 父进程持锁整合）。
+ * 返回 true = 已记 merged；false = 卡已离开闸门，未记 merged。
+ */
+export async function settleMergedAfterFinish(repoRoot, taskId, root, qdir, source = 'human', mergeCommit = null) {
   // 落位前复查卡位（DM-01）：finish 返回时卡必须仍在 awaiting-human/。锁已挡住并发批示，
   // 这里兜不认锁的外部改动（手工挪卡、陈锁被接管后的并发动作）——旧实现直接 moveCard，
   // 卡不在闸门即抛 QueueError 炸穿本轮 sweep，余卡全部跳过。分支此时可能已被 finish 合并：
@@ -203,9 +303,9 @@ async function doApproveLocked(repoRoot, taskId, root, qdir, source = 'human') {
     return false;
   }
   moveCard(root, taskId, 'awaiting-human', 'merged');
-  const mergeCommit = execFileSync('git', ['log', '-1', '--format=%H'], { cwd: repoRoot, encoding: 'utf8' }).trim();
-  appendEvent(qdir, 'merged', { merge_commit: mergeCommit, ...(source === 'auto' ? { auto: true } : {}) });
-  log(`已合并：${mergeCommit.slice(0, 7)}（任务转 merged/${source === 'auto' ? '，自动合并' : ''}）`);
+  const commit = mergeCommit ?? execFileSync('git', ['log', '-1', '--format=%H'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+  appendEvent(qdir, 'merged', { merge_commit: commit, ...(source === 'auto' ? { auto: true } : {}) });
+  log(`已合并：${commit.slice(0, 7)}（任务转 merged/${source === 'auto' ? '，自动合并' : ''}）`);
   // 配置守卫（B7）：编排器自己 finish 合并带来的 workflow.json 变更（合并卡改了授权配置、
   // 已过门禁与人审）= 合法变更——merge 动作完成后重置基线，下次派发校验按新基线放行。
   resetConfigBaseline(repoRoot);

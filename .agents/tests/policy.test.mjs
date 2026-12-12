@@ -13,6 +13,8 @@ import {
   interpreterScriptVerdict,
   triggersScriptExecGuard,
   gitSubcommand,
+  gitCommandTokens,
+  rebaseVerdict,
   isPublishCommand,
   nestedCommandPayloads,
   shellWrapperPayload,
@@ -21,6 +23,8 @@ import {
   isDocFile,
   isCodeBearingDoc,
   evaluateBranchEdit,
+  hintsOverlap,
+  hintsIntersectExact,
 } from '../scripts/policy.mjs';
 import { releaseHatches } from '../scripts/workflow-config.mjs';
 
@@ -91,6 +95,153 @@ test('发版授权 hatch：仅「单条 + 白名单形态」放行', () => {
 test('releaseHatches：只由 envPrefix 派生，无历史 hatch 登记', () => {
   assert.deepEqual(releaseHatches('AGENTS'), ['AGENTS_ALLOW_RELEASE=1']);
   assert.deepEqual(releaseHatches('DM'), ['DM_ALLOW_RELEASE=1']);
+});
+
+test('git rebase 参数红线：--exec/-x（任意命令）、交互形态、--update-refs、第二个分支参数一律拦；同步当前分支的常用形态放行', () => {
+  // 放行：worker 合并回炉要用的全部形态
+  for (const c of [
+    'git rebase',
+    'git rebase develop',
+    'git rebase origin/develop',
+    'git rebase --continue',
+    'git rebase --skip',
+    'git rebase --abort',
+    'git rebase --onto develop HEAD~1',
+    'git rebase --onto=develop HEAD~1',
+    'git rebase --ont develop HEAD~1', // 长选项缩写：git 认，取值照吞
+    'git rebase -', // 单独的 - 是 @{-1}（上一次检出的分支）的速记：只作 upstream，动的还是当前分支
+    'git rebase --onto develop -',
+    'git rebase @{-1}',
+    'git rebase -s recursive develop', // 内置合并策略
+    'git rebase -sours develop',
+    'git rebase --strategy=resolve develop',
+    'git rebase --str subtree develop', // --strategy 的缩写（git 认；与 --strategy-option 歧义的缩写 git 会报错）
+    'git rebase -fs ours develop',
+    'git rebase --strategy-o theirs develop', // --strategy-option 的缩写：取值是合并选项，不按策略名校验
+    'git rebase -X ours develop', // -X / -C 的取值写成下一个词
+    'git rebase -C 3 develop',
+    'git rebase -S develop', // -S 的可选取值只认附着形态：下一个词不是它的值
+    'git rebase --strategy-o theirs develop',
+    'git rebase --empty drop develop',
+    'git rebase --autostash develop',
+    'git rebase -Xtheirs develop',
+    'git rebase -X ours develop',
+    'git rebase --strategy-option ours develop',
+    'git rebase --no-update-refs develop',
+    'git rebase --empty=drop develop',
+    'git rebase --ignore-whitespace develop',
+    'git rebase --no-ff develop',
+    'git rebase --signoff develop',
+    'git rebase -- "develop"',
+  ]) {
+    assert.equal(evaluateCommand(c).allowed, true, `应放行：${c}`);
+  }
+  // --exec / -x：每个提交后执行任意 shell——发布红线的直接旁路（2026-12-12 独立审查阻塞项）
+  for (const c of [
+    'git rebase --exec "git push origin HEAD" develop',
+    'git rebase -x "npm publish" develop',
+    'git rebase --exec=npm publish develop',
+    'git rebase --ex "git tag v9" develop',
+    'git rebase --e "git tag v9" develop',
+    'git rebase -xcmd develop',
+    'git rebase -fxcmd develop',
+    'git rebase "--exec" "git push" develop',
+    'git rebase "--e"xec "git push" develop',
+    'git rebase -\\x "git push" develop',
+    'VAR=1 git rebase -x "git push" develop',
+    'env git rebase --exec "git push" develop',
+    'git -C . rebase --exec "git push" develop',
+    // --opt=value 形态的取值已附着：不得把下一个词当成取值吞掉（复核阻塞项：--onto=X -xcmd 曾因此漏拦）
+    'git rebase --onto=develop -xcmd develop',
+    'git rebase --onto=develop --exec=cmd develop',
+    'git rebase --strategy-option=theirs -xcmd develop',
+    'git rebase --whitespace=fix --exec cmd develop',
+    'git rebase --empty=drop -x "git tag v9" develop',
+  ]) {
+    const v = evaluateCommand(c);
+    assert.equal(v.allowed, false, `应拦截：${c}`);
+    assert.equal(v.rule, 'rebase-args', c);
+  }
+  // 交互形态（headless 开不了编辑器，只会挂到超时）——不依赖参数顺序
+  for (const c of ['git rebase -i develop', 'git rebase develop -i', 'git rebase --interactive develop', 'git rebase --int develop', 'git rebase --edit-todo', 'git rebase --ed', 'git rebase --onto=develop -i develop']) {
+    assert.equal(evaluateCommand(c).allowed, false, `应拦截：${c}`);
+  }
+  // 改写别的分支：--update-refs / 第二个位置参数 / --onto a b <branch> / --root <branch>
+  for (const c of [
+    'git rebase --update-refs develop',
+    'git rebase --u develop',
+    'git rebase develop main',
+    'git rebase --onto develop main feature/x',
+    'git rebase --onto develop HEAD~1 main',
+    'git rebase --onto=develop develop main',
+    'git rebase --onto=develop --update-refs develop',
+    'git rebase -- - develop', // -- 之后的 - 同样按位置参数计
+    'git rebase --root main',
+    'git rebase --root', // 从根提交重放整条历史，不是「同步到基准」
+  ]) {
+    assert.equal(evaluateCommand(c).allowed, false, `应拦截：${c}`);
+  }
+  assert.equal(rebaseVerdict(['develop']), null);
+  assert.match(rebaseVerdict(['develop', 'main']), /<branch>/);
+  assert.match(rebaseVerdict(['--exec', 'x']), /--exec/);
+  // `-` 是 @{-1} 的速记：git 把它当 upstream、把下一个词当要 rebase 的分支（切过去并改写）
+  for (const c of ['git rebase - develop', 'git rebase --onto develop - victim', 'git rebase -Xtheirs - victim', 'git rebase - "git push origin main"']) {
+    const v = evaluateCommand(c);
+    assert.equal(v.allowed, false, `应拦截：${c}`);
+    assert.equal(v.rule, 'rebase-args', c);
+  }
+});
+
+test('git rebase -s / --strategy：只认内置合并策略——自定义策略名会让 git 去执行 git-merge-<名字> 这个外部程序', () => {
+  for (const c of [
+    'git rebase -s x/../../../../../../../tmp/evil develop',
+    'git rebase -sours2 develop',
+    'git rebase --strategy=../x develop',
+    'git rebase --str=x develop',
+    'git rebase --strateg=x develop',
+    'git rebase -fs evil develop',
+    'git rebase -fsevil develop',
+    'git rebase -s evil develop',
+    'git rebase --strategy evil develop',
+    'git rebase --no-strategy -s evil develop',
+  ]) {
+    const v = evaluateCommand(c);
+    assert.equal(v.allowed, false, `应拦截：${c}`);
+    assert.equal(v.rule, 'rebase-args', c);
+    assert.match(v.reason, /只认 git 内置的合并策略/, c);
+  }
+  for (const strategy of ['recursive', 'ort', 'resolve', 'octopus', 'ours', 'subtree']) {
+    assert.equal(evaluateCommand(`git rebase -s ${strategy} develop`).allowed, true, strategy);
+    assert.equal(evaluateCommand(`git rebase --strategy=${strategy} develop`).allowed, true, strategy);
+  }
+});
+
+test('git 经 xargs 调用一律拒：子命令与参数可能来自标准输入，文本策略看不见', () => {
+  for (const c of [
+    'echo push | xargs git', // 子命令来自标准输入
+    'echo tag | xargs -n1 git',
+    'xargs git',
+    'xargs git -c x=y',
+    'echo push | xargs -J % git', // xargs 的取值 flag 因平台而异：按 flag 推断哪个是命令并不可靠
+    'echo push | xargs -d @ git',
+    'echo "--exec git push" | xargs git rebase develop', // 参数来自标准输入：绕 rebase-args
+    'git ls-files | xargs git add', // 连 benign 形态一并拒——git 命令连同参数写全即可
+  ]) {
+    const v = evaluateCommand(c);
+    assert.equal(v.allowed, false, `应拦截：${c}`);
+    assert.equal(v.rule, 'git-stdin-args', c);
+  }
+  assert.equal(evaluateCommand('git').allowed, true, '裸 git（不经 xargs）无害');
+  assert.equal(evaluateCommand('git ls-files -z | xargs -0 rm').allowed, true, 'xargs 跑的不是 git：不受影响');
+});
+
+test('git --exec-path / GIT_EXEC_PATH：指定别处的 git 可执行目录（旧版 git 的子命令是外部脚本）——一律拒', () => {
+  for (const c of ['git --exec-path=/tmp rebase develop', 'git --exec-path=/tmp push', 'GIT_EXEC_PATH=/tmp git rebase develop', 'env GIT_EXEC_PATH=/tmp git push']) {
+    const v = evaluateCommand(c);
+    assert.equal(v.allowed, false, `应拦截：${c}`);
+    assert.equal(v.rule, 'git-exec-path', c);
+  }
+  assert.equal(evaluateCommand('git rebase develop').allowed, true);
 });
 
 test('合并入口：手工 git merge 默认拦、收尾动作与 hatch 放行', () => {
@@ -229,7 +380,11 @@ test('gitSubcommand：env/xargs 包装与带值 flag；非 git 首词返回 null
   assert.equal(gitSubcommand('git push'), 'push');
   assert.equal(gitSubcommand('env -i git push'), 'push');
   assert.equal(gitSubcommand('git -C /repo push'), 'push');
-  assert.equal(gitSubcommand('xargs git push'), 'push');
+  assert.equal(gitSubcommand('xargs git push'), null, 'git 经 xargs：不再解析子命令，调用方按 git-stdin-args 整体拒');
+  assert.equal(gitSubcommand('xargs git'), null);
+  assert.deepEqual(gitCommandTokens('VAR=1 git -C /r rebase --onto develop HEAD~1'), { sub: 'rebase', args: ['--onto', 'develop', 'HEAD~1'], viaXargs: false, foreignExec: false });
+  assert.deepEqual(gitCommandTokens('xargs -n1 git'), { sub: null, args: [], viaXargs: true, foreignExec: false });
+  assert.deepEqual(gitCommandTokens('git --exec-path=/tmp rebase develop'), { sub: 'rebase', args: ['develop'], viaXargs: false, foreignExec: true });
   // 这正是 P0 旁路的根因：首词非 git 时文本层看不见 push
   assert.equal(gitSubcommand('node -e "git push"'), null);
 });
@@ -338,4 +493,30 @@ test('evaluateBranchEdit：develop 上直改技能面/常驻指令被拦（与�
     evaluateBranchEdit({ branch: 'feature/x', repoRoot: '/r', fileRoot: '/r', filePath: '.agents/skills/dockmaster/SKILL.md' }, cfg).allowed,
     true,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 并行分区判定表（2026-12-12 并发优化：口径从「首段」收细到「完整固定前缀」）
+// ---------------------------------------------------------------------------
+
+test('hintsOverlap：完整固定前缀按段判前缀，同首段的不同文件/子目录不再误判相交', () => {
+  const ov = (a, b) => [hintsOverlap(a, b), hintsIntersectExact(a, b)];
+  // 相交：目录 hint 覆盖其下任意路径；同文件；父子目录
+  assert.deepEqual(ov(['src/**'], ['src/net/x.ts']), [true, true]);
+  assert.deepEqual(ov(['src/a.ts'], ['src/a.ts']), [true, true]);
+  assert.deepEqual(ov(['src/net/'], ['src/net/x.ts']), [true, true]);
+  assert.deepEqual(ov(['src/net'], ['src/net/deep/**']), [true, true]);
+  // 不相交：首段相同但固定前缀互不为前缀
+  assert.deepEqual(ov(['src/a.ts'], ['src/b.ts']), [false, false]);
+  assert.deepEqual(ov(['src/net/**'], ['src/ui/**']), [false, false]);
+  assert.deepEqual(ov(['src/net/x.ts'], ['src/ui/y.ts']), [false, false]);
+  assert.deepEqual(ov(['src/app.tsx'], ['src/app.ts']), [false, false], '段前缀比较，不做字符串前缀（app.tsx 不含于 app.ts）');
+  // 多条 hint 取并：任一对相交即相交
+  assert.deepEqual(ov(['docs/**', 'src/a.ts'], ['src/a.ts']), [true, true]);
+  assert.deepEqual(ov(['docs/**', 'src/a.ts'], ['src/b.ts']), [false, false]);
+  // 保守面保留：首段即通配 / 空 hint → 独占相交；反斜杠写法归一
+  assert.deepEqual(ov(['**'], ['docs/**']), [true, true]);
+  assert.deepEqual(ov(['*.md'], ['src/a.ts']), [true, true]);
+  assert.deepEqual(ov([], ['src/a.ts']), [true, true]);
+  assert.deepEqual(ov(['src\\net\\**'], ['src\\net\\x.ts']), [true, true]);
 });

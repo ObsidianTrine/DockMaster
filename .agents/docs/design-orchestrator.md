@@ -88,7 +88,7 @@ Dockmaster 是嵌入宿主项目的自治编排体系：宿主通过 `.agents/wo
 
 | 业界机制 | 本仓对应物 |
 |---|---|
-| worktree 隔离 | `.agents/scripts/feature-branch.mjs`（start/finish/list） |
+| worktree 隔离 | `.agents/scripts/feature-branch.mjs`（start/finish/queue/train/backport/list） |
 | 持久记忆 / 断点续传 | worktree 内 `NOTES.md` 交接约定 |
 | 分子工作单元 | `.agents/workflows/*.md` playbook 家族 |
 | 策略守护 | `.agents/scripts/policy.mjs` 单一策略引擎 + guard-base / policy-worker 薄壳 hook |
@@ -179,8 +179,10 @@ budget:
   max_wall_minutes: 60        # wall-clock 超时（分钟）
   max_test_iterations: 5      # 调试子循环上限（测试失败→修→重跑）
   max_review_iterations: 3    # 审查修复子循环上限（独立于调试计数）
+  max_merge_retries: 2        # 合并冲突 / 整合验证失败打回 worker 的次数上限（超限转 blocked 或留人）
 files_hint:                   # 预期改动范围（glob），供门禁做纯度检查与并行分区
   - app/**
+exclusive: false              # 可选：true = 独占分区，与任何在途任务都不并行（大重构）
 workflows:                    # 注入 worker prompt 的 playbook 文件名（不含 .md）
   - feature-branch
   - docs-sync
@@ -310,12 +312,14 @@ claude -p \
   --permission-mode acceptEdits \
   --allowedTools Edit Write Read Glob Grep "Bash(node .agents/project/gate/test-gate.mjs:*)" \
                "Bash(git add:*)" "Bash(git commit:*)" "Bash(git diff:*)" "Bash(git status)" \
-               "Bash(git log:*)" "Bash(git -C .agents/worktrees/*:*)" \
+               "Bash(git log:*)" "Bash(git show:*)" "Bash(git rebase:*)" \
   --disallowedTools "Bash(git push:*)" "Bash(git tag:*)" "Bash(npm publish:*)" \
+                 "Bash(git rebase -i:*)" "Bash(git rebase --interactive:*)" \
+                 "Bash(git rebase -x:*)" "Bash(git rebase --exec:*)" \
   --settings <orchestrator 生成的 worker 专属 settings 文件>   # 注入 policy-worker.mjs（见 6.10）
 ```
 
-- `acceptEdits` 只自动放行文件编辑类工具；命令执行走 `--allowedTools` 白名单按前缀放行，未列出的 Bash 命令在 headless 下被自动拒绝（fail-closed）。
+- `acceptEdits` 只自动放行文件编辑类工具；命令执行走 `--allowedTools` 白名单按前缀放行，未列出的 Bash 命令在 headless 下被自动拒绝（fail-closed）。`git rebase` 供合并回炉时 worker 自己解冲突（§6.11「整合」）——只动自己的 worktree；交互形态（`-i` / `--interactive`）与 `--exec` / `-x` 进禁用清单（纵深防御，裁决在 policy-worker：见 §6.10 `rebase-args`）。
 - 白名单是**常规约束**，policy-worker hook 是**红线兜底**（白名单配错漏放 push/tag 时仍有硬拦截），两层缺一不可。
 - **Windows 权限墙**：claude CLI 在 Windows 的 shell 工具是 PowerShell，`Bash(...)` 白名单匹配不到 PowerShell 调用——白名单/红线/hook matcher 一律 **Bash + PowerShell 双形态**。
 - `--max-turns` 的 turn = 一次完整的 assistant 消息循环（含其全部工具调用），与 `budget.max_turns` 同语义，直接透传。
@@ -368,15 +372,15 @@ worker 报告 done
 [a] 批准合并   [v] 查看 diff   [r] 驳回(附原因)   [b] 打回重试   [q] 搁置
 ```
 
-- `a` → 调 `feature-branch.mjs finish <task-id>`（自动 rebase + testCmd + --no-ff 合并 + 清理）
+- `a` → 调 `feature-branch.mjs finish <task-id>`（rebase + testCmd 验证在锁外、持锁只落钩——三段式见 §6.11「整合」；rebase 冲突时 finish 退出码 3，卡留在闸门并给出「人工在 worktree 解决 / `retry` 打回 worker」两条出路）
 - `r` → 原因写任务卡，转 `failed/`，保留 worktree 供人查看现场
 - `b` → 补充指令写任务卡，回 `running/`，worker 续做
 - 非交互式等价命令：`approve <task-id>` / `reject <task-id> --reason "..."`（供脚本/其他工具调用）
 
 **分级自动合并**：低风险场景的人工闸门是过度摩擦（Copilot 分级思想）。`gate` 字段 = 本任务允许自动合并的级别上限（**L0 | L1 | L3**，缺省 L3=全人工最保守；L2 核心路径永人工，声明直接拒绝并提示）。审查 0 阻塞后按 `classifyChange` 实际分级裁决：
 
-- **自动合并**（四个条件缺一不可）：任务卡 gate 显式为 L0/L1（L3 永不自动）；实际分级 ∈ L0/L1 且不超 gate 上限；scope_purity 无越界；漂移保险丝未触发（§6.12）。动作 = 直接走 feature-branch finish（与人工 approve 完全同一条合并路径，含最终 testCmd 验证），事件写 `auto_merge`（含分级/gate/迭代数）与 `auto_merge_decision`，`merged` 事件带 `auto: true`——质量漂移统计按此回溯自动合并的回溯失败率。
-- **回人工**：gate=L3；或实际分级 L2/L3；或改动超出 files_hint（范围失控不静默合并）；或 finish 失败（任务留 awaiting-human 等人工 approve）。
+- **自动合并**（四个条件缺一不可）：任务卡 gate 显式为 L0/L1（L3 永不自动）；实际分级 ∈ L0/L1 且不超 gate 上限；scope_purity 无越界；漂移保险丝未触发（§6.12）。动作 = 走 feature-branch finish（与人工 approve 同一条合并路径；门禁已对当前树全量跑过且基准未前进时免验证落钩，否则重跑 testCmd——并发 drain 下就绪后交合并列车在静默点批量整合，见 §6.11「整合」），事件写 `auto_merge`（含分级/gate/迭代数）与 `auto_merge_decision`，`merged` 事件带 `auto: true`——质量漂移统计按此回溯自动合并的回溯失败率。
+- **回人工**：gate=L3；或实际分级 L2/L3；或改动超出 files_hint（范围失控不静默合并）；或 finish 失败——其中 rebase 冲突 / 整合验证失败先打回 worker 重做（有界，§6.11「整合」），回炉达上限或其余 finish 失败才留 awaiting-human 等人工 approve。
 - **元文件豁免**：NOTES.md（finish 自动从分支移除）不计入改动面——worker `git add -A` 会把它带进提交，否则分级与范围检查永远失真。
 - 闸门摘要显示改动分级（`printGateSummary` 输出 `classifyChange` 结果并写 `change_classification` 事件）。
 
@@ -406,7 +410,13 @@ worker 报告 done
 ```
 .agents/scripts/policy.mjs        ← 单一事实来源（零依赖，规则硬编码不可配置关闭）
 ├─ evaluateCommand(cmd)              Bash 红线：发布动作（git push/tag、npm publish）、
-│                                    受保护端口（kill/启动监听/listen 绑定）
+│                                    受保护端口（kill/启动监听/listen 绑定）；
+│                                    rebase-args：git rebase 只放行「同步当前检出的分支」的形态
+│                                    （拒 --exec/-x、--update-refs、--root、交互形态、第二个分支参数
+│                                    （含 `- <分支>`）、非内置的 -s/--strategy（会执行 git-merge-<名字>）——
+│                                    缩写 / 引号 / 环境变量前缀 / --opt=value 等变形同样识别）；
+│                                    git-stdin-args：git 经 xargs 调用的形态一律拒；
+│                                    git-exec-path：--exec-path / GIT_EXEC_PATH 指定别处 git 可执行目录的拒
 ├─ evaluateBranchEdit(...)           分支保护：受保护分支直改拒绝（.md 在合并目标分支放行）；
 │                                    worktree 内编辑与仓库外文件放行（路径归一化比对）
 ├─ classifyChange(files) → L0–L3    改动分级（自动合并的裁决原语）：
@@ -434,14 +444,22 @@ worker 报告 done
 - **`drain [--max N] [--workers N]`**：循环清空 pending 队列。每个任务用**子进程**跑（cmdRun 的熔断走 process.exit，同进程循环会整批退出；子进程隔离后单任务 blocked/failed 不阻塞后续——水密舱）。`--workers N` 并发调度：最多 N 个 run 子进程同时跑，每个任务独立 worktree / 独立会话 / 独立熔断。
 - **死循环防护**：run 子进程正常时任务必离开 pending。并发下按**每任务独立计数**——同一任务被调度 2 次仍在 pending 即拉黑转 blocked/ 并通报（failed 事件留痕，人工 resume 前先修执行环境）。
 - 解析失败的卡跳过不阻塞调度（留在 pending 等 `status` 可见、人工修复）。
-- **结束条件**：无活跃子进程 且 无可调度任务；`--max` 限制总启动数。
+- **结束条件**：无活跃子进程 且 无可调度任务；`--max` 限制总启动数（合并回炉的续跑不是新任务，不计入）。
 - **引擎预检**：drain 启动前预检后端可用性，不可用拒绝启动——杜绝逐卡烧成 blocked。
 
 **并行互斥（分道通航，双层）**：
 
-- **外层——按文件归属分区**（「派发并行任务按文件归属分区」约定的自动化）：新任务与任一在跑任务的 files_hint 经 `hintsOverlap`（policy.mjs）判定相交则跳过、等占位释放再试。判定保守优先：提取 glob 的固定前缀段（`docs/**` → docs，`app/app.pro` → app，首段即通配的裸 `**` → 完全通配），前缀不同才可并行——`docs/**` 与 `scripts/**` 可并行，`app/app.pro` 与 `app/src/**` 保守串行。
+- **外层——按文件归属分区**（「派发并行任务按文件归属分区」约定的自动化）：新任务与任一**在途**任务的改动面相交则不派、等占位释放再试（partition.mjs）。在途 = 改动尚未进基准分支的任务，四路采集（inflight.mjs）：本进程的子进程、别的终端的 `run`（存活任务锁）、交互 agent 认领的卡、合并列车待整合的卡。改动面取两头：声明面 files_hint 经 `hintsOverlap`（policy.mjs）判定——提取 glob 的**完整**固定前缀段按段比较（`docs/**` → docs，`app/src/**` → app/src；`app/app.pro` 与 `app/src/**` 前缀不同可并行，`src/ui` 与 `src/ui/panel.ts` 相交，首段即通配的裸 `**` = 完全通配即独占），外加在途 worktree 的**实际改动面**（卡写窄了照样拦，fleet 记 `partition_overlap`）；卡面 `exclusive: true` = 独占。挑卡按 priority → 评分 / 先到先跑（与串行 `pickNextCard` 同序；`scheduling.humanSlot` 开启时人工卡优先）；队首被在途挡住时与它相交的后车一并等待（不许插队——防独占 / 高优卡被持续插队饿死），不相交的照常填补空位。
 - **内层——任务级互斥锁**（task-lock.mjs）：调度器锁只防"调度器双开"，防不住手动 `run <id>` 撞上在跑的 drain——任务锁（`.agents/state/.run-<task-id>.lock`，记 pid）在 cmdRun 入口、worker spawn 之前持有：同任务后来者拿到明确报错退出（而不是悄悄杀掉前者——旧接管语义在 worker_spawned 事件落盘前有杀不掉的窄窗口，锁让该窗口从根上消失）。持锁进程死亡 = 陈锁自动接管，崩溃恢复语义不变（cleanupOrphanWorker 只在接管后才会遇到活孤儿）；闭环落位（merged/awaiting-human/blocked/failed）即释放；abandon 在闭环存活时拒绝（防误杀）。
 - 质量保险丝（§6.12）与本节正交：降级只影响合并闸门，不影响并行调度。
+
+**整合（2026-12-12 并发优化：门禁即验证、锁内只落钩）**：
+
+- **门禁前预整合**：worker 收工后、门禁开跑前先把任务分支 rebase 到当前基准（`base_sync`）。门禁与审查看的就是即将合入的树；基准此后不再前进的话，整合阶段复用门禁结论免验证落钩（此前门禁跑在开工时的旧基准上，基准一前进结论就作废、整合时全量重跑）。
+- **三段式 finish**（feature-branch.mjs `integrateTask`，finish / queue / train 共用）：锁外 rebase → 锁外 testCmd 验证 → 持锁只做「复查基准 tip 与分支 tip 未变 → merge --no-ff → 清理」（秒级）。验证期间基准被推进 = 验证的不是要合的树，放锁重来（至多 3 次，仍失效回落持锁全量）。两条不变量：**合入的树 == 针对确切基准 tip 验证过的那棵**；整合测试窗口不得与编排器活跃期重叠（预检等静默，上限 10min）。
+- **冲突自愈**：预整合 rebase 冲突当场打回 worker——回炉段（冲突文件、基准上动了这些文件的提交、解决步骤）注入下一个 worker 会话，worker 用 `git rebase` 自己解决后照常过门禁；整合阶段的 rebase 冲突与同步后的验证失败同样打回（finish 以退出码 3 / 4 结构化返回，闭环内自动合并不直接留人）。每次记 `merge_rework`，超过 `budget.max_merge_retries`（缺省 2）转 blocked 或留人工。`start` 为仓库打开 `rerere`：同一处冲突按既往解法自动续跑，不计回炉。
+- **合并列车**：并发 drain 下自动合并卡的整合收口到父进程——子进程就绪即退（`merge_ready`，卡暂居 awaiting-human、不等人批示），父进程在**静默点**（无在途子进程）把就绪卡一批整合（`feature-branch.mjs train` → `integrateBatch`：临时集成分支上串行合并、一批只跑一次门禁、回放前复查 tip；冲突卡隔离、红批退回逐张）。在途未清空时只做免验证落钩。父进程整合期间持各卡任务锁（拿不到的卡本轮不带，仍是就绪态），人工 approve 撞上会拿到明确的「另一进程正在驱动」。批验在临时集成分支上进行，先跑一遍 `setupCmd`（同 `start`，按验证命令同款超时收割）。两把锁：现场锁 `.batch.lock` 罩「建现场 → 验证 → 回放」（现场是固定路径、建链与验证在整合锁之外，同一时间只许一个批量整合动它），`.finish.lock` 只罩「复查 → 回放」；回放前连批验现场本身一起复查，回放时逐张比对落钩的树与验证过的树；拿着现场锁期间，建现场、建链、等整合锁之后都复查它的归属（同步操作会让心跳停更，超过陈锁阈值会被别的批接管），被接管就作废重来、次数有界；复查连续失效的逐张回退与 worktree 清理都在放锁之后才跑；rerere 有既往解法的冲突在建链与回放同样续跑。hotfix 卡合并后同样落回合并欠条。就绪卡的整合方不止并发 drain：串行 `drain` 开头与 `autoapprove` sweep（持调度锁 = 没有 drain 在跑）经 `resumeLeftoverMergeReady` 接续遗留的就绪卡，整合不了的留人（`leaveTrainResultToHuman`）——这两个调用方没有回炉通道。静默点**先整合再派发**：就绪卡尽早合入、分区尽早释放，代价是那一轮门禁期间 worker 空闲。
+- **驱动模型**：并发 drain 是事件驱动的——子进程 exit 回调触发「整合就绪卡 → 派发 → 收官判定」，多次触发串行执行（整合要 await 子进程，期间新的 exit 排队等待，不与整合并发派发）。
 
 ### 6.12 巡检信号源与质量漂移保险丝
 
@@ -572,7 +590,7 @@ CLI 面（`node .agents/scripts/orchestrator.mjs <cmd>`，完整子命令速查�
 | # | 参数 | 默认值 | 理由 |
 |---|---|---|---|
 | 1 | worker 默认后端 | claude-headless（mock 仅测试用） | 项目已有 Claude Code hook 体系，开箱即用；权限策略固定为 §6.4 的 `acceptEdits + allowedTools 白名单 + policy hook 兜底`，禁止 `--dangerously-skip-permissions` |
-| 2 | 预算默认值 | max_turns 50 / max_tokens 500000（可计费口径）/ max_wall_minutes 60 / max_test_iterations 5 / max_review_iterations 3 | 任务卡可逐任务覆盖；缺失字段回落默认值，不允许无预算运行；budgetProfiles 可按引擎校准 |
+| 2 | 预算默认值 | max_turns 50 / max_tokens 500000（可计费口径）/ max_wall_minutes 60 / max_test_iterations 5 / max_review_iterations 3 / max_merge_retries 2 | 任务卡可逐任务覆盖；缺失字段回落默认值，不允许无预算运行；budgetProfiles 可按引擎校准（不含 max_merge_retries——它与引擎无关，只能逐卡覆盖） |
 | 3 | 审查后端 | 同后端新会话（Phase 1 从简） | 交叉模型审查列为演进候选（异构互审，原则 1） |
 | 4 | 漂移降级阈值 | 回溯失败率 > 20% 硬编码 | 与熔断同哲学：保险丝不可配置关闭 |
 | 5 | 引擎授权面 | headless 舰队统一 claude-headless（escalation fallback 同）；ZCode 不启用 | ZCode 不启用——引擎全断时人工兜底；桌面交互照旧 |

@@ -11,7 +11,7 @@ type: bugfix                     # bugfix | feature | docs | deps | refactor
 priority: normal                 # high 先跑
 created_at: 2026-10-01T10:00:00+08:00
 created_by: human
-budget:                          # 可整体省略（回落默认 50 轮/500k tokens/60 分钟/调试 5 次/审查 3 次）
+budget:                          # 可整体省略（回落默认 50 轮/500k tokens/60 分钟/调试 5 次/审查 3 次/合并回炉 2 次）
   max_turns: 50
   max_tokens: 500000
   max_wall_minutes: 60
@@ -23,6 +23,7 @@ gate: L1                         # 允许自动合并的级别上限：L0 仅文
 fastlane: true                   # 可选：跳过 LLM 审查省最大开销（只省审查不省闸门；**gate=L3 卡不生效**——L3 审查保护人审质量，见『fastlane 与 ui_check』）
 tier: ahead-2                    # 可选：车钟档位 前进1-4（接口键 ahead-1..4；见『后端与 tier』）；缺省命中核心路径自动升 前进4
 scratch_only: false              # 可选：产物只落 worktree 非跟踪区不入库——豁免 testCmd 门禁与 XTE no_commit（见『fastlane 与 ui_check』）
+exclusive: false                 # 可选：true = 独占分区，与任何在途任务都不并行（大重构）；裸 ** / 未声明 files_hint 视同独占（见『互斥与并行』）
 research: websearch-fallback     # 可选（feature 提案必填）：调研 brief id 或 todo（上游管线，见 orch-autonomy.md『上游管线』）
 score:                           # 可选：量化评分四因子 1-3 档（纯规则定序用，见 orch-autonomy.md『propose』）
   value: 2
@@ -76,6 +77,7 @@ pending（待泊）→ running（在坞作业）→ reviewing（验船）→ awa
 
 - **blocked/（搁浅）**：worker 自报 stuck、预算/迭代熔断（紧急抛锚）、异常结束。人接手：`resume`（注入事件时间线 + NOTES.md 现场续做，坞长组织拖救）或 `abandon`（转 failed/，worktree 按 `worktree-rescue.md` 清理）。
 - **failed/（退关）**：红线门禁或人工驳回。**红线失败不可调试——改设计，别改门禁**。
+- awaiting-human/ 不一定是等人：并发 drain 下自动合并卡就绪后也暂居这里等合并列车整合（最新裁决 `merge_ready`），整合完成由 drain 父进程落 `merged/`，无需人工批示（见『互斥与并行』『合并列车』）。
 - 运行态（queue/、logs/）不入库；崩溃后重启即从 running/ + events.jsonl 恢复。
 - pending（待泊）的卡若属受限航道（`type: deps` 或 files_hint 命中核心/发布路径），开航前需人工引水确认：`run <id> --pilot-approved`（见 orch-autonomy.md『引水闸』）；未确认的卡在 drain 中被跳过并列入「待引水」清单，队列保留不动。
 
@@ -87,9 +89,10 @@ pending（待泊）→ running（在坞作业）→ reviewing（验船）→ awa
 | 测试修复超 `max_test_iterations` / 审查返工超 `max_review_iterations` | blocked（附失败尾部） |
 | worker 契约块自报验收缺口（`acceptance: m/n` 且 m < 卡内条数）反复未收敛 | 不等门禁直接返工（`acceptance_gap`，与测试修复共用 `max_test_iterations` 计数），超限 blocked |
 | 看门狗（`watchdog.mode: actuate`）连续 2 次判定无实质进展 | kill → blocked |
+| 合并回炉（rebase 冲突 / 整合验证失败）超 `budget.max_merge_retries`（缺省 2） | 门禁前预整合阶段 → blocked；整合阶段 → 留在 awaiting-human 等人工（`merge_rework_limit` 留痕） |
 | 燃油 80%（token/wall） | 软告警 `budget_low_fuel` + 引水传令自动注入收尾令（不熔断） |
 
-全部记 `circuit_breaker` 事件，**永不静默重试**。看门狗缺省 observe 档：每 20 个 worker turn（`watchdog.everyTurns`）由一次性只读 LLM 判断是否空转，疑似只记 `watchdog_suspect`；actuate 是显式配置。每任务最多查 5 次，自身故障记 `watchdog_error`（≤3 条后静默）。瞬时故障（429/网络签名）原地退避重试 60s×attempt ≤3 次（`worker_retry` 留痕），不算熔断。
+上表除「合并回炉超限的整合阶段」（记 `merge_rework_limit`，卡留在闸门）外全部记 `circuit_breaker` 事件，**永不静默重试**。看门狗缺省 observe 档：每 20 个 worker turn（`watchdog.everyTurns`）由一次性只读 LLM 判断是否空转，疑似只记 `watchdog_suspect`；actuate 是显式配置。每任务最多查 5 次，自身故障记 `watchdog_error`（≤3 条后静默）。瞬时故障（429/网络签名）原地退避重试 60s×attempt ≤3 次（`worker_retry` 留痕），不算熔断。
 
 ## 后端与 tier（执行/审查各用什么引擎与模型）
 
@@ -119,7 +122,7 @@ pending（待泊）→ running（在坞作业）→ reviewing（验船）→ awa
 
 ## 权限红线（worker 被什么拦了）
 
-worker 会话注入专属 policy hook：git push/tag、npm publish、受保护端口（workflow.json `protectedPorts`，本仓为空 = 端口红线不启用）一律拒。**发布动作是硬编码红线，任务卡写了也没用**。机器级 dispatcher 一次注册全项目生效（`cp .agents/hooks/policy-dispatch.mjs ~/.agents/hooks/` 后用户级 hook 指向它）——该机器级 dispatch 通道**本仓未注册**，当前红线由会话级 policy hook 把守。
+worker 会话注入专属 policy hook：git push/tag、npm publish、受保护端口（workflow.json `protectedPorts`，本仓为空 = 端口红线不启用）一律拒。worker 能跑的 git 命令是白名单：`git add / commit / diff / status / log / show / rebase`；`rebase` 供合并回炉时 worker 自己解冲突（见『互斥与并行』『合并冲突自愈』），只动自己的 worktree，且**只放行「把当前分支同步到新基准」的形态**（策略规则 `rebase-args`）：交互形态（`-i` / `--interactive` / `--edit-todo`，headless 下开不了编辑器）、`--exec` / `-x`（在每个重放的提交上执行任意命令）、`--update-refs`、`--root`、第二个分支参数（含 `git rebase - <分支>`：`-` 是上一次检出分支的速记）一律拒；`-s` / `--strategy` 只认内置合并策略（自定义策略名会让 git 去执行 `git-merge-<名字>` 这个外部程序）（`--opt=value`、缩写、引号、环境变量前缀等变形同样识别）。另外两条同类收口：git 经 xargs 调用的形态一律拒（`git-stdin-args`——子命令与参数可能来自标准输入，把 git 命令连同参数写全）；`git --exec-path=<dir>` / `GIT_EXEC_PATH` 指定别处 git 可执行目录的形态一律拒（`git-exec-path`）。**发布动作是硬编码红线，任务卡写了也没用**。机器级 dispatcher 一次注册全项目生效（`cp .agents/hooks/policy-dispatch.mjs ~/.agents/hooks/` 后用户级 hook 指向它）——该机器级 dispatch 通道**本仓未注册**，当前红线由会话级 policy hook 把守。
 
 ## fastlane 与 ui_check（提速与 UI 冒烟）
 
@@ -131,5 +134,9 @@ worker 会话注入专属 policy hook：git push/tag、npm publish、受保护�
 
 - **调度器锁**：drain / nightly / scan --run / watch 共用一把（`.scheduler-lock.json`），后来者提示退出；持锁进程死 = 陈锁自动接管。手动 `run <id>` 不抢调度器锁。
 - **任务锁**：每卡 `.run-<task-id>.lock`——同一泊位（worktree）不允许两个进程同时驱动（两个 worker 会写同一个 worktree）；人工 agent 经 feature-branch start 认领同一把锁（claim-before-execute，见 orch-ecosystem.md『与 feature-branch 的关系』）。**人工批示与自动批示共用这把任务锁**：`approve` / `retry` 从动作开始到 finish 合并返回全程持锁，锁被别的进程持有时 `approve` / `reject` / `retry` 一律拒绝并点名持有者（pid + 动作）；自动批示 sweep 逐卡动作前复查卡仍在 `awaiting-human/`，finish 返回时卡已离开闸门则不记 `merged`、本轮 sweep 余卡照常处理。不经 orchestrator 的人工直跑 `feature-branch finish` 只持 `.finish.lock`，不在这把锁的覆盖内。**人工认领的持久记录是事件链里的 `manual_claimed`，不是任务锁**（start 只短暂持锁、进程退出即释放）——孤儿自愈按 `manual_claimed`（最后一条 `worker_spawned` 之后，或全链无 spawn）识别人工属主：既不自动续跑（防与人工 agent 双写同一 worktree），也不落 blocked（撤销人工现场），只落 fleet 观测事件 `orphan_heal_manual_claimed` 留痕、不动卡。
-- **并行 drain**：`drain --workers 3` 最多 3 卡同跑，按 files_hint 分区互斥（`docs/**` 与 `test/**` 可并行；裸 `**` = 独占）。想让任务可并行，把 files_hint 收窄到独立目录。`gatewayAdmin: true` 的仓库并发还受 **供给闸**（见 orch-supply.md『worker 并发供给闸』）约束：有效并发 = min(请求并发, provider 容量)——上游没解锁 `max_concurrency>=2` 时请求多档也只跑单 worker（fail-safe，防 429 烧上游）。
-- **编排器 × 人工 finish 撞窗**（2026-11-22）：闭环在门禁跑套件的 5–9 分钟窗口里做卡片流转/worktree 清理，会撞宿主仓 host-guard 哨兵（fail-closed 必红）。不做全程互斥（编排器 mutation 散布全 run 生命周期，持锁会饿死并发 finish）；改走两条路：feature-branch finish 门禁开跑前**预检活跃任务锁**（命中秒级拒绝，`AGENTS_ALLOW_COLLISION_WINDOW=1` 可豁免）+ host-guard 归因落 marker（worktree 的 `node_modules/.orch-collision.flag`）→ finish 读到**等静默自动重跑门禁一次**。编排器侧无需任何配合改动。
+- **并行 drain**：`drain --workers 3` 最多 3 卡同跑，按改动面分区互斥（`docs/**` 与 `test/**` 可并行；裸 `**` / 未声明 files_hint、卡面 `exclusive: true` = 独占）。想让任务可并行，把 files_hint 收窄到独立目录。`gatewayAdmin: true` 的仓库并发还受 **供给闸**（见 orch-supply.md『worker 并发供给闸』）约束：有效并发 = min(请求并发, provider 容量)——上游没解锁 `max_concurrency>=2` 时请求多档也只跑单 worker（fail-safe，防 429 烧上游）。
+- **编排器 × 人工 finish 撞窗**（2026-11-22）：闭环在门禁跑套件的 5–9 分钟窗口里做卡片流转/worktree 清理，会撞宿主仓 host-guard 哨兵（fail-closed 必红）。不做全程互斥（编排器 mutation 散布全 run 生命周期，持锁会饿死并发 finish）；改走两条路：feature-branch finish 验证开跑前**预检活跃任务锁**（命中则**等静默**再开跑，上限 10min；`AGENTS_ALLOW_COLLISION_WINDOW=1` 可豁免）+ host-guard 归因落 marker（worktree 的 `node_modules/.orch-collision.flag`）→ finish 读到**等静默自动重跑门禁一次**。整合测试在锁外进行、`.finish.lock` 只罩落钩（见 feature-branch.md『合并回基准分支』）。
+- **分区怎么判**（2026-12-12）：「在途」= 改动尚未进基准分支的任务，不只本进程的子进程——别的终端在跑的 `run`（存活任务锁）、交互 agent 经 feature-branch start 认领的卡、合并列车待整合的卡都登记在案。候选卡与任一在途的**声明面**（files_hint，完整固定前缀按段比较：`src/ui` 与 `src/ui/panel.ts` 相交，`src/ui` 与 `src/uix/` 不相交）或**实际改动面**（在途 worktree 里真实改动的文件——卡写窄了照样拦，fleet 记 `partition_overlap`）相交就不派。挑卡与串行 drain 同一把钥匙（priority → 评分 / 先到先跑；`scheduling.humanSlot` 开启时人工卡优先）；队首被在途挡住时，与它改动面相交的后车一并等待（**不许插队**——否则独占 / 高优卡会被低优卡持续插队饿死），不相交的照常填补空位。
+- **门禁前预整合**（2026-12-12）：worker 收工后、门禁开跑前，编排器先把任务分支 rebase 到当前基准（记 `base_sync`）。门禁与审查看的就是即将合入的树——基准在开工后前进过，不必等到整合阶段才发现；基准此后不再前进的话，门禁结论直接用于**免验证落钩**（此前门禁跑在旧基准上，整合时多半要全量重跑）。worktree 有未提交改动时跳过同步，留给整合阶段。
+- **合并冲突自愈**（2026-12-12）：预整合时 rebase 冲突当场打回 worker——卡留在 `running/`，回炉指令（冲突文件清单、基准上动了这些文件的提交、解决步骤）注入下一个 worker 会话，worker 用 `git rebase` 自己解决后照常过门禁。整合阶段（approve / 自动合并 / 合并列车）的 rebase 冲突与同步后的整合验证失败（文本合得上、行为合不上——回炉段带失败输出尾部）同样打回；人工 `approve` 遇这两种情形分别以退出码 3 / 4 结束并打印两条出路。回炉有界：每次记 `merge_rework`，超过卡面 `budget.max_merge_retries`（缺省 2）→ 门禁前预整合阶段转 `blocked/`（`circuit_breaker` reason `max_merge_retries`），整合阶段留在 `awaiting-human/` 等人工（`merge_rework_limit`，两条出路：人工在 worktree 解决后 approve / `retry` 带指令续做）。`start` 为仓库打开 `rerere`：同一处冲突按既往解法自动续跑，不计回炉。
+- **合并列车**（2026-12-12）：并发 drain 下自动合并卡的整合收口到 drain 父进程——子进程过完门禁与审查后报到「就绪」（`merge_ready`）即退出，卡暂居 `awaiting-human/`（**不是等人批示**）；父进程在**静默点**（无在途子进程）把就绪卡一批整合，**一批只跑一次门禁**（冲突卡隔离、红批退回逐张，入口见 feature-branch.md『合并列车』）。在途未清空时只做免验证落钩：门禁结论仍有效的卡即时合入，结论已失效的卡等静默点重验。父进程崩在半路遗留的就绪卡不会没人管：下次 `drain`（串行 / 并发都算）一开始就接续整合，`autoapprove` sweep 拿到调度锁时也接续（它不把就绪卡当超时批示；别处还有任务在跑时只做免验证落钩，不为批验干等静默），整合不了的留人；想立刻处理某张可 `approve <id>`。静默点**先整合再派发**——就绪卡尽早合入、它占的分区尽早释放，代价是那一轮门禁期间 worker 空闲。拿不到任务锁的卡本轮不带（`busy`），仍是就绪态。人工闸门卡（L2/L3）不走列车，`approve` 仍是即时合并；合并队列（`feature-branch.mjs queue`）避让列车名下的卡。

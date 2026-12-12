@@ -9,6 +9,7 @@
 ### T-4. 闭环主路径回归锚（P0，2026-12-11 评审新增）
 - 现状：`.agents/tests/` 下没有任何用例 import 或 spawn `.agents/scripts/orchestrator.mjs`——闭环唯一自动验证是 `drill`，而它只覆盖 mock happy path（submit → run → awaiting-human），且只在 CI 独立 job 跑，**不在 `test-gate.mjs` 的六项里**。同样无直接单测的还有：`feature-branch.mjs`（980 行合并主路径）、`hooks/push-gate.mjs`（616 行 push 安全闸）、`reconcile.mjs` / `research.mjs` / `spec` / `sail` / `schedule` / `notify`。改坏 `cmdRun` 的状态迁移，`npm test` 与本地门禁仍会全绿。
 - 待做：① `drill --backend mock` 并入 `test-gate.mjs`（秒级、不烧钱、不碰真队列）；② 补 `feature-branch finish` 的真实 git 拓扑单测（rebase / testCmd / `--no-ff` / NOTES 清理 / 零提交拒绝）；③ 补 push-gate 判定表单测（保护分支放行与拦截、defer 形态、HEAD 变化即失效）。
+- 进度（2026-12-12，并发整合优化 `feature/parallel-integration`）：② 已补——`tests/integration.test.mjs`（finish 整合核心：落后 rebase / 快捷路径 / 复查失效 / 冲突退出 / rerere / 零提交 / 并发）与 `tests/merge-train.test.mjs`（批量整合）；另补 `tests/parallel-drain.test.mjs`（编排器闭环级：临时港 mock 真跑 `run` / `drain`——预整合、冲突回炉、合并列车、分区），「没有任何用例 spawn orchestrator.mjs」的现状部分收口。独立审查回归同日补入：批量整合的锁纪律（复查失效重新组批 / 连续失效退回逐张）、批验现场 setupCmd、分支消失、回合并欠条、合并队列避让列车、单卡复查回落锁内全量，以及列车生命周期（整合时冲突回炉 e2e、超限留人、任务锁被占、串行 drain 与 autoapprove sweep 接续）。① ③ 仍待做。
 - 前置：无。**这是 T-2 拆分开工的前提**——先有锚再动刀。
 
 ### T-5. 单任务急停 `stop <task-id>`（P0，2026-12-11 评审新增）

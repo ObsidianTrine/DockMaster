@@ -123,22 +123,25 @@ export function envPrefixSpan(tokens, start, hatches = []) {
   return { i, auth, sPayload };
 }
 
-/** git 命令检测：env/赋值前缀剥离（envPrefixSpan）→ xargs 包装剥离 → git [flag 参数...]
- *  <子命令>，兼容 -C repo / -c a=b 等带值 flag。`VAR=x git push`、`env -i git push`、
- *  `… | xargs git push` 均曾被判「非 git 命令」漏拦（2026-10-31 评测集问题 1/3）。 */
-export function gitSubcommand(cmd) {
+/**
+ * git 命令解析：env/赋值前缀剥离（envPrefixSpan）→ xargs 包装剥离 → git [flag 参数...]
+ * <子命令> <参数...>，兼容 -C repo / -c a=b 等带值 flag。`VAR=x git push`、`env -i git push`、
+ * `… | xargs git push` 均曾被判「非 git 命令」漏拦（2026-10-31 评测集问题 1/3）。
+ * 返回 null（不是 git 命令）或 { sub, args, viaXargs, foreignExec }：sub 为第一个子命令（没有子
+ * 命令时为 null——经 xargs 时它来自标准输入，调用方据此拒）；args 是子命令之后的参数词；
+ * foreignExec = 指定了别处的 git 可执行目录（--exec-path=<dir> / GIT_EXEC_PATH）——旧版 git 的
+ * 子命令是外部脚本，等于让 git 去跑那个目录里的程序。
+ */
+export function gitCommandTokens(cmd) {
   const tokens = String(cmd).trim().split(/\s+/);
   const { i: start } = envPrefixSpan(tokens, 0);
   let j = start;
-  // xargs 包装：跳过 xargs 本体与 flag；-n/-P/-s/-E/-L/-I/-a 带独立值时连值跳。
-  // 未知 flag 不吞值——把后续 'git' 当命令拦，落安全侧。
+  let foreignExec = tokens.slice(0, start).some((t) => /^GIT_EXEC_PATH=/.test(t));
+  // xargs 包装：xargs 之后只要出现 git 这个词就按「git 经 xargs 调用」论处（调用方一律拒）——
+  // xargs 的取值 flag 因平台而异（-J / -d / -I…），按 flag 逐词推断哪个是命令并不可靠
   if (/^xargs(\.exe)?$/i.test(basename(tokens[j]))) {
-    j += 1;
-    while (j < tokens.length && tokens[j].startsWith('-')) {
-      const valueFlag = /^-(?:n|P|s|E|L|I|a)$/i.test(tokens[j]);
-      j += 1;
-      if (valueFlag && j < tokens.length && !tokens[j].startsWith('-')) j += 1;
-    }
+    if (tokens.slice(j + 1).some((t) => /^git(\.exe)?$/i.test(t))) return { sub: null, args: [], viaXargs: true, foreignExec: false };
+    return null;
   }
   if (tokens[j] !== 'git') return null;
   for (let k = j + 1; k < tokens.length; k++) {
@@ -147,10 +150,102 @@ export function gitSubcommand(cmd) {
       k += 1; // 带值 flag：跳过它的参数
       continue;
     }
+    if (t === '--exec-path' || t.startsWith('--exec-path=')) foreignExec = true;
     if (t.startsWith('-')) continue; // --quiet 等无值 flag
-    return t; // 第一个子命令
+    return { sub: t, args: tokens.slice(k + 1), viaXargs: false, foreignExec }; // 第一个子命令
   }
-  return null;
+  return { sub: null, args: [], viaXargs: false, foreignExec };
+}
+
+/** git 子命令（gitCommandTokens 的常用切片）：非 git 命令返回 null。 */
+export function gitSubcommand(cmd) {
+  return gitCommandTokens(cmd)?.sub ?? null;
+}
+
+/**
+ * `git rebase` 的参数裁决（worker 白名单放行 rebase 后的红线收口，2026-12-12 独立审查阻塞项）：
+ * 自治会话里的 rebase 只用来把当前检出的分支同步到基准——不开编辑器、不执行任意命令、不动别的分支。
+ *   --exec / -x（含 =形态、缩写 --ex…、短选项簇）    每个提交后跑任意 shell，等于把发布红线整个让出去
+ *   -s / --strategy 取值不在内置策略里                git 会去执行 git-merge-<取值> 这个外部程序
+ *   --update-refs（含缩写）                          顺手改写别的分支引用
+ *   -i / --interactive / --edit-todo（含缩写）        开编辑器：headless 下只会挂到超时
+ *   --root                                            从根提交重放整条历史，不是「同步到基准」；带分支时动的还不是当前分支
+ *   第二个位置参数 <branch>（`git rebase a b`、`--onto a b <branch>`、`git rebase - b`）  rebase 的不是当前分支
+ *     —— 单独的 `-` 是 `@{-1}`（上一次检出的分支）的速记，git 同样把它当 upstream，按位置参数计
+ * 取值与选项分离的选项（--onto / --strategy / -X / --empty…，含缩写）后面那个词不算位置参数；
+ * `--opt=value` 形态的取值已附着，**不再吞下一个词**（`--onto=X -xcmd` 曾因此漏拦）；认不出的词形
+ * 一律按位置参数计（宁可多拦）。词先剥引号与反斜杠（"--e"xec、-\x 到 git 那里都是 --exec / -x）；
+ * 受限选项按「是它的前缀」从严识别（--ex 即 --exec；git 本就不接受的歧义缩写一并拒）。
+ * 返回拒绝理由；null = 放行。
+ */
+export function rebaseVerdict(args) {
+  const RESTRICTED = ['--exec', '--edit-todo', '--interactive', '--update-refs', '--root'];
+  const VALUE_OPTIONS = ['--onto', '--strategy-option', '--whitespace', '--empty'];
+  const MERGE_STRATEGIES = new Set(['recursive', 'ort', 'resolve', 'octopus', 'ours', 'subtree']);
+  // --strategy 及其缩写；`--strategy-…` 开头的是 --strategy-option（取值是合并选项，不是策略名）。
+  // 两边都匹配的缩写（--st）git 本就判歧义报错，这里按策略名校验取值，落安全侧
+  const isStrategyOption = (name) => '--strategy'.startsWith(name) && !name.startsWith('--strategy-');
+  const deny = (what) => `git rebase ${what}：自治会话里的 rebase 只用来同步当前检出的分支——不带 --exec/-x、--update-refs、--root、交互形态（-i / --interactive / --edit-todo），也不带第二个分支参数`;
+  const denyStrategy = (value) => `git rebase -s/--strategy ${value}：只认 git 内置的合并策略（${[...MERGE_STRATEGIES].join(' / ')}）——自定义策略名会让 git 去执行 git-merge-<名字> 这个外部程序`;
+  let positionals = 0;
+  let expectValue = false; // 下一个词是取值（不计位置参数）
+  let expectStrategy = false; // 下一个词是 -s / --strategy 的取值
+  let optionsDone = false;
+  for (const raw of args) {
+    const tok = String(raw).replace(/["'\\]/g, '');
+    if (expectValue) {
+      expectValue = false;
+      continue;
+    }
+    if (expectStrategy) {
+      expectStrategy = false;
+      if (!MERGE_STRATEGIES.has(tok)) return denyStrategy(tok);
+      continue;
+    }
+    if (!optionsDone && tok === '--') {
+      optionsDone = true;
+      continue;
+    }
+    if (!optionsDone && tok.startsWith('--')) {
+      const eq = tok.indexOf('=');
+      const name = eq >= 0 ? tok.slice(0, eq) : tok;
+      if (RESTRICTED.some((o) => o.startsWith(name))) return deny(tok);
+      if (isStrategyOption(name)) {
+        if (eq >= 0 && !MERGE_STRATEGIES.has(tok.slice(eq + 1))) return denyStrategy(tok.slice(eq + 1));
+        if (eq < 0) expectStrategy = true;
+      } else if (eq < 0 && VALUE_OPTIONS.some((o) => o.startsWith(name))) {
+        expectValue = true;
+      }
+      continue;
+    }
+    if (!optionsDone && tok.startsWith('-')) {
+      if (tok === '-') { // @{-1} 的速记：按位置参数计（`git rebase - develop` 动的是 develop）
+        positionals += 1;
+        continue;
+      }
+      for (let k = 1; k < tok.length; k++) {
+        const ch = tok[k];
+        if (ch === 'x' || ch === 'i') return deny(tok);
+        if (ch === 's') { // -s<策略>：取值附着在后面；没附着则下一个词是取值
+          const attached = tok.slice(k + 1);
+          if (attached) {
+            if (!MERGE_STRATEGIES.has(attached)) return denyStrategy(attached);
+          } else {
+            expectStrategy = true;
+          }
+          break;
+        }
+        if (ch === 'X' || ch === 'C') { // 取值附着在后面，或写成下一个词（-X ours / -C 3）
+          if (k === tok.length - 1) expectValue = true;
+          break;
+        }
+        if (ch === 'S') break; // 可选取值只认附着形态（-S<keyid>）：下一个词不是它的值
+      }
+      continue;
+    }
+    positionals += 1;
+  }
+  return positionals >= 2 ? deny('<branch> 位置参数') : null;
 }
 
 /** 发版授权 hatch（`<envPrefix>_ALLOW_RELEASE=1` 命令前缀）唯一放行的形态——
@@ -645,7 +740,24 @@ function evaluateSegments(command, depth) {
     const t = seg.split(/\s+/);
     const { i, auth } = envPrefixSpan(t, 0, HATCHES);
     const bare = t.slice(i).join(' ');
-    const sub = gitSubcommand(seg);
+    const gc = gitCommandTokens(seg);
+    const sub = gc?.sub ?? null;
+    // git 经 xargs 调用：子命令与参数都可能来自标准输入（`echo push | xargs git`、
+    // `echo "--exec git push" | xargs git rebase develop`），文本层看不见；xargs 的取值 flag 又
+    // 因平台而异（-J / -d…），解析不可靠——git 命令不经 xargs，一律拒
+    if (gc?.viaXargs) {
+      return { allowed: false, rule: 'git-stdin-args', reason: 'git 命令经 xargs 调用时，子命令与参数可能来自标准输入，文本策略看不见——把 git 命令连同参数写全' };
+    }
+    // 指定别处的 git 可执行目录：旧版 git 的子命令是外部脚本，等于让 git 去跑那个目录里的程序
+    if (gc?.foreignExec) {
+      return { allowed: false, rule: 'git-exec-path', reason: 'git --exec-path=<dir> / GIT_EXEC_PATH 指定的是「去哪个目录找 git 子命令程序」——自治会话只用系统自带的 git' };
+    }
+    // worker 白名单放行 git rebase（合并回炉要 worker 自己同步分支）后的红线收口：--exec 能跑
+    // 任意命令（含 push / tag / publish），第二个分支参数能改写非当前分支——逐参数裁决
+    if (sub === 'rebase') {
+      const why = rebaseVerdict(gc.args);
+      if (why) return { allowed: false, rule: 'rebase-args', reason: why };
+    }
     // 合并入口收口（2026-12-09）：手工 git merge 会绕过 feature-branch finish 的 rebase、
     // testCmd、.finish.lock 串行化与 worktree 清理。finish 内部直接 execFileSync('git', ...)
     // 不经过本策略，不受影响；--abort/--continue/--quit 是收尾动作，放行。
@@ -869,67 +981,59 @@ export function audit({ hook, tool, decision, reason, target }) {
 // 并行调度分区（多 worker 按 files_hint 分区派任务，docs 10.6）
 // ---------------------------------------------------------------------------
 
+/** 每条 hint 取首个通配段之前的固定前缀全段：`src/net/x.ts` → `src/net/x.ts`，
+ *  `src/**` → `src`，`.github/workflows/` → `.github/workflows`；反斜杠写法归一为正斜杠。
+ *  任一 hint 首段即通配（`**`、`*.md`——可能命中任何路径）→ 返回 null（独占）。 */
+function hintFixedPrefixes(hints) {
+  const set = new Set();
+  for (const h of (hints ?? []).map((x) => String(x).replace(/\\/g, '/'))) {
+    const fixed = [];
+    for (const seg of h.split('/')) {
+      if (seg.includes('*') || seg.includes('?')) break;
+      if (seg) fixed.push(seg);
+    }
+    if (!fixed.length) return null; // 完全通配 → 独占
+    set.add(fixed.join('/'));
+  }
+  return set;
+}
+
+/** 两个固定前缀是否可能覆盖同一文件：相等，或一方是另一方的上级目录（按段，不做字符串前缀）。 */
+function prefixesIntersect(x, y) {
+  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+}
+
 /**
  * 判定两个任务的 files_hint 是否可能改动同一片文件（并行互斥判定）。
- * 保守规则（宁可串行不可冲突）：
- *   - 提取 glob 的**固定前缀段**（通配符出现之前的段）：`docs/**` → ['docs']，
- *     `src/app.ts` → ['src','app.ts']，裸 `**`/`*.md`（首段即通配）→ []（完全通配）；
- *   - 任一前缀为空（首段即通配，可能命中任何路径）→ 相交（独占）；
- *   - 否则比较首段：`src/**` 与 `docs/**` 首段不同 → 可并行；`src/app.ts` 与
- *     `src/net/x.ts` 首段同为 src → 保守相交。
+ * 口径（2026-12-12 并发优化）：比较**完整固定前缀**，按段判父子——`src/a.ts` 与 `src/b.ts`、
+ * `src/net/**` 与 `src/ui/**` 可并行；`src/**` 与 `src/net/x.ts` 相交。此前只比首段，
+ * 单一顶层目录下的项目（代码都在 src/ 或 .agents/ 下）任意两张卡两两相交，
+ * 并发调度的实际并发度退化为 1。
+ * 保守面保留（宁可串行不可冲突）：任一 hint 首段即通配 / 未声明 → 相交（独占）。
  */
 export function hintsOverlap(a, b) {
-  const norm = (hints) => (hints ?? []).map((h) => String(h).replace(/\\/g, '/'));
-  const prefixesOf = (hints) => {
-    const set = new Set();
-    for (const h of norm(hints)) {
-      const fixed = [];
-      for (const seg of h.split('/')) {
-        if (seg.includes('*') || seg.includes('?')) break;
-        fixed.push(seg);
-      }
-      if (!fixed.length) return null; // 该 hint 完全通配 → 独占
-      set.add(fixed[0]);
-    }
-    return set;
-  };
-  const A = prefixesOf(a);
-  const B = prefixesOf(b);
+  const A = hintFixedPrefixes(a);
+  const B = hintFixedPrefixes(b);
   if (!A || !B) return true;
   if (!A.size || !B.size) return true;
-  for (const s of A) if (B.has(s)) return true;
+  for (const x of A) {
+    for (const y of B) {
+      if (prefixesIntersect(x, y)) return true;
+    }
+  }
   return false;
 }
 
 /**
- * files_hint 与路径清单是否相交（**文件级精确口径**，比 hintsOverlap 的顶层段口径更细；
- * 先例 drafts-gc.pathsOverlap 同款思路）。每条 hint 取第一个通配段之前的固定前缀全段：
- * `src/store/data.ts` → `src/store/data.ts`，`src/**` → `src`，`.github/workflows/` →
- * `.github/workflows`；任一对相等或互为路径前缀即相交。
- * 专供引水闸（pilotageReason）：顶层段口径下 `src/store/data.ts` 与 `src/app.ts` 首段
- * 同为 src 即判相交，src/ 下任何卡全撞闸、drain 永不派出（2026-11-16 夜航实证：性能卡
- * 整夜 pending）。引水是「人审」语义而非「并行互斥」语义——只有 hint 与清单真重叠
- * （同文件 / 清单条目目录下）才值得人审，故并行分区继续用 hintsOverlap 的保守粗口径，
- * 不改其本体。
+ * files_hint 与路径清单是否相交（引水闸的文件级精确口径；与 hintsOverlap 同一套前缀判定）。
+ * 专供引水闸（pilotageReason）：只有 hint 与清单真重叠（同文件 / 清单条目目录下）才值得
+ * 人审——2026-11-16 夜航实证：粗口径下 src/ 下任何卡全撞闸、drain 永不派出。
  * 保守面保留（宁误勿漏）：完全通配（**、*）→ 独占相交；未声明 files_hint → 相交（与
  * hintsOverlap「未声明 = 独占」同款）；清单为空 → 不相交（航道未设限）。
  */
 export function hintsIntersectExact(a, b) {
-  const prefixesOf = (hints) => {
-    const set = new Set();
-    for (const h of (hints ?? []).map((x) => String(x).replace(/\\/g, '/'))) {
-      const fixed = [];
-      for (const seg of h.split('/')) {
-        if (seg.includes('*') || seg.includes('?')) break;
-        if (seg) fixed.push(seg);
-      }
-      if (!fixed.length) return null; // 完全通配 → 独占
-      set.add(fixed.join('/'));
-    }
-    return set;
-  };
-  const A = prefixesOf(a);
-  const B = prefixesOf(b);
+  const A = hintFixedPrefixes(a);
+  const B = hintFixedPrefixes(b);
   if (!A || !B) return true;
   if (!B.size) return false; // 清单为空 = 航道未设限（调用方另有守卫，纯函数口径自洽）
   if (!A.size) return true; // 未声明 files_hint = 可能动任何文件 → 保守相交

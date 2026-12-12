@@ -4,8 +4,18 @@
 
 ### Changed
 
+- **整合重构——门禁即验证、锁内只落钩（2026-12-12 并发优化）**：`feature-branch.mjs finish` 改为三段式：锁外 rebase → 锁外 `testCmd` 验证 → 持锁只做「复查基准 tip 与分支 tip 未变 → merge --no-ff → 清理」。`.finish.lock` 只罩秒级落钩，并发 finish 的验证不再互相排队；验证期间基准被推进则放锁重来（至多 3 次，仍失效回落持锁全量）。不变量不变：合入的树必须是针对确切基准 tip 验证过的那棵。撞窗预检由「命中即拒绝」改为**等编排器静默**（上限 10min，等待在锁外）。
+- **门禁前预整合**：worker 收工后、门禁开跑前先把任务分支 rebase 到当前基准（`base_sync` 事件）——门禁与审查看的就是即将合入的树，门禁结论直接用于免验证落钩（此前门禁跑在旧基准上，整合时多半要全量重跑）。
+- **合并冲突自愈（有界）**：预整合时 rebase 冲突当场打回 worker——回炉指令（冲突文件、基准上动了这些文件的提交、解决步骤）注入下一个 worker 会话，worker 用 `git rebase` 自己解决；整合阶段（approve / 自动合并 / 合并列车）的 rebase 冲突与同步后的整合验证失败同样打回（串行 drain 缺省路径此前遇这两种情形直接退出、把卡留给人工）。回炉次数受卡面 `budget.max_merge_retries`（缺省 2）约束，超限转 blocked 或留人工。`start` 为仓库打开 `rerere` 与 `merge.conflictStyle zdiff3`（Git ≥ 2.35；已显式设置则不覆盖）。
+- **并发 drain 分区精确化**：分区对照面由「本进程子进程的 files_hint」扩到**在途登记**（子进程 ∪ 别的终端的 `run` ∪ 交互 agent 认领的卡 ∪ 合并列车待整合的卡），判定面由声明面扩到在途 worktree 的**实际改动面**（卡写窄了照样拦，fleet 记 `partition_overlap`）；`hintsOverlap` 由首段前缀改为完整固定前缀按段比较（`app/app.pro` 与 `app/src/**` 现在可并行）。挑卡按优先级（与串行 drain 同序，`scheduling.humanSlot` 仍优先人工卡）；队首被在途挡住时与它相交的后车不许插队。
+- **合并列车**：并发 drain 下自动合并卡的整合收口到 drain 父进程——子进程就绪即退（`merge_ready`），父进程在静默点把就绪卡一批整合、**一批只跑一次门禁**；在途未清空时只做免验证落钩。遗留的就绪卡有接续方：串行 `drain` 开头与 `autoapprove` sweep 都接续整合（sweep 不再把就绪卡当超时批示；别处还有任务在跑时只做免验证落钩），整合不了的留人；拿不到任务锁的卡本轮不带，仍是就绪态。人工闸门卡不走列车，`approve` 仍是即时合并。
+- 合并队列 `feature-branch.mjs queue`：与基准或前序候选冲突的卡当场隔离（不再砍队尾），批验红了退回逐张整合定位元凶（不再缩批重跑）；不再因活跃编排器任务锁拒绝启动，改为等其静默。批验前在临时集成分支跑一遍 `setupCmd`（按验证命令同款超时收割）；新增批验现场锁 `.batch.lock`——现场是固定路径、建链与验证在整合锁之外，同一时间只许一个批量整合动它；回放前连批验现场一起复查，回放时逐张比对落钩的树与验证过的树；候选之间冲突但 rerere 有既往解法的，建链与回放都按既往解法续跑；回放失败先把主检出还原；回放前复查失效的逐张回退、以及合并后的 worktree 清理都在放锁之后跑；候选分支被别处合并清理的按 `gone` 跳过；hotfix 卡合并后同样落回合并欠条；避让等合并列车整合的卡。
+- **已被别的整合合入、只是分支 / worktree 没清干净的卡**（如合并列车合完就崩、卡没落位）：`finish` / `approve` / 合并队列 / 合并列车不再撞零提交门、也不按「漏提交」跳过，而是补完清理并按已合并落位、记真正的那笔合并提交。只认「基准分支上有一笔合并提交的第二父提交正是它的 tip」的形态——从没提交过的分支不算，防假合并门不放宽。
+- `finish` 的 rebase 冲突改为**退出码 3** + 冲突文件清单落 `.agents/state/merge-conflicts/<task-id>.json`，整合验证失败改为**退出码 4**；`approve` 遇这两种情形分别以 3 / 4 退出并打印「人工解决 / retry 打回」两条出路（卡留在闸门）。
+- worker 白名单放行 `git rebase`（`-i` / `--interactive` / `-x` / `--exec` 进禁用清单）；策略引擎新增 `rebase-args` 规则——只放行「把当前检出的分支同步到新基准」的形态，`--exec` / `-x`、`--update-refs`、`--root`、交互形态与第二个分支参数（含 `git rebase - <分支>`）一律拒（缩写、引号、环境变量前缀、`--opt=value` 等变形同样识别）；`-s` / `--strategy` 只认内置合并策略（自定义策略名会让 git 去执行 `git-merge-<名字>`）。另增 `git-exec-path` 规则：`git --exec-path=<dir>` / `GIT_EXEC_PATH` 指定别处 git 可执行目录的形态拒。
+- `stats`：逐卡新增 `merge_conflicts` / `merge_reworks`，汇总新增 `total_merge_conflicts` / `total_merge_reworks` 与 `integration`（整合验证按形态计数、整合锁等待 / 验证耗时均值）；既有字段不动。
 - **分支模型（Plan A+B）**：任务卡新增 `kind` 车道（`feature` 缺省 / `hotfix` / `chore` / `spike`），分支前缀、合并队列顺序与回合并义务由车道决定；`hotfix` 改为**主干先行**（修复落 `baseBranch`，再由 `backport` 拣选到 `productionBranch`），废弃「从生产分支开分支再回合主干」的旧路径（该路径的回合并义务只能靠人记）。
-- `feature-branch.mjs` 新增**合并队列**（merge train）：一批候选合并后跑一次 `testCmd`，红则缩批定位元凶；单卡 `finish` 路径不变。
+- `feature-branch.mjs` 新增**合并队列** `queue`：一批候选合并后跑一次 `testCmd`（冲突隔离、红批退回逐张的行为见上方 Changed）；单卡 `finish` 路径不变。
 - `workflow.json` 新增 `productionBranch`（缺省 `main`）：`hotfix` 的回合并目标。
 - **分支模型（Plan A）**：`develop` 成为活跃开发/集成分支（feature-branch 的起点与合并目标），`main` 收紧为发布分支，只接受经人工授权的 `develop` 发布合入。`workflow.json.baseBranch=develop`，`baseBranches` 仍保护 `main`。
 - **Node 基线提升到 ≥ 22**（`.nvmrc` 固定 24）：`package.json.engines`、CI 矩阵与全部文档同步。
@@ -16,6 +26,13 @@
 
 ### Added
 
+- `feature-branch.mjs train --result <file> [--gate <id>=<sha>]... [--fast-path-only] <task-id>...`：合并列车入口——整合点名的任务并把逐卡结果写 JSON，不动任务卡（并发 drain 的父进程调用）。
+- `feature-branch.mjs finish --abort-on-conflict / --capture-output / --message "..."`：编排器路径用的冲突还原、验证输出捕获与自定义合并标题。
+- 任务卡字段 `exclusive: true`（独占分区）与 `budget.max_merge_retries`（合并回炉次数上限，缺省 2）。
+- 编排器模块 `orchestrator/rebase.mjs`（rebase / rerere 辅助）、`partition.mjs`（分区与挑卡纯函数）、`inflight.mjs`（在途登记）、`merge-train.mjs`（合并列车）、`integration.mjs`（finish 结构化退出码、复查次数、各项有界等待与整合最坏耗时预算的唯一定义处，feature-branch 与编排器侧共用）。
+- 事件：`base_sync`、`merge_conflict`、`merge_rework`、`merge_rework_limit`、`merge_ready`、`merge_train`、`integration_verify`；舰队事件 `partition_overlap`。
+- 回归锚：`tests/integration.test.mjs`（finish 整合核心）、`tests/merge-train.test.mjs`（批量整合）、`tests/partition.test.mjs`（分区 / 在途登记 / 就绪判定）、`tests/parallel-drain.test.mjs`（编排器级：预整合、冲突回炉、并发 drain + 列车、分区、列车生命周期）、`tests/integration-stats.test.mjs`；临时港夹具 `tests/helpers/port.mjs`。
+- mock 后端：带「合并回炉」段的 worker 会话照指令解冲突（取基准一侧续跑；modify/delete 这类取不到的还原现场），回炉链路两端可端到端测试。
 - `.agents/scripts/orchestrator/lanes.mjs`：车道纯逻辑（分支前缀 / 分支名反解 / 合并顺序 / 回合并义务），零依赖可单测。
 - `feature-branch.mjs backport <task-id>`：把 hotfix 提交 cherry-pick 到 `productionBranch` 并复跑门禁；冲突或门禁红自动回滚，欠条落 `state/backports/`（运行态不入库）。
 - `feature-branch.mjs queue [--limit N] [--dry-run]`：合并队列（hotfix > feature > chore > spike）。
@@ -31,6 +48,10 @@
 - `feature-branch finish` 在 Windows 8.3 短路径下（`os.tmpdir()` 常见）误判「no worktree」：worktree 定位改为分支反解 + realpath 归一，清理改用 git 规范路径。
 - 修正 orchestrator / scan 中写死的 `main` 缺省值，统一为 `develop`。
 - 清理文档中残留的 `*.py` / `pip-audit` / 无远端 CI / `origin/main` 等与本仓现状不符的描述。
+- 策略引擎此前不校验 `git rebase` 的参数：`git rebase --exec "<任意命令>" develop`、`git rebase develop main` 等形态可借 rebase 执行任意命令 / 改动别的分支——现按 `rebase-args` 规则拒（缩写、引号、环境变量前缀、`--onto=X` 等变形同样识别）。
+- 策略引擎此前放过 git 经 xargs 调用的形态（`echo push | xargs git`、`echo "--exec git push" | xargs git rebase develop`）——现按 `git-stdin-args` 规则一律拒，`git ls-files | xargs git add` 这类 benign 形态也在内（把 git 命令连同参数写全即可）；`git ls-files -z | xargs -0 rm` 这类不经 xargs 跑 git 的不受影响。
+- 批量整合把建链与验证挪到整合锁之外后，固定路径的批验现场曾失去保护：两个批量整合的验证窗口重叠时，后到的会拆掉前一个正在验证的现场，前者可能把没验证过的树回放上基准分支——现由批验现场锁串行化，并在回放前复查现场、回放时逐张比对树。
+- 批量回放此前不处理 rerere 已按既往解法解掉的冲突，失败时也不还原主检出（留在 merge 态，die 文案建议的 `finish` 反被「mid-merge」挡住）——现与建链同款续跑，失败先 `merge --abort` 再报错。
 
 ## v1.0.0（未发布，待人工授权打 tag）
 

@@ -20,6 +20,9 @@ export const DEFAULT_BUDGET = {
   max_wall_minutes: 60,
   max_test_iterations: 5,
   max_review_iterations: 3,
+  // 合并冲突 / 整合验证失败打回 worker 重做的次数上限（2026-12-12 冲突自愈）：每次回炉记
+  // merge_rework 事件，超限转 blocked 交人——回炉是省人工，不是让卡在冲突里无限打转。
+  max_merge_retries: 2,
 };
 
 const TASK_TYPES = ['bugfix', 'feature', 'docs', 'deps', 'refactor'];
@@ -412,6 +415,14 @@ export function validateCard(meta) {
     meta.scratch_only = false;
   }
   meta.scratch_only = meta.scratch_only === true;
+  // exclusive（可选布尔，缺省 false）：卡面声明独占分区——与任何在途任务都不并行（重构、
+  // 改名这类改动面难收窄的卡）。files_hint 本就是裸 ** 的卡天然独占，无需声明。
+  // 写了非法值按 false 处理并告警（回默认分区：少拦一些，卡仍受声明面 / 实际改动面分区约束）。
+  if (meta.exclusive !== undefined && meta.exclusive !== null && typeof meta.exclusive !== 'boolean') {
+    console.warn(`[orchestrator] 任务卡 ${meta.id} exclusive "${JSON.stringify(meta.exclusive)}" 不是布尔值——按 false 处理（合法写法：exclusive: true）`);
+    meta.exclusive = false;
+  }
+  meta.exclusive = meta.exclusive === true;
   // spec 归属（可选）：spec build 拆出的卡记录所属规格，进度锚 specs/<id>/progress.json 按它寻址
   if (meta.spec !== undefined && meta.spec !== null && meta.spec !== '') {
     if (typeof meta.spec !== 'string' || !TASK_ID_RE.test(meta.spec)) {
@@ -556,6 +567,16 @@ export function listCards(root, state) {
 const PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
 
 /**
+ * 卡的调度序键（逐位比较，小者先）：priority（high > normal > low）→ 同优先级内带分卡先于
+ * 无分卡（带分按 composite 降序，评分规则见 score.mjs；无分按 created_at 升序先到先跑）。
+ * 串行 drain（pickNextCard）与并发 drain（partition.mjs orderCandidates）共用这一把钥匙——
+ * 并发路径此前按文件名序挑卡，绕开了优先级。
+ */
+export function cardOrderKey(meta) {
+  return [PRIORITY_RANK[meta.priority] ?? 1, ...orderKey(meta)];
+};
+
+/**
  * 自动调度：取 pending 中下一个该跑的任务（Phase 2，docs 10.3）。
  * 排序：priority（high > normal > low）→ 同优先级内带分卡先于无分卡（带分按 composite
  * 降序，评分规则见 score.mjs；无分按 created_at 升序保持先到先跑）。全无分卡队列与
@@ -572,7 +593,7 @@ export function pickNextCard(root, opts = {}) {
     try {
       const text = fs.readFileSync(cardPath(root, 'pending', id), 'utf8');
       const { meta } = loadCard(text, `${id}.md`);
-      const key = [PRIORITY_RANK[meta.priority] ?? 1, ...orderKey(meta)];
+      const key = cardOrderKey(meta);
       const better =
         !best ||
         key[0] < best.key[0] ||
@@ -583,4 +604,21 @@ export function pickNextCard(root, opts = {}) {
     }
   }
   return best ? { id: best.id, meta: best.meta } : null;
+}
+
+/**
+ * 卡的最新裁决是否为「已就绪、待合并列车整合」（2026-12-12 合并列车）：merge_ready 之后没有
+ * 更新的裁决（人工批示 / 进入人工闸门 / 打回返工 / 列车处置 / 终态）才算。返回该事件或 null。
+ * 住在 queue.mjs：除了编排器（合并列车采集、在途登记），feature-branch.mjs 的合并队列也要用
+ * 它避让列车名下的卡——那边不能 import 编排器模块。只读事件账，不读队列目录。
+ */
+export function mergeReadyDecision(events) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const type = events[i]?.type;
+    if (type === 'merge_ready') return events[i];
+    // 列车路过但没处置（在途未清空、门禁结论已失效 → 原样交回）：就绪态不变，下个静默点再整合
+    if (type === 'merge_train' && events[i]?.outcome === 'deferred') continue;
+    if (type === 'human_gate' || type === 'awaiting_human' || type === 'merge_rework' || type === 'merge_train' || type === 'merged' || type === 'failed') return null;
+  }
+  return null;
 }

@@ -10,17 +10,17 @@
 |---|---|
 | `submit <card.md\|draft-id> [--reason <原因码>]` | 校验任务卡并提交到 pending/（草稿 id 自动在 drafts/ 解析；提交即记人类干预台账；手写卡仅专家导入） |
 | `run <task-id\|--next> [--backend mock] [--review-backend <name\|same>]` | 启动单任务闭环（--next 自动取最高优先级 pending；审查后端缺省自动异构互审） |
-| `drain [--max N] [--workers N] [--backend mock] [--review-backend …]` | 清空 pending 队列（--workers N 并发跑，按 files_hint 分区互斥） |
+| `drain [--max N] [--workers N] [--backend mock] [--review-backend …]` | 清空 pending 队列（--workers N 并发跑，按改动面分区互斥、按优先级挑卡；自动合并卡由合并列车在静默点批量整合，见 orch-loop.md『互斥与并行』） |
 | `status [task-id]` | 队列全貌 / 单任务事件时间线 |
 | `resume <task-id> [--backend mock]` | 崩溃任务带恢复上下文续做 |
 | `abandon <task-id>` | 放弃任务（worktree 清理按 Rescue 手册人工做） |
-| `approve <task-id>` | 人工闸门：批准合并（调 feature-branch finish） |
+| `approve <task-id>` | 人工闸门：批准合并（调 feature-branch finish；rebase 冲突退出码 3、整合验证失败退出码 4——卡留在闸门并打印「人工解决 / retry 打回」两条出路；分支已被别的整合合入、只是分支 / worktree 没清的，补完清理并落 merged/） |
 | `reject <task-id> --reason "..."` | 人工闸门：驳回（附原因，转 failed/） |
 | `retry <task-id> --note "..."` | 人工闸门：打回重试（附补充指令） |
 | `logs <task-id>` | 打印事件时间线 |
 | `follow <task-id> <补充指令>` | 运行中任务的直通信息通道（写 inbox，会话边界送达 worker；awaiting-human 用 retry --note） |
-| `autoapprove [--timeout N] [--dry-run] [--sleep-first]` | 分层审核超时 sweep：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0/skipped→merge；>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。--dry-run 只报告；watch/sail/nightly 每周期开头自动跑 |
-| `stats [--days N] [--json] [--cost]` | 运行度量：每卡 wall/turns/迭代/token 峰值/watchdog/follow-up 聚合（只读）；--cost 加燃油账（宿主网关实测 × 价目，USD） |
+| `autoapprove [--timeout N] [--dry-run] [--sleep-first]` | 分层审核超时 sweep：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0/skipped→merge；>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。等合并列车整合的卡（`merge_ready`）不当超时批示，改由合并列车接续整合（一批一次门禁；别处还有任务在跑时只做免验证落钩），整合不了的留人。--dry-run 只报告；watch/sail/nightly 每周期开头自动跑 |
+| `stats [--days N] [--json] [--cost]` | 运行度量：每卡 wall/turns/迭代/token 峰值/watchdog/follow-up/合并冲突与回炉聚合 + 整合验证形态（免验证落钩 / 批验 / 全量、整合锁等待）（只读）；--cost 加燃油账（宿主网关实测 × 价目，USD） |
 | `drill [--backend mock]` | 弃船演习：临时港 mock 跑一张合成托运单，验证闭环自身健康（不烧真钱、不碰真队列） |
 
 ## 自主模式（授权制）

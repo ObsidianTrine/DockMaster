@@ -90,7 +90,7 @@ Dockmaster（船长兼坞长）  接单派船 · 掌舵指挥 · 检验把关 ·
 | `intent "<一句话>"` | 唯一人工写入口：问答直答 / 小改产卡进队列（gate=L3）/ feature 自动转 spec；产出 5-8 行摘要 |
 | `submit <id\|卡文件>` | 草稿审批或专家导入进队列（草稿 id 自动解析） |
 | `run <task-id>` | 单卡闭环：worker → 门禁 → 审查 → 合并闸门 |
-| `drain [--max N] [--workers N]` | 循环清空 pending 队列（并发按 files_hint 分区互斥） |
+| `drain [--max N] [--workers N]` | 循环清空 pending 队列（并发按改动面分区互斥、按优先级挑卡；自动合并卡由合并列车批量整合） |
 | `approve / reject / retry` | 人工闸门三选一（批准合并 / 驳回 / 带补充指令打回） |
 
 **自主模式——少人值守**

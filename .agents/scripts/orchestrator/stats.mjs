@@ -38,6 +38,7 @@ export function collectStatsSummary(repoRoot, { days = 7 } = {}) {
   const since = Date.now() - days * 86_400_000;
   const rows = [];
   const windowsById = new Map(); // id → {start, end}（--cost 燃油投影用；不进 --json 行）
+  const verifications = []; // 窗口内全部 integration_verify 事件（summary.integration 的原料）
   for (const id of taskIds) {
     const events = readEvents(path.join(logsRoot, id));
     if (!events.length) continue;
@@ -68,6 +69,7 @@ export function collectStatsSummary(repoRoot, { days = 7 } = {}) {
     const worker_model = workerSpawn?.model ?? tierRes?.worker_model ?? null;
     const verdicts = events.filter((e) => e.type === 'review_verdict' && e.verdict !== 'skipped');
     const review_blockers_max = verdicts.length ? Math.max(...verdicts.map((e) => Number(e.blockers) || 0)) : null;
+    verifications.push(...events.filter((e) => e.type === 'integration_verify'));
     rows.push({
       id,
       state: found?.state ?? '(日志残留)',
@@ -90,6 +92,8 @@ export function collectStatsSummary(repoRoot, { days = 7 } = {}) {
       review_verdicts: verdicts.length,
       review_hit: verdicts.length ? (review_blockers_max > 0 ? 1 : 0) : null,
       review_blockers_max,
+      merge_conflicts: count('merge_conflict'),
+      merge_reworks: count('merge_rework'),
     });
     if (Number.isFinite(start) && Number.isFinite(end)) windowsById.set(id, { start, end });
   }
@@ -120,8 +124,36 @@ export function collectStatsSummary(repoRoot, { days = 7 } = {}) {
       xte: sum((r) => r.xte_alarms),
       incidents: sum((r) => r.incident),
     },
+    // 整合面（2026-12-12 并发优化）：合并冲突 / 回炉次数与整合验证形态——门禁前预整合 +
+    // 锁内只落钩生效的话，免验证落钩（fastpath / batch）占比高、整合锁等待短
+    total_merge_conflicts: sum((r) => r.merge_conflicts),
+    total_merge_reworks: sum((r) => r.merge_reworks),
+    integration: integrationStats(verifications),
   };
   return { days, rows, windowsById, summary: { ...summary, review_divergence: reviewDivergenceStats(rows) }, perType: perTypeStats(rows), drift: readDegraded(repoRoot) };
+}
+
+const INTEGRATION_MODES = ['fastpath', 'full', 'batch', 'skipped', 'none'];
+
+/**
+ * 整合验证聚合（纯函数）：按形态计数 + 整合锁等待 / 验证耗时 / 等静默耗时的均值（ms）。
+ * 形态：fastpath 门禁验证过的树原样落钩 ｜ full 整合阶段全量重跑 ｜ batch 合并列车批验 ｜
+ * skipped 人工 --skip-test ｜ none 无 testCmd。零样本时均值为 null（--json 形态稳定）。
+ */
+function integrationStats(verifications) {
+  const byMode = Object.fromEntries(INTEGRATION_MODES.map((m) => [m, 0]));
+  let lockWait = 0;
+  let verify = 0;
+  let quietWait = 0;
+  for (const v of verifications) {
+    const mode = INTEGRATION_MODES.includes(v.mode) ? v.mode : 'full';
+    byMode[mode] += 1;
+    lockWait += Number(v.lock_wait_ms) || 0;
+    verify += Number(v.verify_ms) || 0;
+    quietWait += Number(v.quiet_wait_ms) || 0;
+  }
+  const avg = (total) => (verifications.length ? Math.round(total / verifications.length) : null);
+  return { verifications: verifications.length, by_mode: byMode, avg_lock_wait_ms: avg(lockWait), avg_verify_ms: avg(verify), avg_quiet_wait_ms: avg(quietWait) };
 }
 
 /**

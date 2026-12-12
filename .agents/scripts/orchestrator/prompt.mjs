@@ -78,7 +78,7 @@ export function buildWorkerPrompt(card, ctx) {
     `# 环境层：工作目录\n\n` +
       `你的工作目录（worktree）是：${ctx.worktreePath}\n` +
       `所有编辑必须使用此目录下的绝对路径，禁止改动主仓库或任何其他 worktree 的文件。\n` +
-      `shell 命令一律以当前目录执行：git 直接写 \`git add / git commit / git diff / git status\`，**禁止 \`git -C <路径> <子命令>\` 形态**\n` +
+      `shell 命令一律以当前目录执行：git 直接写 \`git add / git commit / git diff / git status / git rebase\`，**禁止 \`git -C <路径> <子命令>\` 形态**\n` +
       `（headless 权限白名单按命令前缀匹配，-C 形态会被自动拒绝）。未列入白名单的命令（如 node/powershell 直调）同样会被拒。\n` +
       `**一次工具调用只发一条 shell 命令**：不要用 ; / && / | 把多条命令拼在一起——复合命令会被权限系统按「multiple operations」整体拒绝。`
   );
@@ -427,6 +427,55 @@ export function buildFixupPrompt(card, ctx, reasonTag, failureOutput, iteration,
     `${tail}\n` +
     '```\n'
   );
+}
+
+/**
+ * 合并回炉的定向上下文段（2026-12-12 冲突自愈）：预整合 / 合并列车发现分支 rebase 到最新基准
+ * 时冲突，或同步后整合验证失败，卡打回 worker 重做时注入**首个**会话（之后不再重复——回炉
+ * 说明不是卡的长期约束，不该像 follow-up 那样每个会话边界都重申）。
+ * 解决冲突要 worker 自己跑 git rebase：claude-headless 白名单已放行（BASE_TOOL_PATTERNS）。
+ * @param {object} info { kind: 'conflict'|'verification_failed', baseBranch, attempt, max,
+ *   behindCommits?, files?, upstreamCommits?, failedCmd?, outputTail? }
+ */
+export function mergeReworkSection(info) {
+  const { kind, baseBranch, attempt, max } = info;
+  const head = `# Fixup 指令（合并回炉，第 ${attempt}/${max} 次）\n\n`;
+  if (kind === 'verification_failed') {
+    const tail = String(info.outputTail ?? '').split('\n').slice(-60).join('\n');
+    return (
+      head +
+      `你的分支在与已合并的改动整合后，验证命令没有通过（"${info.failedCmd ?? 'testCmd'}"）。多半是基准分支上别人的改动\n` +
+      `与你的改动语义上不合（文本合得上、行为合不上），或是你依赖的接口在基准上变了。\n\n` +
+      `## 怎么做\n\n` +
+      `1. 在 worktree 内执行 \`git rebase ${baseBranch}\` 同步到最新基准（每次工具调用只发一条命令；有冲突就逐个\n` +
+      `   文件解决后 \`git add <文件>\`，再 \`git rebase --continue\`）。\n` +
+      `2. 重跑验收标准里的测试命令，对照下方失败输出定位修复；修复照常提交。\n` +
+      `3. 更新 NOTES.md，按契约层输出结果块。\n\n` +
+      (tail ? `## 失败输出（尾部）\n\n\`\`\`\n${tail}\n\`\`\`\n` : '')
+    );
+  }
+  const files = info.files ?? [];
+  return (
+    head +
+    `你的分支需要在合入前先同步到最新的 ${baseBranch}，但 rebase 时出现了冲突：基准分支在你开工后前进了\n` +
+    `${info.behindCommits ?? '若干'} 个提交，其中有人改到了你也改过的文件。你的提交完好（现场已还原到 rebase 前）。\n\n` +
+    `## 冲突文件（${files.length} 个）\n\n${files.map((f) => `- ${f}`).join('\n')}\n\n` +
+    (info.upstreamCommits?.length ? `## 基准分支上动了这些文件的提交\n\n${info.upstreamCommits.map((c) => `- ${c}`).join('\n')}\n\n` : '') +
+    `## 怎么做\n\n` +
+    `1. 在 worktree 内执行 \`git rebase ${baseBranch}\`（每次工具调用只发一条命令）。\n` +
+    `2. 逐个文件解决冲突：\`git status\` 看未合并清单，读懂两边各自的意图后把二者合起来，不要整段取舍；\n` +
+    `   解决一个就 \`git add <文件>\`。\n` +
+    `3. 全部解决后 \`git rebase --continue\`；rebase 中途再次停下就重复第 2 步。\n` +
+    `4. 同步完成后重跑验收标准里的测试命令确认全绿；需要的适配改动照常提交。\n` +
+    `5. 更新 NOTES.md，按契约层输出结果块。\n\n` +
+    `解决不了（看不懂对方的改动，或两侧意图确实互斥）就输出 status: stuck 的结果块，并在 NOTES.md 写清\n` +
+    `卡在哪个文件的哪一段——不要硬选一边。\n`
+  );
+}
+
+/** 闭环内（预整合 / finish 时）发现 rebase 冲突、打回 worker 重做时用的完整 prompt：任务层 + 回炉段。 */
+export function buildMergeConflictPrompt(card, ctx, info) {
+  return `${buildWorkerPrompt(card, ctx)}\n\n---\n\n${mergeReworkSection({ kind: 'conflict', ...info })}`;
 }
 
 /**

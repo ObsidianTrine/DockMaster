@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
-import { queueRoot, ensureQueue, listCards, findCard } from './queue.mjs';
+import { queueRoot, ensureQueue, listCards, findCard, mergeReadyDecision } from './queue.mjs';
 import { appendEvent, readEvents, logDir } from './events.mjs';
 import { loadWorkflowConfig, displayProjectName } from '../workflow-config.mjs';
 import { readDegraded } from './drift.mjs';
@@ -16,7 +16,8 @@ import { acquireSchedulerLockRetry, releaseSchedulerLock, SCHED_LOCK_ENV } from 
 import { listSpecs, specDir } from './spec.mjs';
 import { queueDigestItem, maybeSpawnDigestFlush } from './notify-digest.mjs';
 import { notify, orchWebhookEnvs } from './notify.mjs';
-import { doApprove, doRetry } from './gate.mjs';
+import { doApprove, conflictGuidance, verifyFailureGuidance, doRetry } from './gate.mjs';
+import { createMergeTrain, leaveTrainResultToHuman, liveTaskLockIds, mergeTrainEnvName } from './merge-train.mjs';
 import { die, log, orchEnv, specIdOfTask, cmdSpecBuild } from '../orchestrator.mjs';
 
 // ---------------------------------------------------------------------------
@@ -139,7 +140,7 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
   // 可执行 = 功能开 && 非 dry-run && 无降级；留痕 = 功能开 && 非 dry-run（降级跳过也留痕）
   const act = enabled && !dryRun && !degraded;
   const trace = enabled && !dryRun;
-  const report = { merged: [], retried: [], retryLimit: [], noVerdict: [], waiting: [], scopeOutside: [], specBuilt: [], specWaiting: [] };
+  const report = { merged: [], retried: [], retryLimit: [], noVerdict: [], waiting: [], scopeOutside: [], conflict: [], verifyFailed: [], specBuilt: [], specWaiting: [], mergeReady: [], trainMerged: [] };
   const timeoutMs = timeoutMinutes * 60_000;
   try {
     if (degraded) {
@@ -154,12 +155,20 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
         }
       }
     } else {
+      // 等合并列车整合的卡（最新裁决 merge_ready）不是「等人批示」：不走超时委托——否则没审查
+      // 结论的会被记 autoapprove_skipped/no_verdict，有结论的会被当成超时批示逐张 doApprove
+      //（各跑一轮门禁）。它们归列车：本轮末尾在调度锁内统一接续（见下方 train 接续）
+      const readyIds = new Set(listCards(root, 'awaiting-human').filter((id) => mergeReadyDecision(readEvents(logDir(repoRoot, id)))));
       for (const taskId of listCards(root, 'awaiting-human')) {
         // 逐卡动作前复查卡位（DM-01）：awaiting-human 清单只在循环入口快照一次，而本轮里
         // 前面的卡可能刚跑完整段 finish / 自动返工——期间这张卡可能已被人工批示。卡不在
         // 闸门 = 已被处理，跳过（不再对它二次批示）。
         if (findCard(root, taskId)?.state !== 'awaiting-human') {
           log(`闸门卡 ${taskId} 在本轮 sweep 轮到它之前已离开 awaiting-human/——跳过。`);
+          continue;
+        }
+        if (readyIds.has(taskId)) {
+          report.mergeReady.push(taskId);
           continue;
         }
         const qdir = logDir(repoRoot, taskId);
@@ -194,9 +203,20 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
           report.merged.push(taskId);
           if (!act) continue;
           appendEvent(qdir, 'autoapprove_decision', { decision: 'merge', source: 'timeout', verdict_ts: verdict.ts });
-          // doApprove 持任务锁返回 false = finish 返回时卡已离开闸门、未记 merged：不通报
-          // 「已自动合并」（会撒谎），本轮 sweep 继续处理余卡
-          if (!(await doApprove(repoRoot, taskId, root, qdir, 'auto'))) continue;
+          // doApprove 未记 merged 的情形都不通报「已自动合并」（会撒谎），本轮 sweep 继续处理
+          // 余卡：finish 返回时卡已离开闸门；或 rebase 冲突 / 整合验证失败（卡留在闸门交人工——
+          // 超时委托只替人拍板，不替人解冲突、修整合）
+          const approved = await doApprove(repoRoot, taskId, root, qdir, 'auto');
+          if (!approved.merged) {
+            if (approved.reason === 'conflict') {
+              report.conflict.push(taskId);
+              log(`  ⚠ ${taskId} 自动合并遇 rebase 冲突，留人处置：${conflictGuidance(repoRoot, taskId, approved.files, 'auto')}`);
+            } else if (approved.reason === 'verification_failed') {
+              report.verifyFailed.push(taskId);
+              log(`  ⚠ ${taskId} 自动合并遇整合验证失败，留人处置：\n${verifyFailureGuidance(taskId, approved, 'auto')}`);
+            }
+            continue;
+          }
           await notifyAutoApproveAction(repoRoot, cfg, { taskId, state: 'merged', detail: `审查 blockers=0 且超时 ${timeoutMinutes} 分钟——已按推荐自动合并（merged/）` });
         } else {
           // 红线③：blockers>0 永不自动合并——只自动返工，且每卡限 maxAutoRetry 次
@@ -213,6 +233,27 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
           appendEvent(qdir, 'autoapprove_decision', { decision: 'retry', source: 'timeout', verdict_ts: verdict.ts });
           await doRetry(repoRoot, taskId, root, qdir, AUTOAPPROVE_RETRY_NOTE, {});
           await notifyAutoApproveAction(repoRoot, cfg, { taskId, state: 'pending', detail: `审查 blockers=${verdict.blockers} 且超时 ${timeoutMinutes} 分钟——已按推荐自动返工（第 ${retries + 1}/${aa.maxAutoRetry} 次）` });
+        }
+      }
+      // ---- 合并列车接续：遗留的就绪卡（并发 drain 的父进程崩溃 / 串行 drain 遗留）----
+      // 本 sweep 持着调度锁 = 没有 drain 在跑，正是列车要的静默点：一批一次门禁整合。
+      // 整合不了的留人——超时委托只替人拍板，不替人解冲突、修整合（sweep 没有回炉通道）
+      if (report.mergeReady.length && act) {
+        try {
+          const train = createMergeTrain({ repoRoot, cfg, log });
+          // 别处还有任务在跑（别的终端的 run、本 sweep 刚拉起的自动返工）：批验要等它们静默，而
+          // sweep 持着调度锁——干等上限 10 分钟会把下一轮 drain 挡在门外。此时只做免验证落钩，
+          // 结论已失效的卡原样交回，留到 drain 的静默点
+          const live = liveTaskLockIds(repoRoot);
+          if (live.length) log(`  仍有任务在跑（${live.join(', ')}）——列车只做免验证落钩，其余就绪卡留到 drain 的静默点。`);
+          const { results } = await train.round(train.collect(), { fastPathOnly: live.length > 0 });
+          report.trainMerged = results.filter((r) => r.status === 'merged').map((r) => r.id);
+          for (const r of results) {
+            if (r.status === 'merged' || r.status === 'deferred' || r.status === 'busy') continue;
+            leaveTrainResultToHuman(repoRoot, r, log);
+          }
+        } catch (e) {
+          log(`  ⚠ 合并列车接续异常：${e?.message ?? e}——就绪卡留在 awaiting-human/，下个静默点重试。`);
         }
       }
       // ---- spec 分层超时（opt-in：autoApprove.specBuild.enabled 缺省关——拆卡人工闸默认不委托）----
@@ -250,9 +291,12 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
   if (report.noVerdict.length) log(`  fail-closed（无审查结论，不动作）：${fmt(report.noVerdict)}`);
   if (report.waiting.length) log(`  拍板窗口未过：${fmt(report.waiting)}`);
   if (report.scopeOutside.length) log(`  范围失控留人（scope_outside 不自动批示）：${fmt(report.scopeOutside)}`);
+  if (report.conflict.length) log(`  rebase 冲突留人：${fmt(report.conflict)}`);
+  if (report.verifyFailed.length) log(`  整合验证失败留人：${fmt(report.verifyFailed)}`);
+  if (report.mergeReady.length) log(`  等合并列车整合${report.trainMerged.length ? `（已接续合并：${fmt(report.trainMerged)}）` : acted}：${fmt(report.mergeReady)}`);
   if (report.specBuilt.length) log(`  spec 自动拆卡${acted}：${fmt(report.specBuilt)}`);
   if (report.specWaiting.length) log(`  spec 拍板窗口未过：${fmt(report.specWaiting)}`);
-  if (!report.merged.length && !report.retried.length && !report.retryLimit.length && !report.noVerdict.length && !report.waiting.length && !report.scopeOutside.length && !report.specBuilt.length && !report.specWaiting.length) {
+  if (!report.merged.length && !report.retried.length && !report.retryLimit.length && !report.noVerdict.length && !report.waiting.length && !report.scopeOutside.length && !report.conflict.length && !report.verifyFailed.length && !report.mergeReady.length && !report.specBuilt.length && !report.specWaiting.length) {
     log('  无待批示项。');
   }
   if (dryRun) log('  （dry-run：以上为建议动作，未实际执行）');
@@ -262,6 +306,19 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
   if (act && (report.merged.length || report.retried.length || report.specBuilt.length)) {
     maybeSpawnDigestFlush(repoRoot, cfg);
   }
+}
+
+/**
+ * sweep 子进程的环境：run 子进程可能带着父调度器的两样标记（drain spawn 时注入），都必须剥掉——
+ *   · 锁豁免（SCHED_LOCK_ENV）：否则 sweep 跳过自己的抢锁检查，与仍在跑的 drain 并发批示；
+ *   · 合并列车标记：sweep 里的自动返工（doRetry → run）没有列车父进程兜底，带着标记的
+ *     自动合并卡只会报到 merge_ready 就退出、没人整合。
+ */
+export function sweepChildEnv(cfg, env = process.env) {
+  const sweepEnv = { ...env };
+  delete sweepEnv[SCHED_LOCK_ENV];
+  delete sweepEnv[mergeTrainEnvName(cfg)];
+  return sweepEnv;
 }
 
 /**
@@ -276,15 +333,11 @@ export function maybeSpawnAutoApproveSweep(repoRoot, cfg) {
   try {
     if (cfg.autoApprove?.enabled !== true) return;
     if (!listCards(queueRoot(repoRoot), 'awaiting-human').length) return;
-    // run 子进程可能带着父调度器的锁豁免 env（drain spawn 时注入）——必须剥掉，
-    // 否则 sweep 跳过自己的抢锁检查，与仍在跑的 drain 并发批示
-    const sweepEnv = { ...process.env };
-    delete sweepEnv[SCHED_LOCK_ENV];
     spawn(process.execPath, [path.join(repoRoot, '.agents', 'scripts', 'orchestrator.mjs'), 'autoapprove', '--sleep-first'], {
       cwd: repoRoot,
       detached: true,
       stdio: 'ignore',
-      env: sweepEnv,
+      env: sweepChildEnv(cfg),
     }).unref();
     // digest 聚合通报的 detached flush 分支（与 sweep 同款 detach）：attention 落位已
     // 立即同步 flush，这里兜静默窗内可能残留的 normal 事件；队列空/未启用 = 零开销短路

@@ -46,9 +46,14 @@
 // 角色判定：spawn 显式 role 优先（引擎各 spawn 点都传，见 types.mjs），未传才回落正文嗅探。
 // worker 会话收尾发一条 budget_snapshot（与真实后端同契约：zcode 也是会话结束才回填
 // usage）——cmdRun 靠它给 Budget 记账，token 熔断/低油量告警的集成测试因此可用 mock。
+// 合并回炉会话（prompt 带「合并回炉」段，prompt.mjs mergeReworkSection）不需要旋钮，mock 照
+// 指令做：把分支 rebase 到基准，冲突文件取基准一侧后续跑完（模拟 worker 解决冲突）；
+// 取不到基准一侧（modify/delete 冲突）就 abort 还原——冲突留给编排器按回炉上限处置，
+// 回炉链路的「解决 → 合入」与「解决不了 → 有界转 blocked」两头因此都可 e2e。
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { CARD_MARKER, CLARIFY_MARKER, ANSWER_MARKER, RESULT_MARKER, SPEC_META_MARKER, REQUIREMENTS_MARKER, DESIGN_MARKER, TASKS_MARKER, BRIEF_MARKER, VERDICT_MARKER, ARBITRATION_MARKER, SPECVERDICT_MARKER, DIMS_SPLIT_MARKER, PUSHVERDICT_MARKER } from '../prompt.mjs';
 
 // L2 复核会话计数（PARAPHRASE_ONCE 用）：本子进程内第一次改写、重试后逐字。
@@ -59,6 +64,27 @@ const paraphraseOnce = process.env.ORCH_MOCK_REVIEW_PARAPHRASE_ONCE === '1';
 // 契约行补问（review_verdict_retry resolved=true）链路的 e2e 注入。同一计数口径同上。
 let reviewCall = 0;
 const noVerdictOnce = process.env.ORCH_MOCK_REVIEW_NOVERDICT_ONCE === '1';
+
+/**
+ * 合并回炉桩：base 取自回炉指令里的 `git rebase <base>`。rebase 语境下 ours = 基准一侧
+ * （分支的提交正被重放到基准上）。每停在冲突一次就取基准一侧续跑，至多 20 轮。
+ */
+function mockResolveRebase(cwd, prompt) {
+  const base = /git rebase ([A-Za-z0-9._/-]+)/.exec(prompt)?.[1];
+  if (!base) return;
+  const git = (args) => spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_EDITOR: 'true' } });
+  let r = git(['rebase', base]);
+  for (let i = 0; r.status !== 0 && i < 20; i++) {
+    const conflicted = git(['diff', '--name-only', '--diff-filter=U']).stdout.split('\n').map((f) => f.trim()).filter(Boolean);
+    const resolved = conflicted.length > 0 && conflicted.every((f) => git(['checkout', '--ours', '--', f]).status === 0 && git(['add', '--', f]).status === 0);
+    if (!resolved) {
+      git(['rebase', '--abort']);
+      return;
+    }
+    r = git(['rebase', '--continue']);
+  }
+  if (r.status !== 0) git(['rebase', '--abort']);
+}
 
 export const mockBackend = {
   name: 'mock',
@@ -528,6 +554,7 @@ export const mockBackend = {
         '# 任务交接 NOTES\n\n## 复诵\n- 目的地（目标）：mock 复诵目标\n- 交货标准（验收标准）：mock 复诵验收\n- 禁航区（红线）：无\n- 航次计划：按检查点推进\n'
       );
     }
+    if (prompt.includes('合并回炉')) mockResolveRebase(cwd, prompt);
     const markerFile = path.join(cwd, relFile);
     fs.mkdirSync(path.dirname(markerFile), { recursive: true });
     fs.writeFileSync(markerFile, `mock worker output @ ${new Date().toISOString()}\n`);

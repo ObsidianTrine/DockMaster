@@ -18,7 +18,7 @@ orchestrator **完全复用** feature-branch 工作流，是它的自动化外�
 | worktree 创建/清理、分支命名 | feature-branch.mjs | orchestrator 的 `run` 内部调 `feature-branch start`，`approve` 内部调 `feature-branch finish` |
 | NOTES.md 交接 | feature-branch 约定 | worker 崩溃恢复时读取它续做；finish 时自动清除 |
 | 基准分支直改拦截 | guard-base hook | 对 orchestrator 的 worker 同样生效（编辑被限制在 worktree 内；本仓拦 `develop` / `main` 两个受保护分支直改代码文件，`main` 只接受发布合入，escape hatch `AGENTS_ALLOW_BASE_EDIT=1`） |
-| 合并方式 | feature-branch finish | 自动合并与人工 approve 走**同一条** `--no-ff` 合并路径（含最终 testCmd 验证） |
+| 合并方式 | feature-branch finish | 自动合并与人工 approve 走**同一条** `--no-ff` 合并路径；基准未前进时复用门禁结论免验证落钩，否则重跑 testCmd |
 
 因此：**两者不会打架，也不需要二选一**。你自己开发任务时照常 `feature-branch start → 改 → finish`；把任务交给自治闭环时用 orchestrator。唯一要避免的是**同一个 task-id 混用**两种方式（worktree 会撞）。
 
@@ -76,7 +76,7 @@ node .agents/scripts/orchestrator.mjs stats --cost           # 运行度量 + �
 ```bash
 node .agents/scripts/orchestrator.mjs run --next           # 跑优先级最高的 pending
 node .agents/scripts/orchestrator.mjs drain                # 循环清空队列（单任务熔断不阻塞后续）
-node .agents/scripts/orchestrator.mjs drain --workers 3    # 并发 3（按 files_hint 分区互斥，可能重叠的任务自动排队）
+node .agents/scripts/orchestrator.mjs drain --workers 3    # 并发 3（按改动面分区互斥，可能重叠的任务自动排队；自动合并卡由合并列车批量整合）
 ```
 
 ### 4.5 巡检与维护
@@ -136,7 +136,7 @@ node .agents/scripts/approval-listener.mjs --port 18991      # 缺省端口写�
 **安全边界**：
 
 - 验签强制：verification token 与 `AGENTS_LARK_VERIFICATION_TOKEN` 不一致一律 403；env 未配置则拒绝所有动作。token 是密钥，不写日志、不入库。
-- 监听器不新增权限：按钮映射的就是 orchestrator 既有 `approve / reject / retry` 命令，approve 仍要过 feature-branch finish 的完整门禁与 testCmd（合并不是按钮说了算）。
+- 监听器不新增权限：按钮映射的就是 orchestrator 既有 `approve / reject / retry` 命令，approve 仍走 feature-branch finish（基准未前进时复用门禁结论，否则重跑 testCmd；合并不是按钮说了算）。
 - 动作白名单 approve / reject / retry；同任务同动作 60 秒内重复点击忽略（防手抖）。
 - 转发链路会暴露到公网，token 之外无其他凭据保护——不建议把高权限网络的转发长期开着；用完即关或限制来源 IP。
 

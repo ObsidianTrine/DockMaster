@@ -28,18 +28,20 @@ import {
   findCard,
   moveCard,
   listCards,
+  mergeReadyDecision,
   pickNextCard,
   splitAcceptanceItems,
   checkAcceptanceQuality,
   renderCardDigest,
   stampCardOrigin,
   TASK_ID_RE,
+  DEFAULT_BUDGET,
 } from './orchestrator/queue.mjs';
 import { recordIntervention, saveDraftSnapshot, diffDraftSnapshot, removeDraftSnapshot, diffSpecSnapshot, snapshotSpecFiles, normalizeReason, REASON_CODES } from './orchestrator/governance.mjs';
 import { appendEvent, readEvents, logDir, formatTimeline, coalesceEvents, appendInbox, readInbox, toIsoLocal } from './orchestrator/events.mjs';
 import { Budget } from './orchestrator/budget.mjs';
 import { countRecentTransient, countUpstreamStorm, shouldHold, appendFleetEvent } from './orchestrator/weather.mjs';
-import { buildWorkerPrompt, buildReviewerPrompt, buildFixupPrompt, buildPromptFileRefBody, parseResultBlock, parseReviewVerdict, extractBlockerItems, blockerKey, buildReviewRetryPrompt, parseAcceptanceDeclared, checkRecitation, buildPlannerPrompt, parseCardBlock, parseAnswerBlock, parseClarifyBlock, parseCardBlocks, buildProposePrompt, buildSpecPrompt, parseSpecBlocks, buildResearchPrompt, buildVerifierPrompt, buildVerbatimRetryPrompt, buildArbitrationPrompt, buildSpecReviewPrompt, sanitizeIntent, appendFollowUps, CARD_MARKER, BRIEF_MARKER, SPECVERDICT_MARKER, buildResearchDimsPrompt, DIMS_SPLIT_MARKER } from './orchestrator/prompt.mjs';
+import { buildWorkerPrompt, buildReviewerPrompt, buildFixupPrompt, buildPromptFileRefBody, parseResultBlock, parseReviewVerdict, extractBlockerItems, blockerKey, buildReviewRetryPrompt, parseAcceptanceDeclared, checkRecitation, buildPlannerPrompt, parseCardBlock, parseAnswerBlock, parseClarifyBlock, parseCardBlocks, buildProposePrompt, buildSpecPrompt, parseSpecBlocks, buildResearchPrompt, buildVerifierPrompt, buildVerbatimRetryPrompt, buildArbitrationPrompt, buildSpecReviewPrompt, sanitizeIntent, appendFollowUps, CARD_MARKER, BRIEF_MARKER, SPECVERDICT_MARKER, buildResearchDimsPrompt, DIMS_SPLIT_MARKER, buildMergeConflictPrompt, mergeReworkSection } from './orchestrator/prompt.mjs';
 import { parseBriefBlock, validateBriefBody, extractCitations, extractDatedCitations, extractClaimTokens, citationDepthStats, crossCheckClaims, writeBriefAuto, readBrief, listBriefs, snapshotCitations, researchDir, assessBrief, loadSnapshots, parseVerdictBlock, parseArbitrationBlock, arbitrateClaims, verifyClaimVerbatim, normalizeClaimStatuses, downgradeNonVerbatimClaims, scoreVerdict, scoreCitation, buildResearchNotifyBody, buildResearchMultiNotifyBody, buildTopicSpecSections, appendResearchLedger, readLedgerStats, readVerdict, verdictGateBlocks, slugifyTopic, deriveTopicId, readTopic, writeTopic, writeTopicAuto, topicPath, rollupTopicVerdict, VERDICT_SCHEMA, parseDimsPlan, readResearchLedger, researcherStanding } from './orchestrator/research.mjs';
 import { readGoals } from './orchestrator/goals.mjs';
 import { collectStatsSummary, buildFleetFeedback, extractGoalsThemes } from './orchestrator/stats.mjs';
@@ -89,7 +91,11 @@ import { applyEphemeralToken, findUnrevokedHarnessId, provisionTaskHarness, revo
 import { shellSpawnOptions } from './orchestrator/spawn-shell.mjs';
 import { runDrill } from './orchestrator/drill.mjs';
 import { parseDurationMinutes, canSailSubmit, hardZoneReason, snapshotQueue, snapshotDrafts, diffQueueStates, buildSailReport, buildSailSummary, sailIdleSleepMin, collectUpstreamRechecks, SAIL_STOP_FILE } from './orchestrator/sail.mjs';
-import { doApprove, doReject, doRetry } from './orchestrator/gate.mjs';
+import { doApprove, doReject, doRetry, conflictGuidance, verifyFailureGuidance, EXIT_CONFLICT, EXIT_VERIFY_FAILED } from './orchestrator/gate.mjs';
+import { collectInFlight } from './orchestrator/inflight.mjs';
+import { cardIsExclusive, conflictsWithEntry, orderCandidates, pickLaunchable } from './orchestrator/partition.mjs';
+import { createMergeTrain, leaveTrainResultToHuman, mergeTrainEnvName, pendingMergeRework, resumeLeftoverMergeReady, reworkCount, writeMergeRework } from './orchestrator/merge-train.mjs';
+import { rebaseOntoBase, upstreamCommitsTouching } from './orchestrator/rebase.mjs';
 import { autoResumePass, orphanHealPass } from './orchestrator/orphan-heal.mjs';
 import { cmdAutoApprove, maybeSpawnAutoApproveSweep } from './orchestrator/autoapprove.mjs';
 import { weatherHoldCount, announceWeatherHold } from './orchestrator/weather-hold.mjs';
@@ -980,6 +986,9 @@ export async function cmdRun(repoRoot, taskId, opts) {
     // 会话边界送达 follow-up（订阅直通，cmdFollow 写 inbox）：初始 spawn / fixup /
     // 审查返工 / resume 是运行中会话唯一的注入窗口，一律追加在 prompt 尾部。
     promptText = injectFollowUps(qdir, promptText);
+    // 合并回炉（drain 父进程经合并列车打回的卡）：定向上下文只注入首个会话，之后不再重复
+    const pendingRework = pendingMergeRework(qdir);
+    if (pendingRework) promptText += `\n\n---\n\n${pendingRework.body}`;
 
     for (;;) {
       // ---- 熔断收敛闸（循环顶）：wall/token 熔断若在审查段触发，trip() 一次性清掉
@@ -1291,6 +1300,58 @@ export async function cmdRun(repoRoot, taskId, opts) {
       // 改动分级前置（原在门禁后）：门禁按实际改动面自适应选测试面——L0 纯文档卡跑
       // testCmdL0 轻量门禁（不烧全量回归），代码卡照旧全量；fastlane 与合并决策复用
       // 同一份结论（审查只读，改动面前后不变）。
+      // ---- 预整合（2026-12-12）：门禁前先把 worktree 同步到当前基准 ----
+      // 此前门禁跑在开工时的旧基准上、合入前 finish 才 rebase：基准一前进门禁结论就作废、
+      // 整合时重跑全量，rebase 冲突更要等到 approve 才暴露（自动合并卡直接落人工）。现在
+      // 先 rebase 再过门禁——门禁与审查看的就是即将合入的树，approve 的快捷路径成为常态；
+      // 冲突在这里就打回 worker 解决（有界：budget.max_merge_retries，超限转 blocked）。
+      if (!meta.scratch_only) {
+        const sync = rebaseOntoBase(worktree, baseBranch);
+        appendEvent(qdir, 'base_sync', {
+          behind_commits: sync.behind,
+          rebased: sync.rebased === true,
+          conflict: sync.conflict === true,
+          ...(sync.rerere ? { rerere: true } : {}),
+          ...(sync.skipped ? { skipped: sync.skipped } : {}),
+          ...(sync.files?.length ? { files: sync.files } : {}),
+          duration_ms: sync.durationMs,
+        });
+        if (sync.rebased) {
+          log(`🔁 预整合：${baseBranch} 在开工后前进了 ${sync.behind} 个提交，任务分支已 rebase 到最新基准${sync.rerere ? '（冲突由 rerere 按既往解法自动解决）' : ''}——门禁与审查看的是即将合入的树。`);
+        } else if (sync.skipped && sync.behind > 0) {
+          const why = sync.skipped === 'dirty' ? 'worktree 有未提交改动' : `rebase 因非冲突原因中止${sync.stderr ? `：${sync.stderr.split('\n').filter(Boolean).slice(-1)[0].trim()}` : ''}`;
+          log(`⚠ 预整合未执行（${why}）——门禁仍在旧基准上跑，同步留给整合阶段。`);
+        }
+        if (sync.conflict) {
+          appendEvent(qdir, 'merge_conflict', { stage: 'gate', files: sync.files, behind_commits: sync.behind });
+          const maxRetry = meta.budget.max_merge_retries;
+          const used = reworkCount(readEvents(qdir));
+          if (used >= maxRetry) {
+            const detail = `合并冲突回炉 ${maxRetry} 次仍未解决（冲突文件：${sync.files.join('、')}）`;
+            appendEvent(qdir, 'circuit_breaker', { reason: 'max_merge_retries', detail: `${used}/${maxRetry}` });
+            moveCard(root, taskId, 'running', 'blocked');
+            archiveIncident(repoRoot, taskId, root, qdir, detail);
+            await settleNotify(repoRoot, taskId, 'blocked', detail);
+            await exitRun(`${detail}。任务转 blocked/，人工接手。`);
+          }
+          const attempt = used + 1;
+          appendEvent(qdir, 'merge_rework', { stage: 'gate', kind: 'conflict', attempt, max: maxRetry, files: sync.files });
+          log(`🔁 预整合冲突（${sync.files.length} 个文件）——打回 worker rebase 解决（第 ${attempt}/${maxRetry} 次回炉）。`);
+          promptText = injectFollowUps(
+            qdir,
+            buildMergeConflictPrompt(card, ctx, {
+              baseBranch,
+              attempt,
+              max: maxRetry,
+              behindCommits: sync.behind,
+              files: sync.files,
+              upstreamCommits: upstreamCommitsTouching(repoRoot, { baseBranch, mergeBase: sync.mergeBase, files: sync.files }),
+            }),
+          );
+          continue;
+        }
+      }
+
       const changed = changedFiles(worktree, baseBranch);
       const classification = classifyChange(changed, cfg);
       const docsOnly = changed.length > 0 && changed.every((f) => /\.md$/i.test(f.replace(/\\/g, '/')));
@@ -1761,8 +1822,64 @@ export async function cmdRun(repoRoot, taskId, opts) {
       if (autoEligible) {
         appendEvent(qdir, 'auto_merge', { level: classification.level, gate: meta.gate, debugIter, reviewIter });
         moveCard(root, taskId, gateFrom, 'awaiting-human'); // 落位到闸门目录（不写 awaiting_human 事件，不等人）
-        await doApprove(repoRoot, taskId, root, qdir, 'auto');
-        appendEvent(qdir, 'budget_snapshot', { tokens_in: budget.tokens, tokens_billable: budget.billable, tokens_cache_read: budget.cacheRead, elapsed_min: Math.round((Date.now() - runStarted) / 60000) });
+        const budgetLine = { tokens_in: budget.tokens, tokens_billable: budget.billable, tokens_cache_read: budget.cacheRead, elapsed_min: Math.round((Date.now() - runStarted) / 60000) };
+        if (orchEnv[mergeTrainEnvName(cfg)] === '1') { // env-snap
+          // 合并列车（并发 drain 的子进程）：整合收口到父进程——它会在静默点批量整合，本进程
+          // 不调 finish。卡暂居 awaiting-human/，最新裁决 merge_ready 标明「不是等人批示」。
+          let readyHead = null;
+          try {
+            readyHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+          } catch { /* 取不到就不记：父进程按「无门禁凭据」走全量验证 */ }
+          appendEvent(qdir, 'merge_ready', { level: classification.level, ...(readyHead ? { head: readyHead } : {}) });
+          appendEvent(qdir, 'budget_snapshot', budgetLine);
+          log('🚆 自动合并卡已就绪：交由 drain 父进程的合并列车整合（卡暂在 awaiting-human/，无需人工批示）。');
+          return;
+        }
+        const approved = await doApprove(repoRoot, taskId, root, qdir, 'auto');
+        if (!approved.merged && (approved.reason === 'conflict' || approved.reason === 'verification_failed')) {
+          // 门禁后基准又前进：finish 的 rebase 冲突（分支已还原），或同步后整合验证失败（文本合得上、
+          // 行为合不上）。打回 worker 解决——此前直接 die，卡停在 awaiting-human 等人工。
+          const kind = approved.reason;
+          const files = approved.files ?? [];
+          const what = kind === 'conflict' ? '合并冲突' : '整合验证失败';
+          const maxRetry = meta.budget.max_merge_retries;
+          const used = reworkCount(readEvents(qdir));
+          if (used >= maxRetry) {
+            appendEvent(qdir, 'merge_rework_limit', { stage: 'finish', kind, attempts: used, max: maxRetry, files });
+            const guidance = kind === 'conflict' ? conflictGuidance(repoRoot, taskId, files, 'auto') : verifyFailureGuidance(taskId, approved, 'auto');
+            log(`⛔ ${guidance}（已回炉 ${used}/${maxRetry} 次，达到上限）`);
+            await settleNotify(repoRoot, taskId, 'awaiting-human', `${what}回炉 ${used}/${maxRetry} 次已达上限，留人处置`);
+            appendEvent(qdir, 'budget_snapshot', budgetLine);
+            return;
+          }
+          const attempt = used + 1;
+          moveCard(root, taskId, 'awaiting-human', 'running');
+          appendEvent(qdir, 'merge_rework', { stage: 'finish', kind, attempt, max: maxRetry, files });
+          log(`🔁 合并时${what}（${kind === 'conflict' ? `${files.length} 个文件` : approved.failedCmd ?? 'testCmd'}）——打回 worker 解决（第 ${attempt}/${maxRetry} 次回炉）。`);
+          if (kind === 'verification_failed') {
+            promptText = injectFollowUps(
+              qdir,
+              `${buildWorkerPrompt(card, ctx)}\n\n---\n\n${mergeReworkSection({ kind, baseBranch, attempt, max: maxRetry, failedCmd: approved.failedCmd, outputTail: approved.output })}`,
+            );
+            continue;
+          }
+          let mergeBase = null;
+          try {
+            mergeBase = execFileSync('git', ['merge-base', 'HEAD', baseBranch], { cwd: worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+          } catch { /* 取不到就不带「对方改了什么」摘要 */ }
+          promptText = injectFollowUps(
+            qdir,
+            buildMergeConflictPrompt(card, ctx, {
+              baseBranch,
+              attempt,
+              max: maxRetry,
+              files: approved.files,
+              upstreamCommits: upstreamCommitsTouching(repoRoot, { baseBranch, mergeBase, files: approved.files }),
+            }),
+          );
+          continue;
+        }
+        appendEvent(qdir, 'budget_snapshot', budgetLine);
         return;
       }
 
@@ -2045,7 +2162,10 @@ async function humanGateInteractive(repoRoot, taskId, root, qdir, summary, runOp
     const ans = await ask('[a] 批准合并   [v] 查看 diff   [r] 驳回(附原因)   [b] 打回重试   [q] 搁置 > ');
     if (ans.trim() === 'a') {
       rl.close();
-      await doApprove(repoRoot, taskId, root, qdir);
+      const approved = await doApprove(repoRoot, taskId, root, qdir);
+      // rebase 冲突 / 整合验证失败：卡留在闸门，给出人工解决 / 打回 worker 两条出路
+      if (!approved.merged && approved.reason === 'conflict') log(`⚠ ${conflictGuidance(repoRoot, taskId, approved.files)}`);
+      else if (!approved.merged && approved.reason === 'verification_failed') log(`⚠ ${verifyFailureGuidance(taskId, approved)}`);
       return;
     }
     if (ans.trim() === 'v') {
@@ -2421,6 +2541,19 @@ async function cmdDrain(repoRoot, opts) {
     const tryCount = new Map(); // id -> 被选中次数（死循环防护：对齐并行路径的每任务重试计数）
     const tally = {};
     const tasks = []; // 本轮落位花名册（收官摘要按任务号列「做了哪些任务」）
+    // 接续上次没来得及整合的合并列车就绪卡（并发 drain 的父进程崩溃 / 被打断遗留）：此刻没有
+    // 在途任务，正是静默点。并发路径不走这里——它在首个 afterChange 里自己整合，冲突还能回炉
+    try {
+      const resumed = await resumeLeftoverMergeReady(repoRoot, cfg, log);
+      for (const [ids, state] of [[resumed.merged, 'merged'], [resumed.left, 'awaiting-human']]) {
+        for (const id of ids) {
+          tally[state] = (tally[state] ?? 0) + 1;
+          tasks.push({ id, state });
+        }
+      }
+    } catch (e) {
+      log(`⚠ 接续遗留就绪卡异常：${e?.message ?? e}——卡留在 awaiting-human/，下个静默点重试。`);
+    }
     // 引水闸跳过清单：受限航道卡（deps/核心·发布路径）不派发，留在 pending/ 等人工
     // 逐张确认——drain 不因引水卡 die，也不烧它的预算（skipIds 让 pickNextCard 绕开重选）。
     const skipIds = new Set();
@@ -2549,40 +2682,74 @@ async function drainSupplyProbe(repoRoot, root, cfg) {
 
 /**
  * 并发调度（Phase 3，docs 10.6）：--workers N 时最多 N 个 run 子进程同时跑。
- * 分区互斥：新任务与任一在跑任务的 files_hint 相交（hintsOverlap）则跳过，
- * 等占位释放后再试——按文件归属分区派任务的自动化（AGENTS.md 已有人工约定）。
+ * 分区互斥：新任务与任一**在途**任务的改动面相交则不派，等占位释放后再试——按文件归属
+ * 分区派任务的自动化（AGENTS.md 已有人工约定）。「在途」不只本进程的子进程：别的终端 /
+ * 交互 agent 认领的卡、合并列车待整合的卡都登记在案（inflight.mjs）；改动面 = 声明面
+ * files_hint ∪ 在途 worktree 的实际改动（卡写窄了照样拦），判定见 partition.mjs。
+ * 挑卡按优先级（orderCandidates，与串行 pickNextCard 同一把钥匙）；队首被分区挡住时与它
+ * 改动面相交的后车一并等待（不许插队，pickLaunchable）。
+ * 合并列车（2026-12-12 并发优化）：自动合并卡的整合收口到本进程——子进程就绪即退
+ * （merge_ready），本进程在静默点（无在途子进程）批量整合、一批一次门禁；在途未清空时
+ * 只做免验证落钩。整合时冲突 / 验证失败的卡打回 worker（有界，见 queueReworks）。
  * 死循环防护改为**每任务重试计数**：同一任务被调度 2 次仍留在 pending 即拉黑转 blocked/
  * 并告警（并发下"连续两轮"不再等价于上一次尝试；落位语义与串行路径同款——failed 事件 +
  * moveCard + tally/tasks 记账 + settleNotify）。
- * 结束条件：无活跃子进程 且 无可调度任务。
+ * 结束条件：无活跃子进程 且 无可调度任务。回炉续跑不计 --max，也不计重试次数。
+ * 驱动模型：子进程 exit 回调触发 afterChange（整合就绪卡 → 派发 → 收官判定），多次触发
+ * 串行执行——整合要 await 子进程，期间新的 exit 回调排队等待，不会与整合并发派发。
  */
-function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
+async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
   const max = Number.isInteger(opts.max) && opts.max > 0 ? opts.max : Infinity;
   const active = new Map(); // pid -> { id, hint }
-  const retryCount = new Map(); // id -> 调度次数
+  const retryCount = new Map(); // id -> 调度次数（回炉续跑不计）
   const blacklisted = new Set();
   // 引水闸跳过清单（与串行 drain 同语义）：受限航道卡跳过不派发，留 pending/ 等人工确认
   const pilotageSkip = new Set();
   const awaitingPilotage = [];
   const pilotCfg = loadWorkflowConfig(repoRoot);
-  const tally = {};
-  const tasks = []; // 本轮落位花名册（收官摘要按任务号列「做了哪些任务」）
+  const baseBranch = cfg.baseBranch || 'develop';
+  const roster = new Map(); // id → 最新落位（花名册；收官摘要的 tally / tasks 由它派生）
+  const reworkQueue = []; // 待派发的合并回炉卡 [{ id, meta }]（卡已回 running/，回炉上下文已落盘）
+  const heldLogged = new Set(); // 「不许插队」提示去重
+  const overlapLogged = new Set(); // partition_overlap 事件去重
+  const train = createMergeTrain({ repoRoot, cfg, log });
   let launched = 0;
-  let finished = 0;
   let warnedStuck = false;
   let summarySent = false;
   let pilotageListed = false; // 待引水清单只打一次（pump 每轮收尾都会重入，防刷屏）
   let weatherAnnounced = false; // 滞留宣布只一次（pump 会被 exit 回调反复进入）
+  let weatherHeld = false;
+  let finalized = false;
+  let resolveDone = null;
+  const done = new Promise((resolve) => { resolveDone = resolve; });
+  // afterChange 串行化：exit 回调是异步事件，整合（await 子进程）期间可能再来——排队执行；
+  // 任一环异常都不外抛（否则 done 永不 resolve，drain 持着调度锁挂死）
+  let chain = Promise.resolve();
+  let seqEnqueued = 0; // afterChange 排队序号：收官判定要确认身后没有排队者（见 afterChange）
+  const serialize = (fn) => {
+    const mySeq = ++seqEnqueued;
+    const run = chain.then(() => fn(mySeq), () => fn(mySeq));
+    chain = run.catch(() => {});
+    return run;
+  };
 
-  const launch = (card) => {
-    retryCount.set(card.id, (retryCount.get(card.id) ?? 0) + 1);
-    log(`\n═══ drain [${launched + 1}/${workers} 并发] → ${card.id}（priority=${card.meta.priority}，active=${active.size + 1}）═══`);
+  const tallyOf = () => {
+    const tally = {};
+    for (const state of roster.values()) tally[state] = (tally[state] ?? 0) + 1;
+    return tally;
+  };
+  const tasksOf = () => [...roster].map(([id, state]) => ({ id, state }));
+
+  const launch = (card, { rework = false } = {}) => {
+    if (!rework) retryCount.set(card.id, (retryCount.get(card.id) ?? 0) + 1);
+    log(`\n═══ drain [${rework ? '回炉' : `${launched + 1}/${workers} 并发`}] → ${card.id}（priority=${card.meta.priority}，active=${active.size + 1}）═══`);
     const child = spawn('node', [path.join(repoRoot, '.agents', 'scripts', 'orchestrator.mjs'), 'run', card.id, ...(opts.backend ? ['--backend', opts.backend] : []), ...engineArgs(opts)], {
       cwd: repoRoot,
       stdio: 'inherit',
-      env: { ...process.env, ...childEnvForHeldLock() },
+      // 子进程带合并列车标记：自动合并卡就绪后不自己 finish，交本进程整合（merge-train.mjs）
+      env: { ...process.env, ...childEnvForHeldLock(), [mergeTrainEnvName(cfg)]: '1' },
     });
-    launched += 1;
+    if (!rework) launched += 1;
     active.set(child.pid, { id: card.id, hint: card.meta.files_hint });
     // settled 防双触发：spawn 'error'（ENOENT 等）时 exit 永不触发，不挂 error 处理则
     // active 条目永不清除 → pump 停摆、drain 挂起不退出（agents-hygiene-batch）
@@ -2591,36 +2758,140 @@ function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
       if (settled) return;
       settled = true;
       active.delete(child.pid);
-      finished += 1;
-      if (errNote) log(`任务 ${card.id} 的 run 子进程启动失败（${errNote}）——继续调度。`);
-      else if (code !== 0) log(`任务 ${card.id} 退出码 ${code}（已落 blocked/failed/或等待人工，继续调度）。`);
+      if (errNote) {
+        log(`任务 ${card.id} 的 run 子进程启动失败（${errNote}）——继续调度。`);
+        if (rework) parkRework(card.id, '合并回炉的 run 子进程启动失败'); // 不留无驱动的 running 卡
+      } else if (code !== 0) log(`任务 ${card.id} 退出码 ${code}（已落 blocked/failed/或等待人工，继续调度）。`);
       const state = findCard(root, card.id)?.state;
+      // 回炉子进程退出时卡还在 running/（worker 会话异常收场）：回炉没有下一轮调度会再捡起它——
+      // 不留无驱动的 running 卡，放回闸门交人
+      if (rework && state === 'running') parkRework(card.id, '合并回炉的 worker 会话已退出');
       if (state) {
-        tally[state] = (tally[state] ?? 0) + 1;
-        tasks.push({ id: card.id, state });
+        roster.set(card.id, state); // 列车随后可能改写（就绪 → 合并 / 回炉），以最终落位为准
         if (state === 'failed') scanAutoFixPass(repoRoot, root, card.id, pilotCfg); // scan 卡断链自愈（B10）
       }
-      // 终局摘要（尽力而为）：全部发射的子进程已收尾且无后续可调度（或已达 --max 上限）。
-      // 引水跳过卡与拉黑卡同等对待：不算「可调度」，否则摘要把它们误报成未跑任务。
-      const noMore = launched >= max || !listCards(root, 'pending').some((id) => !blacklisted.has(id) && !pilotageSkip.has(id));
-      if (!summarySent && active.size === 0 && finished === launched && noMore) {
-        summarySent = true;
-        void drainSummaryNotify(repoRoot, finished, tally, launched >= max ? `已达 --max ${max} 轮上限` : awaitingPilotage.length ? '有待引水确认的卡' : '队列已清空', tasks);
-      }
-      pump();
+      void serialize(afterChange);
     };
     child.on('exit', (code) => onDone(code));
     child.on('error', (e) => onDone(undefined, e.message));
   };
 
+  /** 回炉没能派出（run 子进程启动失败 / 风暴滞留 / 配置漂移）时不留无驱动的 running 卡：放回 awaiting-human 交人。 */
+  const parkRework = (id, why) => {
+    try {
+      if (findCard(root, id)?.state === 'running') moveCard(root, id, 'running', 'awaiting-human');
+      const reason = `${why}——卡留在 awaiting-human/，人工处置（approve 重试整合，或 retry 带指令续做）`;
+      void settleNotify(repoRoot, id, 'awaiting-human', reason);
+      roster.set(id, 'awaiting-human');
+      log(`⏸ 任务 ${id} ${reason}`);
+    } catch (e) {
+      log(`⚠ 任务 ${id} 回炉停放失败：${e?.message ?? e}`);
+    }
+  };
+
+  /** 就绪卡的整合：静默点一批整合（一批一次门禁）；在途未清空时只做免验证落钩。 */
+  const integrateReady = async () => {
+    let ready;
+    try {
+      ready = train.collect();
+    } catch (e) {
+      log(`⚠ 就绪卡采集失败（${e?.message ?? e}）——本次跳过整合。`);
+      return;
+    }
+    const rest = [...ready];
+    while (rest.length) {
+      // 每轮重判：单张落钩期间在途可能清空（exit 回调改 active），清空了就按静默点批量走
+      if (active.size === 0) {
+        const { results } = await train.round(rest);
+        noteTrainResults(results);
+        queueReworks(results);
+        return;
+      }
+      const { results } = await train.round([rest.shift()], { fastPathOnly: true });
+      noteTrainResults(results);
+    }
+  };
+
+  /** 列车结果的落位记账（merged 卡已由列车落位 merged/）。冲突 / 验证失败由 queueReworks 处置。 */
+  const noteTrainResults = (results) => {
+    for (const r of results) {
+      if (r.status === 'merged') roster.set(r.id, findCard(root, r.id)?.state ?? 'merged');
+      else if (r.status === 'deferred' || r.status === 'busy') continue; // 仍待整合：花名册保持原状
+      else if (r.status === 'conflict' || r.status === 'verification_failed') continue;
+      else {
+        // skipped（worktree 脏 / 零提交 / 不是任务 worktree）/ rebase_failed / gone：本次 drain
+        // 不再自动处置（merge_train 事件已终结它的就绪态），通报留人
+        leaveTrainResultToHuman(repoRoot, r, log);
+        roster.set(r.id, 'awaiting-human');
+      }
+    }
+  };
+
+  /** 基准分支上动过这些冲突文件的提交——回炉 prompt 里「对方改了什么」的原料。 */
+  const upstreamOf = (id, files) => {
+    let mergeBase = null;
+    try {
+      mergeBase = execFileSync('git', ['merge-base', 'HEAD', baseBranch], { cwd: path.join(repoRoot, '.agents', 'worktrees', id), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } catch { /* 取不到就不带摘要 */ }
+    return upstreamCommitsTouching(repoRoot, { baseBranch, mergeBase, files });
+  };
+
+  /** 列车打回的卡（rebase 冲突 / 同步后整合验证失败）排队回炉；回炉次数达上限的留人。 */
+  const queueReworks = (results) => {
+    for (const r of results) {
+      if (r.status !== 'conflict' && r.status !== 'verification_failed') continue;
+      const kind = r.status === 'conflict' ? 'conflict' : 'verification_failed';
+      const qdir = logDir(repoRoot, r.id);
+      const files = r.files ?? [];
+      try {
+        if (kind === 'conflict') appendEvent(qdir, 'merge_conflict', { stage: 'train', files, behind_commits: r.behind_commits ?? null });
+        let meta = null;
+        try {
+          meta = validateCard(parseCard(fs.readFileSync(cardPath(root, 'awaiting-human', r.id), 'utf8'), `${r.id}.md`).meta);
+        } catch { /* 读不到卡面：按默认上限 */}
+        const maxRetry = meta?.budget?.max_merge_retries ?? DEFAULT_BUDGET.max_merge_retries;
+        const used = reworkCount(readEvents(qdir));
+        const label = kind === 'conflict' ? `合并冲突（${files.length} 个文件）` : `整合验证失败（${r.failed_cmd ?? 'testCmd'}）`;
+        if (used >= maxRetry) {
+          appendEvent(qdir, 'merge_rework_limit', { stage: 'train', kind, attempts: used, max: maxRetry, files });
+          leaveTrainResultToHuman(repoRoot, r, log, { why: `合并回炉 ${used}/${maxRetry} 次已达上限` });
+          roster.set(r.id, 'awaiting-human');
+          continue;
+        }
+        moveCard(root, r.id, 'awaiting-human', 'running');
+        const attempt = writeMergeRework(repoRoot, r.id, {
+          stage: 'train',
+          kind,
+          max: maxRetry,
+          files,
+          body: mergeReworkSection({
+            kind,
+            baseBranch,
+            attempt: used + 1,
+            max: maxRetry,
+            behindCommits: r.behind_commits ?? null,
+            files,
+            upstreamCommits: kind === 'conflict' ? upstreamOf(r.id, files) : [],
+            failedCmd: r.failed_cmd ?? null,
+            outputTail: r.output_tail ?? null,
+          }),
+        });
+        roster.set(r.id, 'running');
+        reworkQueue.push({ id: r.id, meta: meta ?? { id: r.id, priority: 'normal', files_hint: files } });
+        log(`🔁 任务 ${r.id} ${label}——合并列车打回，回炉第 ${attempt}/${maxRetry} 次。`);
+      } catch (e) {
+        log(`⚠ 任务 ${r.id} 回炉处置失败：${e?.message ?? e}——卡留在当前状态，人工处置。`);
+      }
+    }
+  };
+
   const pump = () => {
-    // 从 pending 找一个与所有在跑任务分区不相交的卡
     for (;;) {
       if (active.size >= workers) return;
       // --max 是烧钱上限：内层循环每次发射前必须同查（串行路径逐次发射前都查 done >= max，
       // 并发路径漏了同款）——只查 pump 入口挡不住首轮 workers > max 的连发（launch 是同步
       // 循环，child exit 异步事件插不进来）。有活跃子进程时先返回，等 exit 回调收尾再打日志。
-      if (launched >= max) {
+      if (launched >= max && !reworkQueue.length) {
         if (active.size === 0) log(`已达 --max ${max} 轮上限，停止调度。`);
         return;
       }
@@ -2632,13 +2903,8 @@ function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
             weatherAnnounced = true;
             announceWeatherHold(repoRoot, cfg, w);
           }
-          if (active.size === 0) {
-            log('风暴滞留（weather hold）：无在跑任务，本次 drain 结束。');
-            if (!summarySent && finished > 0) {
-              summarySent = true;
-              void drainSummaryNotify(repoRoot, finished, tally, '风暴滞留（weather hold），暂停派发');
-            }
-          }
+          weatherHeld = true;
+          if (active.size === 0) log('风暴滞留（weather hold）：无在跑任务，本次 drain 结束。');
           return;
         }
       }
@@ -2648,26 +2914,20 @@ function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
         if (active.size === 0) log('配置守卫：workflow.json 漂移，无在跑任务，本次 drain 结束。');
         return;
       }
-      const candidates = listCards(root, 'pending').filter((id) => !blacklisted.has(id) && !pilotageSkip.has(id));
-      // 人类预留 slot（2026-12-07，DeepSeek「人的消息永不排在机器活后面」注意力哲学）：
-      // origin=human 的卡（人工 submit / intent 直提，queue.mjs stampCardOrigin 写入）优先
-      // 参与挑卡。只改挑卡顺序、不破坏分区互斥——human 卡仍受「与在跑任务 hints 不相交」
-      // 约束（隔离性不因插队而牺牲）。humanSlot=0/未配置 = 行为不变。
-      const humanSlotOn = Number.isFinite(cfg?.scheduling?.humanSlot) && cfg.scheduling.humanSlot > 0;
-      let ordered = candidates;
-      if (humanSlotOn) {
-        const human = [];
-        const machine = [];
-        for (const id of candidates) {
-          try {
-            const m = loadCard(fs.readFileSync(cardPath(root, 'pending', id), 'utf8'), `${id}.md`).meta;
-            (m.origin === 'human' ? human : machine).push(id);
-          } catch { machine.push(id); } // 解析失败卡归 machine 桶，交既有循环的容错路径
-        }
-        ordered = [...human, ...machine];
+      // 合并回炉优先续跑：卡已在 running/、worktree 现成——不计 --max（不是新开的任务），
+      // 也不计重试计数（回炉次数另由卡面 budget.max_merge_retries 约束）
+      if (reworkQueue.length) {
+        launch(reworkQueue.shift(), { rework: true });
+        continue;
       }
-      let picked = null;
-      for (const id of ordered) {
+      if (launched >= max) {
+        if (active.size === 0) log(`已达 --max ${max} 轮上限，停止调度。`);
+        return;
+      }
+      // 待选卡：解析 + 黑名单 + 引水闸
+      const playable = [];
+      for (const id of listCards(root, 'pending')) {
+        if (blacklisted.has(id) || pilotageSkip.has(id)) continue;
         if ((retryCount.get(id) ?? 0) >= 2) {
           // 拉黑对齐串行 drain 完整语义（2026-11-05 审查项）：旧实现只 blacklisted.add——
           // 卡悬在 pending/、无 failed 事件、无通报、tally/tasks 不记账，与串行路径
@@ -2678,28 +2938,59 @@ function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
           appendEvent(logDir(repoRoot, id), 'failed', { reason });
           moveCard(root, id, 'pending', 'blocked');
           blacklisted.add(id); // 搬离 pending 后本不会再入选，双保险防 moveCard 异常时旧选路复现
-          tally.blocked = (tally.blocked ?? 0) + 1;
-          tasks.push({ id, state: 'blocked' });
+          roster.set(id, 'blocked');
           void settleNotify(repoRoot, id, 'blocked', reason); // 尽力而为通报（与收官摘要同款 fire-and-forget）
           continue;
         }
+        let card;
         try {
-          const card = loadCard(fs.readFileSync(cardPath(root, 'pending', id), 'utf8'), `${id}.md`);
-          // 引水闸：受限航道卡不派发（记清单跳过，drain 不因引水卡中断）
-          if (pilotageRequired(card.meta, pilotCfg)) {
-            pilotageSkip.add(id);
-            if (!awaitingPilotage.includes(id)) awaitingPilotage.push(id);
-            log(`⏸ 任务 ${id} 属受限航道（${pilotageReason(card.meta, pilotCfg)}）——待引水确认，不派发。`);
-            continue;
-          }
-          const conflicts = [...active.values()].some((a) => hintsOverlap(a.hint, card.meta.files_hint));
-          if (!conflicts) {
-            // loadCard 返回 {meta, body}，id 在 meta 里——调度内部统一为 {id, meta} 形状
-            picked = { id: card.meta.id, meta: card.meta };
-            break;
-          }
+          card = loadCard(fs.readFileSync(cardPath(root, 'pending', id), 'utf8'), `${id}.md`);
         } catch {
           continue; // 解析失败卡：人工修（status 可见）
+        }
+        // 引水闸：受限航道卡不派发（记清单跳过，drain 不因引水卡中断）
+        if (pilotageRequired(card.meta, pilotCfg)) {
+          pilotageSkip.add(id);
+          if (!awaitingPilotage.includes(id)) awaitingPilotage.push(id);
+          log(`⏸ 任务 ${id} 属受限航道（${pilotageReason(card.meta, pilotCfg)}）——待引水确认，不派发。`);
+          continue;
+        }
+        playable.push({ id, meta: card.meta });
+      }
+      // 在途登记（2026-12-12 并发优化）：本进程在跑的子进程 ∪ 别的终端 / 交互 agent 的卡 ∪
+      // 合并列车待整合的卡。采集失败退回旧行为——只按本进程在跑任务分区。
+      let registry;
+      try {
+        registry = collectInFlight({
+          repoRoot,
+          baseBranch,
+          activeCards: [...active.values()].map((a) => ({ id: a.id, hints: a.hint })),
+          isAwaitingTrain: (events) => mergeReadyDecision(events) !== null,
+        });
+      } catch (e) {
+        log(`⚠ 在途登记采集失败（${e?.message ?? e}）——本轮只按本进程在跑任务分区。`);
+        registry = [...active.values()].map((a) => ({ id: a.id, state: 'running', hints: a.hint, exclusive: cardIsExclusive({ files_hint: a.hint }), files: new Set() }));
+      }
+      const conflictsOf = (card) => registry.map((entry) => conflictsWithEntry(card.meta, entry)).filter(Boolean);
+      // 人类预留 slot（2026-12-07，DeepSeek「人的消息永不排在机器活后面」注意力哲学）：
+      // origin=human 的卡（人工 submit / intent 直提，queue.mjs stampCardOrigin 写入）优先
+      // 参与挑卡。只改挑卡顺序、不破坏分区互斥——human 卡仍受「与在途改动面不相交」约束
+      // （隔离性不因插队而牺牲）。humanSlot=0/未配置 = 不分桶。
+      const { picked, head, held } = pickLaunchable(orderCandidates(playable, { humanSlot: cfg?.scheduling?.humanSlot }), conflictsOf);
+      if (head && held.length) {
+        const key = `${head.id}|${held.map((h) => h.id).join(',')}`;
+        if (!heldLogged.has(key)) {
+          heldLogged.add(key);
+          log(`⏸ 不许插队：${head.id} 在等在途任务让出分区，与它改动面相交的 ${held.map((h) => h.id).join('、')} 一并等待。`);
+        }
+      }
+      // 在途卡的实际改动命中了候选的声明面（卡写窄了 / scope 漂移）：留痕供事后核对 files_hint
+      for (const card of playable) {
+        for (const c of conflictsOf(card)) {
+          const key = `${c.id}>${card.id}`;
+          if (c.via !== 'files' || overlapLogged.has(key)) continue;
+          overlapLogged.add(key);
+          try { appendFleetEvent(repoRoot, 'partition_overlap', { task: card.id, blocked_by: c.id, via: 'files' }); } catch { /* 留痕失败不阻断调度 */ }
         }
       }
       if (!picked) {
@@ -2712,11 +3003,11 @@ function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
           }
           if (stuck.length && !warnedStuck) {
             warnedStuck = true;
-            log(`无可并行调度的任务（其余卡与在跑任务分区冲突、已拉黑或解析失败）。本次 drain 结束：完成 ${finished} 个。`);
+            log(`无可并行调度的任务（其余卡与在途任务分区冲突、已拉黑或解析失败）。本次 drain 结束：完成 ${tasksOf().length} 个。`);
           } else if (!stuck.length && !awaitingPilotage.length) {
-            log(`队列已清空：本次 drain 共跑完 ${finished} 个任务（并发 ${workers}）。`);
+            log(`队列已清空：本次 drain 共跑完 ${tasksOf().length} 个任务（并发 ${workers}）。`);
           }
-          if (active.size === 0) return;
+          return;
         }
         return; // 有 active 在跑，等 exit 回调再 pump
       }
@@ -2724,7 +3015,53 @@ function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
     }
   };
 
-  pump();
+  const finalize = async () => {
+    if (finalized) return;
+    finalized = true;
+    try {
+      // 没能派出的回炉（风暴滞留 / 配置漂移 / 派发中止）：不留无驱动的 running 卡
+      for (const c of reworkQueue.splice(0)) parkRework(c.id, '合并回炉未能派出（风暴滞留 / 配置漂移 / 派发中止）');
+      const tasks = tasksOf();
+      if (!summarySent) {
+        // 终局摘要（尽力而为）。引水跳过卡与拉黑卡同等对待：不算「可调度」，否则摘要把它们
+        // 误报成未跑任务。
+        const stuck = listCards(root, 'pending').filter((id) => !blacklisted.has(id) && !pilotageSkip.has(id));
+        const note = weatherHeld
+          ? '风暴滞留（weather hold），暂停派发'
+          : launched >= max ? `已达 --max ${max} 轮上限`
+          : stuck.length ? null
+          : awaitingPilotage.length ? '有待引水确认的卡' : '队列已清空';
+        if (note) {
+          summarySent = true;
+          void drainSummaryNotify(repoRoot, tasks.length, tallyOf(), note, tasks);
+        }
+      }
+    } finally {
+      resolveDone();
+    }
+  };
+
+  const afterChange = async (mySeq) => {
+    // 顺序是「先整合、后派发」（2026-12-12 审查时权衡过反过来）：静默点的批验确实让 worker
+    // 空转一轮门禁，但就绪卡没合入前一直占着分区——与它相交的后车派不出去，先派发常常只有
+    // 不相交的少数卡能出门；先整合则分区立刻释放、就绪卡也不会越放越旧（分支越旧越容易撞冲突）
+    try {
+      await integrateReady();
+    } catch (e) {
+      log(`⚠ 合并列车异常：${e?.message ?? e}——就绪卡留在 awaiting-human/，下个静默点重试。`);
+    }
+    try {
+      pump();
+    } catch (e) {
+      log(`⚠ 并发调度异常：${e?.message ?? e}——停止派发，在途任务继续收尾。`);
+    }
+    // 身后还有排队的 afterChange（整合 await 期间又有子进程退出）就不在这里收官：现在收口
+    // 等于让下一轮失去驱动——调度锁随 drain 返回被释放，整合却在后台裸跑
+    if (active.size === 0 && seqEnqueued === mySeq) await finalize();
+  };
+
+  void serialize(afterChange);
+  return done;
 }
 
 /**
@@ -3009,6 +3346,16 @@ async function cmdStats(repoRoot, opts = {}) {
   );
   const nm = summary.near_miss;
   log(`  安全晴雨表：近乎事故 ${nm.watchdog + nm.retries + nm.xte + nm.incidents} 次（watchdog ${nm.watchdog} / 重试 ${nm.retries} / 偏航 ${nm.xte} / 调查包 ${nm.incidents}）`);
+  // 整合面（2026-12-12 并发优化）：冲突 / 回炉 / 整合验证形态——免验证落钩占比高 = 门禁即验证在生效
+  const it = summary.integration;
+  if (it && (it.verifications > 0 || summary.total_merge_conflicts > 0)) {
+    const bm = it.by_mode;
+    log(
+      `  整合面：合并冲突 ${summary.total_merge_conflicts} 次（回炉 ${summary.total_merge_reworks}）；整合验证 ${it.verifications} 次` +
+        `（免验证落钩 ${bm.fastpath} / 批验 ${bm.batch} / 全量 ${bm.full} / 人工跳过 ${bm.skipped} / 无 testCmd ${bm.none}）` +
+        (it.avg_lock_wait_ms === null ? '' : `，整合锁平均等待 ${Math.round(it.avg_lock_wait_ms / 1000)}s`)
+    );
+  }
   // 审查分歧（2026-12-07 review_divergence）：同源 vs 异构 blockers 命中率——异构审查
   // 去留的数据依据（.agents/docs/design-orchestrator.md 方案三观测指标）。
   const rd = summary.review_divergence;
@@ -5851,7 +6198,7 @@ function usage() {
                                           启动单任务闭环（--next 自动取最高优先级 pending；审查后端缺省自动异构互审）
   drain [--max N] [--workers N] [--backend mock] [--review-backend …]
                                           清空 pending 队列（--workers N 并发跑，按 files_hint 分区互斥）
-  autoapprove [--timeout N] [--dry-run]   分层审核超时 sweep（D6.5）：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关——拆卡人工闸 opt-in 委托），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0/skipped→merge；blockers>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。调度器锁被持有界重试（60s×10，耗尽放弃交周期 sweep）。--dry-run 只报告；--sleep-first 先睡满窗口再扫（drain 落位自动拉起）；watch/sail/nightly 每周期开头自动跑一次
+  autoapprove [--timeout N] [--dry-run]   分层审核超时 sweep（D6.5）：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关——拆卡人工闸 opt-in 委托），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0/skipped→merge；blockers>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。等合并列车整合的卡（merge_ready）不当超时批示，改由合并列车接续整合（整合不了的留人；别处还有任务在跑时只做免验证落钩）。调度器锁被持有界重试（60s×10，耗尽放弃交周期 sweep）。--dry-run 只报告；--sleep-first 先睡满窗口再扫（drain 落位自动拉起）；watch/sail/nightly 每周期开头自动跑一次
   status [task-id]                        队列全貌 / 单任务事件时间线
   intent "<一句话描述>" [--from-file <需求文档>] [--answers "<澄清回答>"] [--draft] [--backend mock]
                                           Planner 把意图编译成任务卡；纯问答直接回答不建卡；feature 自动转入规格流程（--draft 只留草稿）；意图歧义时先反问（--answers 续跑）；产出打印 5-8 行计划摘要；--from-file 长文档上限 8000 字符
@@ -6076,8 +6423,12 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         const found = findCard(queueRoot(repoRoot), args[0]);
         if (!found) die(`任务 "${args[0]}" 不在队列中。`);
         if (found.state !== 'awaiting-human') die(`任务 "${args[0]}" 状态为 ${found.state}，只有 awaiting-human 可 approve。`);
-        // doApprove 返回 false = finish 返回时卡已离开闸门、未记 merged：按失败退出
-        if (!(await doApprove(repoRoot, args[0], queueRoot(repoRoot), logDir(repoRoot, args[0])))) {
+        const approved = await doApprove(repoRoot, args[0], queueRoot(repoRoot), logDir(repoRoot, args[0]));
+        if (!approved.merged) {
+          // rebase 冲突：卡留在闸门，退出码对齐 finish 的冲突码（脚本化调用方可区分）
+          if (approved.reason === 'conflict') die(conflictGuidance(repoRoot, args[0], approved.files), EXIT_CONFLICT);
+          if (approved.reason === 'verification_failed') die(verifyFailureGuidance(args[0], approved), EXIT_VERIFY_FAILED);
+          // 其余 = finish 返回时卡已离开闸门、未记 merged：按失败退出
           die(`任务 "${args[0]}" 的 approve 未记 merged：finish 返回时任务卡已不在 awaiting-human/（见上方 ⚠ 日志）。分支可能已被合并，核对后人工处置。`);
         }
         try { recordIntervention(repoRoot, { kind: 'gate_override', task_id: args[0], decision: 'approve', reason: opts.reason }); } catch { /* 台账失败不阻断 */ }

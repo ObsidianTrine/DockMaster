@@ -1,0 +1,17 @@
+# Dockmaster runtime state — never commit
+.agents/state/
+.agents/worktrees/
+.agents/project/evals/discovery/outputs/
+.agents/project/evals/review/runs/
+NOTES.md
+
+# Local / OS noise
+.DS_Store
+Thumbs.db
+*.log
+node_modules/
+*.bak
+.claude/settings.local.json
+
+# harness nouse
+.workbuddy/

@@ -1,0 +1,6 @@
+{
+  "_comment": "portability-lint 棘轮基线：引擎代码项目字面量存量计数，只降不升——修复后顺手下调（node .agents/scripts/portability-lint.mjs --update-baseline 重生成）。",
+  "totals": {
+    "config:projectName": 0
+  }
+}

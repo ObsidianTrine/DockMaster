@@ -1,0 +1,111 @@
+{
+  "schema": "dockmaster.metrics.rules/v1",
+  "version": 2,
+  "updated_at": "2026-12-11",
+  "rules": [
+    {
+      "id": "R-LITERAL-001",
+      "title": "引擎面项目字面量泄漏：代码/文档不得出现具体宿主项目名、端口、路径",
+      "layer": "gate",
+      "enforcement": "deterministic",
+      "owner": "harbormaster",
+      "rationale": "引擎随多个宿主复用；一旦把某个宿主的项目名带进引擎，升级会污染所有项目。",
+      "metric": "rule.engine_literal_leak_rate",
+      "match": { "event_type": "gate_result", "gate": "portability_lint", "result": "fail" },
+      "cost": "low",
+      "last_reviewed": "2026-12-11",
+      "status": "active"
+    },
+    {
+      "id": "R-LOCK-001",
+      "title": "引擎锁漂移：engine.lock 必须与引擎面文件一致",
+      "layer": "gate",
+      "enforcement": "deterministic",
+      "owner": "harbormaster",
+      "rationale": "锁是引擎面只读的机器判据；漂移意味着授权面被改而未被审阅。",
+      "metric": "rule.engine_lock_drift_rate",
+      "match": { "event_type": "gate_result", "gate": "engine_lock", "result": "fail" },
+      "cost": "low",
+      "last_reviewed": "2026-12-11",
+      "status": "active"
+    },
+    {
+      "id": "R-TEST-001",
+      "title": "测试门禁：testCmd 必须全绿",
+      "layer": "gate",
+      "enforcement": "deterministic",
+      "owner": "shipwright",
+      "rationale": "测试失败是产物不达标的硬信号；进入调试子循环而不是合并。",
+      "metric": "rule.test_failure_rate",
+      "match": { "event_type": "gate_result", "gate": "npm_test", "result": "fail" },
+      "cost": "medium",
+      "last_reviewed": "2026-12-11",
+      "status": "active"
+    },
+    {
+      "id": "R-SCOPE-001",
+      "title": "改动范围越界检测（files_hint 之外）",
+      "layer": "gate",
+      "enforcement": "deterministic",
+      "owner": "harbormaster",
+      "rationale": "范围失控的改动不能静默合并；越界要么补卡，要么回人工。",
+      "metric": "rule.scope_violation_rate",
+      "match": { "event_type": "gate_result", "gate": "scope_purity", "result": "fail" },
+      "cost": "low",
+      "last_reviewed": "2026-12-11",
+      "status": "active"
+    },
+    {
+      "id": "R-REVIEW-001",
+      "title": "独立审查：阻塞项 > 0 必须返工",
+      "layer": "review",
+      "enforcement": "llm_judge",
+      "owner": "harbormaster",
+      "rationale": "审查是第二罗经；阻塞项不能靠 worker 自报清零。",
+      "metric": "rule.review_block_rate",
+      "match": { "event_type": "review_verdict", "blockers_min": 1 },
+      "cost": "medium",
+      "last_reviewed": "2026-12-11",
+      "status": "active"
+    },
+    {
+      "id": "R-BUDGET-001",
+      "title": "预算熔断：超轮次/token/wall 必须停船",
+      "layer": "budget",
+      "enforcement": "deterministic",
+      "owner": "harbormaster",
+      "rationale": "永不静默重试烧钱；熔断后交人工决定 resume/abandon。",
+      "metric": "rule.budget_trip_rate",
+      "match": { "event_type": "circuit_breaker" },
+      "cost": "low",
+      "last_reviewed": "2026-12-11",
+      "status": "active"
+    },
+    {
+      "id": "R-PERM-001",
+      "title": "权限墙熔断：同一拒绝满 2 次判 stuck",
+      "layer": "execute",
+      "enforcement": "deterministic",
+      "owner": "shipwright",
+      "rationale": "headless 权限拒绝重试只烧预算；拒绝通常是环境缺配置。",
+      "metric": "rule.permission_wall_rate",
+      "match": { "event_type": "circuit_breaker", "reason_prefix": "permission_wall" },
+      "cost": "low",
+      "last_reviewed": "2026-12-11",
+      "status": "active"
+    },
+    {
+      "id": "R-XTE-001",
+      "title": "同错循环偏航告警",
+      "layer": "execute",
+      "enforcement": "deterministic",
+      "owner": "shipwright",
+      "rationale": "同一门禁错误连续 3 轮是近乎事故，先换策略再返工。",
+      "metric": "rule.same_error_loop_rate",
+      "match": { "event_type": "xte_alarm", "rule": "test_loop" },
+      "cost": "low",
+      "last_reviewed": "2026-12-11",
+      "status": "active"
+    }
+  ]
+}

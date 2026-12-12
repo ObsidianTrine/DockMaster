@@ -1,0 +1,18 @@
+# Dockmaster 引擎的默认所有者。CODEOWNERS 只有在分支保护里开启
+# “Require review from Code Owners” 后才强制生效。
+* @ObsidianTrine
+
+# 契约面：engine / project 边界、锁、宿主注册、分支策略。
+/.agents/engine-manifest.json @ObsidianTrine
+/.agents/engine.lock.json @ObsidianTrine
+/.agents/workflow.schema.json @ObsidianTrine
+/.agents/workflow.json @ObsidianTrine
+/.agents/hooks/ @ObsidianTrine
+/.agents/hosts/ @ObsidianTrine
+/.agents/scripts/policy.mjs @ObsidianTrine
+/.agents/scripts/feature-branch.mjs @ObsidianTrine
+/.agents/scripts/orchestrator.mjs @ObsidianTrine
+/.agents/project/gate/ @ObsidianTrine
+
+# 发布与 CI 流水线。
+/.github/ @ObsidianTrine

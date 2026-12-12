@@ -1,0 +1,21 @@
+{
+  "name": "dockmaster",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Dockmaster — local autonomous coding-agent orchestrator for the .agents/ toolchain",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node .agents/scripts/run-tests.mjs",
+    "gate": "node .agents/project/gate/test-gate.mjs",
+    "doctor": "node .agents/scripts/agent-init.mjs doctor",
+    "lint:portability": "node .agents/scripts/portability-lint.mjs",
+    "doctor:skills": "node .agents/scripts/skill-doctor.mjs",
+    "sync:hosts": "node .agents/scripts/host-sync.mjs",
+    "refresh-lock": "node .agents/scripts/agent-init.mjs refresh-lock",
+    "drill": "node .agents/scripts/orchestrator.mjs drill",
+    "coverage": "node .agents/scripts/run-tests.mjs --coverage"
+  }
+}

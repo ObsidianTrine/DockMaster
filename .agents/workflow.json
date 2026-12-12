@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "projectName": "dockmaster",
+  "baseBranch": "develop",
+  "baseBranches": [
+    "main"
+  ],
+  "productionBranch": "main",
+  "testCmd": "node .agents/project/gate/test-gate.mjs",
+  "layout": {
+    "codeRoots": [
+      ".agents/scripts/",
+      ".agents/hooks/"
+    ],
+    "testRoots": [
+      ".agents/tests/"
+    ],
+    "docRoots": [
+      ".agents/docs/",
+      ".agents/reference/",
+      ".agents/conventions/",
+      ".agents/workflows/"
+    ],
+    "codeExts": [
+      ".mjs",
+      ".js"
+    ],
+    "commentSyntax": [
+      "//"
+    ]
+  },
+  "onboardingDocs": [
+    "AGENTS.md"
+  ],
+  "ci": {
+    "workflowName": "ci"
+  },
+  "productPaths": [
+    ".agents/scripts/",
+    ".agents/docs/",
+    ".agents/reference/"
+  ],
+  "protectedPorts": [],
+  "corePaths": [
+    ".agents/engine-manifest.json",
+    ".agents/workflow.schema.json",
+    ".agents/hosts/",
+    ".agents/hooks/",
+    ".agents/scripts/policy.mjs"
+  ],
+  "releasePaths": [],
+  "reviewNotes": "本仓是 Dockmaster 引擎母仓：保持零第三方依赖；.agents/ 物理位置、hooks 命令前缀、hosts 注册是跨项目契约；引擎代码与引擎文档不得出现具体项目字面量（项目数据只住 workflow.json / project/）；改 engine-manifest/engine.lock 必须同步 refresh-lock；state/ 与 worktrees/ 永不入库；发布动作永远人工。",
+  "engineGuard": {
+    "bannedLiterals": [],
+    "allowlist": [
+      {
+        "id": "engine-name",
+        "pattern": "dockmaster",
+        "flags": "i",
+        "note": "引擎自身名称/命名空间（Dockmaster），不是宿主项目字面量"
+      }
+    ]
+  },
+  "worker": {
+    "backend": "claude-headless"
+  },
+  "review": {
+    "backend": "claude-headless"
+  },
+  "scheduling": {
+    "maxWorkers": 2,
+    "humanSlot": 1
+  },
+  "autopilot": {
+    "enabled": false
+  },
+  "autoApprove": {
+    "enabled": false
+  },
+  "spec": {
+    "industrialDesign": true
+  }
+}

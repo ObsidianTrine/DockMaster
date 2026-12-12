@@ -1,0 +1,18 @@
+version: 2
+
+updates:
+  # 仓库零第三方 npm 依赖（package.json 只是脚本入口），因此只跟踪 GitHub Actions。
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:30'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - '*'
+    commit-message:
+      prefix: 'ci'

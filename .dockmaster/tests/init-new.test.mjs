@@ -66,15 +66,19 @@ test('new --defaults：四步闭环（项目面重置 / 清运行期 / 重建配
 });
 
 test('new：在引擎母仓目录里跑会被拒（自举项目面保护）', () => {
-  // cwd 指向一个恰好叫 dockmaster 的非 git 目录——findRepoRoot 回落脚本所属仓（basename=dockmaster），
-  // 守卫应最先触发并退出 1；断言只看退出码与文案，不碰真仓任何写入路径。
+  // 封闭式：fakeMother 自己 git init——findRepoRoot 经 git rev-parse 锚定到临时仓
+  // （basename=dockmaster），守卫在 cmdNew 最前触发并退出 1。
+  // 不依赖「脚本所属 checkout 恰好叫 Dockmaster」：在 worktree / 宿主仓跑测试时，
+  // 非 git 目录会让 repoRoot 回落到真实 checkout，守卫不触发，new --defaults 会真的执行。
   const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'dm-guard-'));
   const fakeMother = path.join(outer, 'dockmaster');
-  fs.mkdirSync(fakeMother);
+  fs.mkdirSync(path.join(fakeMother, '.dockmaster'), { recursive: true }); // 过 main() 的引擎存在性检查
+  spawnSync('git', ['init', '-q'], { cwd: fakeMother });
   try {
     const r = spawnSync(process.execPath, [INIT, 'new', '--defaults'], { cwd: fakeMother, encoding: 'utf8' });
     assert.notEqual(r.status, 0, '母仓目录跑 new 应失败');
     assert.ok(`${r.stderr ?? ''}`.includes('母仓'), `应给母仓保护文案：${r.stderr ?? ''}`);
+    assert.ok(!fs.existsSync(path.join(fakeMother, '.dockmaster', 'project')), '守卫必须先于任何写盘触发');
   } finally {
     rmRf(outer);
   }

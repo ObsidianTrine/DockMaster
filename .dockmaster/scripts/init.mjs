@@ -202,13 +202,14 @@ function cleanDirContents(dir, dryRun) {
 async function cmdNew(repoRoot, flags) {
   const dryRun = flags.get('dry-run') === true;
   const defaults = flags.get('defaults') === true;
+  // 母仓保护放最前（比骨架检查还早）：new 用于宿主项目接入，在母仓里跑会打穿自举
+  // 项目面（除非显式 --force）。目录名是最便宜的绊线，任何 checkout 都先过这一关。
+  if (path.basename(repoRoot).toLowerCase() === 'dockmaster' && !flags.get('force')) {
+    die('这是引擎母仓（目录名 Dockmaster）。new 用于宿主项目接入；确要在母仓重置项目面请加 --force。');
+  }
   const skeleton = path.join(repoRoot, '.dockmaster', 'templates', 'project-skeleton');
   if (!fs.existsSync(path.join(skeleton, 'gate', 'test-gate.mjs'))) {
     die(`项目骨架缺失：${skeleton}（引擎发行面应自带 templates/project-skeleton/）`);
-  }
-  if (path.basename(repoRoot).toLowerCase() === 'dockmaster' && !flags.get('force')) {
-    // 母仓保护：new 用于宿主项目接入，在母仓里跑会打穿自举项目面（除非显式 --force）
-    die('这是引擎母仓（目录名 Dockmaster）。new 用于宿主项目接入；确要在母仓重置项目面请加 --force。');
   }
   if (!defaults && !dryRun && process.stdin.isTTY) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });

@@ -3,7 +3,12 @@
     "ZCode 的 hook 注册真源（结构与 Claude 不同：多一层 hooks.events）。",
     "本仓未启用 ZCode（仓库里没有 .zcode/），host-sync 默认 auto 模式会跳过它；",
     "启用 ZCode 的项目跑 node .dockmaster/scripts/host-sync.mjs --host zcode 即可生成 .zcode/config.json。",
-    "Bash 那条是编排器自治会话的红线（policy-zcode），与 guard-base 覆盖面互补。"
+    "Bash 那条是编排器自治会话的红线（policy-zcode），与 guard-base 覆盖面互补。",
+    "2026-12-16 再实证（母仓）：项目级通道当前不可用——.zcode/config.json 注册后本会话",
+    "PreToolUse 执行 0 条（hooks.loadHooks OK 但不执行），且 ZCode 应用会把该文件归一化",
+    "为空壳 {\"hooks\":{\"events\":{}}}（接管改写），故此文件不入库、只做本机试验；",
+    "guard-base 逻辑经合成事件验证健全（develop 改代码文件 exit 2、纯文档 exit 0），",
+    "可靠通道仍是用户级 ~/.zcode/cli/config.json + ORCH_POLICY_ENFORCE 门控（见 policy-dispatch.mjs）。"
   ],
   "host": "zcode",
   "detect": [".zcode"],

@@ -134,7 +134,7 @@ node .dockmaster/scripts/orchestrator.mjs drill   # exit 0 = 港口闭环健康
 
 - **流程**：巡航收帆 / 批量合并到 develop 之后（发布时再合入 `main`）→ `orch push-review` → 绿了才 push → **HEAD 再变即失效**（结论绑定 `git rev-parse HEAD` 全 sha），需重跑审查；verdict=fail 先修 findings 再重审。
 - **生效面（务必写进认知）**：hook 只拦 agent 的 Bash 会话——policy-dispatch 挂在 claude/zcode hook 链上、按既有语义仅 `ORCH_POLICY_ENFORCE=1` 的会话（编排器 headless worker / 审查船等）裁决；**船东本人终端不经 hook，完全不受影响**。门禁对既有红线只收窄不放行：仅覆盖「纯 push 段 + publish 类拦截」，端口等其他红线与 `AGENTS_ALLOW_RELEASE` 发版通道原样生效。放行覆盖前置二次核验（2026-11 round2）：放行前对每个 非 push 段独立重跑既有红线（含「仅涉受保护端口字符串」的保守面，`ssh -R 8080` 这类 listen 词表外形态由此兜住），任一命中即 defer 走原拦截路径；`cd <他仓>` / `git --git-dir=<他仓>` 改锚形态一律 defer——工件核验的仓库必须 = 实推的仓库（`cd` 到非仓库目录与本仓路径不受影响）。
-- **防线口径（本仓）**：本闸是本地事前审查；本仓配置了 GitHub Actions（`.github/workflows/ci.yml`），远端可用时 push 后有 CI 复核，本地无远端时仍按「无第二道机器防线」对待——push 前更应过细。
+- **防线口径（本仓）**：本闸是本地事前审查；本仓配置了 GitHub Actions（`.github/workflows/gate.yml`），远端可用时 push 后有 CI 复核，本地无远端时仍按「无第二道机器防线」对待——push 前更应过细。
 - **安装（启用机器级通道时才需要）**：`cp .dockmaster/hooks/policy-dispatch.mjs .dockmaster/hooks/push-gate.mjs ~/.dockmaster/hooks/`（**两个文件都要**——dispatcher 运行时动态加载同目录 push-gate.mjs），并确认用户级 hook 注册仍指向 `~/.dockmaster/hooks/policy-dispatch.mjs`（缺 push-gate.mjs 时门禁自动 defer 走既有裁决，不丢拦截只丢新文案）。**本仓未注册机器级 policy-dispatch 通道（`~/.dockmaster/hooks` 未安装）——push 红线由 worker 会话 hook（仓内 `.dockmaster/hooks/policy-worker.mjs`）承担，上述安装步骤暂不执行。**
 
 ## 双向批示（approval listener，飞书卡片远程审批闸门）

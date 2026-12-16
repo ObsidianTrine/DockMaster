@@ -260,7 +260,7 @@ node .dockmaster/scripts/host-sync.mjs --install-machine
   "productPaths": ["src/"],
   "pushReviewNotes": ["项目专属 push 审查红线"],
   "securityScan": { "cmd": "pip-audit -f json", "format": "pip-audit" },
-  "ci": { "workflowName": "ci" },
+  "ci": { "workflowName": "gate" },
   "engineGuard": {
     "bannedLiterals": ["old-project-name", "8080"],
     "allowlist": [{ "pattern": "OLD_ENV_[A-Z_]+", "note": "永久兼容承诺" }]

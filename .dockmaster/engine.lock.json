@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-16T08:38:28.610Z",
+  "generatedAt": "2026-12-16T08:55:22.018Z",
   "files": {
     ".dockmaster/conventions/spec-review.md": "afd968432c5f8b433905c44f149f17812b1b361bcaea03e5c629490126d398cd",
     ".dockmaster/docs/ai-pipeline-guide.md": "517fa5a23277689af6cb8cbfef722ec49b3e8a8c5409133e8fb8a8c8bd668844",
@@ -33,7 +33,7 @@
     ".dockmaster/hosts/dsh/branch-guard/locale/en.json": "15534afdced95ce5b6978d188ef6d54cb152771b4e934fa4db7c8797ce20098a",
     ".dockmaster/hosts/dsh/branch-guard/locale/zh.json": "9251c50ebe49b14fcb09ffae2a8717829f69967fcfa948658fd4182e22b217f3",
     ".dockmaster/hosts/dsh/branch-guard/package.json": "204ec4a3cbb545a588e576fcae9415b211bed4604af6ae086d9ce23b768b4332",
-    ".dockmaster/hosts/zcode.json": "c8fd59fa412d8248fb4cc1be665b3cfe323cdf4db5971f0f943b622a5e98d0c9",
+    ".dockmaster/hosts/zcode.json": "545a24e55732050bd546683d6587128828d3b4c3ad5ec5649816ff963bd3f3b2",
     ".dockmaster/profiles/cmake.json": "382aab174d009893818b1f04b63bbb29f51e36f0e4002ef1606e6ba2cfc2e8fe",
     ".dockmaster/profiles/go.json": "1ac19d8d21f4471cb089b336e214474da873daa1a331bd8c4355d432af4cb7d4",
     ".dockmaster/profiles/meson.json": "491413b17a9807ca3ee3ae2f086e088d905701d54e0b0c2b3bbd2e154fb9c47a",

@@ -33,7 +33,7 @@
     "AGENTS.md"
   ],
   "ci": {
-    "workflowName": "ci"
+    "workflowName": "gate"
   },
   "productPaths": [
     ".dockmaster/scripts/",

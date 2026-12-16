@@ -35,7 +35,7 @@
 | `productPaths` | string[] | `.dockmaster/scripts/`、`.dockmaster/docs/`、`.dockmaster/reference/` | 发版提案的产品面路径前缀；区分产品/基建提交、定 semver |
 | `pushReviewNotes` | string[] | 未配置 | push 审查项目专属纪律；配置后整组替换通用纪律 |
 | `securityScan` | object\|string\|null | 未配置（回退 npm audit；工具 error JSON 判不可用并告警） | `{cmd,format:"npm-audit"\|"pip-audit"}` 巡检安全审计信号源；pip-audit 支持包数组与 2.x `{dependencies}` 两种 JSON |
-| `ci` | object | `{"workflowName":"ci"}` | `{workflowName}`：scan 匹配主干失败 run |
+| `ci` | object | `{"workflowName":"gate"}` | `{workflowName}`：scan 匹配主干失败 run |
 | `obs` | object | 未配置 | `{apiPrefix,adminHeader,homeDir,homeEnvs,displayName}` 网关观测适配器；键缺失 = 观测全关 |
 | `release` | object | 未配置（中文「未发布」） | `{sectionLang}`：CHANGELOG 段头词 |
 | `engineGuard` | object | 本仓禁用字面量清单（见 `workflow.json`） | 可移植门禁的项目字面量清单 `{bannedLiterals,allowlist}`（项目数据，不写引擎清单） |

@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-16T08:21:38.894Z",
+  "generatedAt": "2026-12-16T08:38:28.610Z",
   "files": {
     ".dockmaster/conventions/spec-review.md": "afd968432c5f8b433905c44f149f17812b1b361bcaea03e5c629490126d398cd",
     ".dockmaster/docs/ai-pipeline-guide.md": "517fa5a23277689af6cb8cbfef722ec49b3e8a8c5409133e8fb8a8c8bd668844",
@@ -14,7 +14,7 @@
     ".dockmaster/docs/releasing.md": "23b78fca7b627d25d012002eb542c2459b1dc95e12ac9525e5a8e629ec06a8f0",
     ".dockmaster/docs/repo-layout.md": "bacaa3d9c517539dfd802616bced9cc23f23bdd61e93622f797d4aaa719f97b6",
     ".dockmaster/docs/research-verdict.md": "86fe673a7dfeb30e3cedbdf57a90faa80d6a12c1d36f09204132d505ba2030a5",
-    ".dockmaster/engine-manifest.json": "0243bcd387bcebfc096060d5d8b3baeddaff5084e29d7246c49feebdfea2e3d0",
+    ".dockmaster/engine-manifest.json": "e0c02969253f8f6321d30d644d04477737a524289e580e5fd3022e4b35b50299",
     ".dockmaster/hooks/claude-dispatch.mjs": "46588130e3bf8df4849f6fcc9d13f89ac4a559e52c78b16f14621e4a6edcfd73",
     ".dockmaster/hooks/guard-base.mjs": "f9c765aa76fbd2d9939291c8878c3a78a4bc236d83400bfd4653712b6157a649",
     ".dockmaster/hooks/policy-audit.mjs": "aef64ec65f9fc0849a1e2541c49369da6c06bb6aa1dc8038102fcc983f642a2e",

@@ -73,7 +73,8 @@
     "docs": [
       ".dockmaster/project/goals.md",
       ".dockmaster/project/TODOList.md",
-      ".dockmaster/project/incidents/"
+      ".dockmaster/project/incidents/",
+      ".dockmaster/project/research/"
     ],
     "evals": [
       ".dockmaster/project/evals/"

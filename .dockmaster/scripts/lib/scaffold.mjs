@@ -33,6 +33,9 @@ export function requiredGitignoreLines() {
     '.dockmaster/project/evals/discovery/outputs/',
     '.dockmaster/project/evals/review/runs/',
     'NOTES.md',
+    // .zcode/config.json 由宿主 ZCode 应用接管改写（见 hosts/zcode.json），默认不入库；
+    // 想跟踪配置文件的团队删除本行即可（注意：下次 init 会按「只补缺」再补回）。
+    '.zcode/',
   ];
 }
 

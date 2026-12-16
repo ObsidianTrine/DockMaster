@@ -108,7 +108,9 @@ node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run]
   securityScan/ci/knownIssuesDoc/engineGuard`；不自动改命令与红线。
 - `--force`：按问答重建，覆盖前写 `.bak`。
 - 宿主 hook：真源 `.dockmaster/hosts/*.json`，合并式写入，不覆盖用户其他配置。
-- `.gitignore`：只补缺失行，放进托管段，已覆盖则不动。
+- `.gitignore`：只补缺失行，放进托管段，已覆盖则不动。托管清单含运行期目录与 `.zcode/`
+  （`.zcode/config.json` 由宿主 ZCode 应用接管改写，默认不入库；想跟踪的团队删除对应行即可，
+  注意下次 `init` 会按「只补缺」再补回；去重口径覆盖托管段外手写的同内容行，不会重复添加）。
 - `AGENTS.md`：缺失才写。
 - `engine.lock.json`：初始化/升级后写引擎文件哈希。
 

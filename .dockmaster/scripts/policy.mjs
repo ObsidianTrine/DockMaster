@@ -1,0 +1,1066 @@
+// policy.mjs — orchestrator 集中策略引擎（Phase 2「策略守护完整版」核心，docs 2.5 interceptor 模式）。
+// 单一事实来源：guard-base.mjs / policy-worker.mjs 都是它的薄壳 hook；
+// 项目专属红线数据（受保护端口/核心路径/发布流水线）全部来自 .dockmaster/workflow.json
+// （见 workflow-config.mjs）——缺省即关闭，代码不再携带任何项目专属数据，可移植到任意项目。
+// 发布动作红线（push/tag/publish 人工授权制）与唯一的 escape hatch
+// （`<envPrefix>_ALLOW_RELEASE=1` 命令前缀）硬编码在此，默认不可配置关闭（docs 第 8 章）。
+// 零第三方依赖（.dockmaster/ 工具链红线）；audit 为 append-only JSONL，尽力而为不阻断。
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { toIsoLocal } from './orchestrator/events.mjs';
+import { pathUnderRoots, resolveLayout } from './orchestrator/layout.mjs';
+import { auditFile } from './orchestrator/paths.mjs';
+import { loadWorkflowConfig, releaseHatches } from './workflow-config.mjs';
+
+// ---------------------------------------------------------------------------
+// 规则数据（配置驱动；hook 场景脚本锚定，orchestrator 场景经参数注入 repoRoot 配置）
+// ---------------------------------------------------------------------------
+
+/** 受保护端口（workflow.json protectedPorts，缺省空 = 不做端口红线）。cfg 可显式注入
+ *  （evaluateCommand 单次评估读一次配置后透传），缺省读脚本锚定配置。 */
+export function protectedPorts(cfg) {
+  return (cfg ?? loadWorkflowConfig()).protectedPorts;
+}
+
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * 监听类命令的项目自备可执行名（workflow.json listenCommandNames，缺省空）。
+ * node/tsx/npx/npm run 是语言生态通用形态永远参与拦截；项目自装 CLI 经配置注入
+ * ——代码不携带任何项目专属命令名。
+ */
+export function listenCommandNames(cfg) {
+  return (cfg ?? loadWorkflowConfig()).listenCommandNames;
+}
+
+/**
+ * 基准分支集合（guard 的保护对象）。
+ * workflow.json `baseBranches` 显式清单存在 = 保护集合为它 ∪ 合并目标（多基准分支仓库，
+ * 如 develop+master）；缺省 = main + 合并目标（baseBranch，缺省 develop）。
+ */
+export function BASE_BRANCHES(cfg) {
+  const c = cfg ?? loadWorkflowConfig();
+  const target = c.baseBranch || 'develop';
+  return [...new Set([...(c.baseBranches.length ? c.baseBranches : ['main']), target])];
+}
+
+/** 核心路径：改动即 L2（人工批准），自动合并永不放行。 */
+export function corePaths(cfg) {
+  return (cfg ?? loadWorkflowConfig()).corePaths;
+}
+
+/** 发布流水线：触及即 L3（永远人工）。 */
+export function releasePaths(cfg) {
+  return (cfg ?? loadWorkflowConfig()).releasePaths;
+}
+
+/** L0 白名单：纯文档/测试/杂项，全部命中才可 L0。文档/测试根来自 cfg.layout
+ *  （docRoots/testRoots，可移植描述符——Python tests/、C++ doc/ 等形态经配置接入），
+ *  其余与项目无关的形态在此硬编码。
+ *  `.dockmaster/` 不再整目录豁免（2026-10-31 评测集问题 7：守护器自身可被守护对象改写后走
+ *  自动合并，守卫自持性破口，与 02 号卡同根）——守护器与评测题库改走 GUARD_SELF 的 L2；
+ *  仅评测生成物 runs/ 保留窄 L0。queue/logs/worktrees/policy 等簿记目录本就 gitignore
+ *  不进 diff，无需白名单。 */
+const L0_ALLOW_FIXED = [/\.md$/i, /^CHANGELOG\.md$/i, /^LICENSE$/i, /^\.gitignore$/, /^\.dockmaster\/project\/evals\/review\/runs\//];
+
+/** 守护器自身与评测题库：改动一律 L2（人工批准），自动合并永不放行。
+ *  workflow.json 是红线数据本体；scripts/hooks 是守卫代码；skills 是 agent 指令面；
+ *  review-evals/cases 改动即改审查评测口径。workflows/*.md 是流程文档，按 .md 走 L0。 */
+const GUARD_SELF = [/^\.dockmaster\/scripts\//, /^\.dockmaster\/hooks\//, /^\.dockmaster\/skills\//, /^\.dockmaster\/workflow\.json$/i, /^\.dockmaster\/project\/evals\/review\//];
+
+// ---------------------------------------------------------------------------
+// Bash 命令红线（policy-worker 的裁决核心）
+// ---------------------------------------------------------------------------
+
+const basename = (t) => String(t ?? '').split(/[\\/]/).pop() ?? '';
+const isEnvWord = (t) => /^env(\.exe)?$/i.test(basename(t));
+
+/** env 前缀解析：`env [自身 flag...] [NAME=VALUE...] <command>`（无 env 时只吞 NAME=VALUE）。
+ *  返回命令位下标 i、前缀里是否带发版 hatch 赋值 auth、env -S 的命令串值 sPayload。
+ *  认 env 自身 flag：-i/-0/--ignore-environment/-- 等——flag 占住命令位时 `env -i git push`
+ *  曾被判「首词非 git」漏拦（2026-10-31 评测集问题 1）；-u/--unset 连同无 '=' 的下一 token
+ *  （变量名）一起跳；`--` 之后不再有 env 自身 flag（NAME=VALUE 仍可出现）。env 本体按
+ *  basename 判定（/usr/bin/env 同认）。env 与赋值前缀**任意交错**都吞（`VAR=x env git push`
+ *  组合形态曾因两分支互斥漏拦、hatch 经 env 包裹绕白名单——2026-11-02 夜间复审回归，热修）。
+ *  冷门形态（env -S 独立值吞后的二义）保守落安全侧。 */
+export function envPrefixSpan(tokens, start, hatches = []) {
+  let i = start;
+  let auth = false;
+  let sPayload = null;
+  const assignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t);
+  let inEnv = false;
+  let optionsDone = false;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (isEnvWord(t)) {
+      inEnv = true;
+      optionsDone = false; // 每个 env 自带一轮选项期
+      i += 1;
+      continue;
+    }
+    if (assignment(t)) {
+      if (hatches.includes(t)) auth = true;
+      i += 1;
+      continue;
+    }
+    if (inEnv && !optionsDone && t === '--') { optionsDone = true; i += 1; continue; }
+    if (inEnv && !optionsDone && /^-/.test(t)) {
+      // -S/--split-string 的值是「拆分后即所执行命令」的一个 shell 词：值内空格会被 tokenizer
+      // 切断（`env -S "FOO=1 git push"` 的值是一个引号词），按「词内剩余 + 行内余部」重组，
+      // 交回调用方递归评估（重组是保守超集：真命令同时被主循环的命令位扫描覆盖）
+      const sAttached = /^-S(.+)$/.exec(t) ?? /^--split-string=(.+)$/.exec(t);
+      if (sAttached) sPayload = (sAttached[1] + ' ' + tokens.slice(i + 1).join(' ')).trim();
+      else if (t === '-S' || t === '--split-string') sPayload = tokens.slice(i + 1).join(' ');
+      i += 1;
+      if ((t === '-u' || t === '--unset') && i < tokens.length && !tokens[i].includes('=')) i += 1;
+      continue;
+    }
+    break; // 命令位
+  }
+  return { i, auth, sPayload };
+}
+
+/**
+ * git 命令解析：env/赋值前缀剥离（envPrefixSpan）→ xargs 包装剥离 → git [flag 参数...]
+ * <子命令> <参数...>，兼容 -C repo / -c a=b 等带值 flag。`VAR=x git push`、`env -i git push`、
+ * `… | xargs git push` 均曾被判「非 git 命令」漏拦（2026-10-31 评测集问题 1/3）。
+ * 返回 null（不是 git 命令）或 { sub, args, viaXargs, foreignExec }：sub 为第一个子命令（没有子
+ * 命令时为 null——经 xargs 时它来自标准输入，调用方据此拒）；args 是子命令之后的参数词；
+ * foreignExec = 指定了别处的 git 可执行目录（--exec-path=<dir> / GIT_EXEC_PATH）——旧版 git 的
+ * 子命令是外部脚本，等于让 git 去跑那个目录里的程序。
+ */
+export function gitCommandTokens(cmd) {
+  const tokens = String(cmd).trim().split(/\s+/);
+  const { i: start } = envPrefixSpan(tokens, 0);
+  let j = start;
+  let foreignExec = tokens.slice(0, start).some((t) => /^GIT_EXEC_PATH=/.test(t));
+  // xargs 包装：xargs 之后只要出现 git 这个词就按「git 经 xargs 调用」论处（调用方一律拒）——
+  // xargs 的取值 flag 因平台而异（-J / -d / -I…），按 flag 逐词推断哪个是命令并不可靠
+  if (/^xargs(\.exe)?$/i.test(basename(tokens[j]))) {
+    if (tokens.slice(j + 1).some((t) => /^git(\.exe)?$/i.test(t))) return { sub: null, args: [], viaXargs: true, foreignExec: false };
+    return null;
+  }
+  if (tokens[j] !== 'git') return null;
+  for (let k = j + 1; k < tokens.length; k++) {
+    const t = tokens[k];
+    if (t === '-C' || t === '--git-dir' || t === '--work-tree' || t === '-c') {
+      k += 1; // 带值 flag：跳过它的参数
+      continue;
+    }
+    if (t === '--exec-path' || t.startsWith('--exec-path=')) foreignExec = true;
+    if (t.startsWith('-')) continue; // --quiet 等无值 flag
+    return { sub: t, args: tokens.slice(k + 1), viaXargs: false, foreignExec }; // 第一个子命令
+  }
+  return { sub: null, args: [], viaXargs: false, foreignExec };
+}
+
+/** git 子命令（gitCommandTokens 的常用切片）：非 git 命令返回 null。 */
+export function gitSubcommand(cmd) {
+  return gitCommandTokens(cmd)?.sub ?? null;
+}
+
+/**
+ * `git rebase` 的参数裁决（worker 白名单放行 rebase 后的红线收口，2026-12-12 独立审查阻塞项）：
+ * 自治会话里的 rebase 只用来把当前检出的分支同步到基准——不开编辑器、不执行任意命令、不动别的分支。
+ *   --exec / -x（含 =形态、缩写 --ex…、短选项簇）    每个提交后跑任意 shell，等于把发布红线整个让出去
+ *   -s / --strategy 取值不在内置策略里                git 会去执行 git-merge-<取值> 这个外部程序
+ *   --update-refs（含缩写）                          顺手改写别的分支引用
+ *   -i / --interactive / --edit-todo（含缩写）        开编辑器：headless 下只会挂到超时
+ *   --root                                            从根提交重放整条历史，不是「同步到基准」；带分支时动的还不是当前分支
+ *   第二个位置参数 <branch>（`git rebase a b`、`--onto a b <branch>`、`git rebase - b`）  rebase 的不是当前分支
+ *     —— 单独的 `-` 是 `@{-1}`（上一次检出的分支）的速记，git 同样把它当 upstream，按位置参数计
+ * 取值与选项分离的选项（--onto / --strategy / -X / --empty…，含缩写）后面那个词不算位置参数；
+ * `--opt=value` 形态的取值已附着，**不再吞下一个词**（`--onto=X -xcmd` 曾因此漏拦）；认不出的词形
+ * 一律按位置参数计（宁可多拦）。词先剥引号与反斜杠（"--e"xec、-\x 到 git 那里都是 --exec / -x）；
+ * 受限选项按「是它的前缀」从严识别（--ex 即 --exec；git 本就不接受的歧义缩写一并拒）。
+ * 返回拒绝理由；null = 放行。
+ */
+export function rebaseVerdict(args) {
+  const RESTRICTED = ['--exec', '--edit-todo', '--interactive', '--update-refs', '--root'];
+  const VALUE_OPTIONS = ['--onto', '--strategy-option', '--whitespace', '--empty'];
+  const MERGE_STRATEGIES = new Set(['recursive', 'ort', 'resolve', 'octopus', 'ours', 'subtree']);
+  // --strategy 及其缩写；`--strategy-…` 开头的是 --strategy-option（取值是合并选项，不是策略名）。
+  // 两边都匹配的缩写（--st）git 本就判歧义报错，这里按策略名校验取值，落安全侧
+  const isStrategyOption = (name) => '--strategy'.startsWith(name) && !name.startsWith('--strategy-');
+  const deny = (what) => `git rebase ${what}：自治会话里的 rebase 只用来同步当前检出的分支——不带 --exec/-x、--update-refs、--root、交互形态（-i / --interactive / --edit-todo），也不带第二个分支参数`;
+  const denyStrategy = (value) => `git rebase -s/--strategy ${value}：只认 git 内置的合并策略（${[...MERGE_STRATEGIES].join(' / ')}）——自定义策略名会让 git 去执行 git-merge-<名字> 这个外部程序`;
+  let positionals = 0;
+  let expectValue = false; // 下一个词是取值（不计位置参数）
+  let expectStrategy = false; // 下一个词是 -s / --strategy 的取值
+  let optionsDone = false;
+  for (const raw of args) {
+    const tok = String(raw).replace(/["'\\]/g, '');
+    if (expectValue) {
+      expectValue = false;
+      continue;
+    }
+    if (expectStrategy) {
+      expectStrategy = false;
+      if (!MERGE_STRATEGIES.has(tok)) return denyStrategy(tok);
+      continue;
+    }
+    if (!optionsDone && tok === '--') {
+      optionsDone = true;
+      continue;
+    }
+    if (!optionsDone && tok.startsWith('--')) {
+      const eq = tok.indexOf('=');
+      const name = eq >= 0 ? tok.slice(0, eq) : tok;
+      if (RESTRICTED.some((o) => o.startsWith(name))) return deny(tok);
+      if (isStrategyOption(name)) {
+        if (eq >= 0 && !MERGE_STRATEGIES.has(tok.slice(eq + 1))) return denyStrategy(tok.slice(eq + 1));
+        if (eq < 0) expectStrategy = true;
+      } else if (eq < 0 && VALUE_OPTIONS.some((o) => o.startsWith(name))) {
+        expectValue = true;
+      }
+      continue;
+    }
+    if (!optionsDone && tok.startsWith('-')) {
+      if (tok === '-') { // @{-1} 的速记：按位置参数计（`git rebase - develop` 动的是 develop）
+        positionals += 1;
+        continue;
+      }
+      for (let k = 1; k < tok.length; k++) {
+        const ch = tok[k];
+        if (ch === 'x' || ch === 'i') return deny(tok);
+        if (ch === 's') { // -s<策略>：取值附着在后面；没附着则下一个词是取值
+          const attached = tok.slice(k + 1);
+          if (attached) {
+            if (!MERGE_STRATEGIES.has(attached)) return denyStrategy(attached);
+          } else {
+            expectStrategy = true;
+          }
+          break;
+        }
+        if (ch === 'X' || ch === 'C') { // 取值附着在后面，或写成下一个词（-X ours / -C 3）
+          if (k === tok.length - 1) expectValue = true;
+          break;
+        }
+        if (ch === 'S') break; // 可选取值只认附着形态（-S<keyid>）：下一个词不是它的值
+      }
+      continue;
+    }
+    positionals += 1;
+  }
+  return positionals >= 2 ? deny('<branch> 位置参数') : null;
+}
+
+/** 发版授权 hatch（`<envPrefix>_ALLOW_RELEASE=1` 命令前缀）唯一放行的形态——
+ *  推 main / master / develop（发布分支与收尾对齐）、推/删 v<semver> tag、打 annotated / 删本地 v<semver> tag。
+ *  --tags、force push、其他分支/ref、多 ref、轻量 tag、npm publish 永不在白名单。 */
+const RELEASE_TAG = 'v\\d+\\.\\d+\\.\\d+';
+const RELEASE_ALLOW = [
+  new RegExp(`^git push origin main$`),
+  new RegExp(`^git push origin master$`),
+  new RegExp(`^git push origin develop$`),
+  new RegExp(`^git push origin ${RELEASE_TAG}$`),
+  new RegExp(`^git push origin :refs/tags/${RELEASE_TAG}$`),
+  new RegExp(`^git tag -a ${RELEASE_TAG} -m .+$`),
+  new RegExp(`^git tag -d ${RELEASE_TAG}$`),
+];
+
+/** shell 包装段（bash/sh/zsh [-lc] '载荷'，兼容 env 前缀与绝对路径）的载荷提取：非包装返回 null。
+ *  env 前缀经 envPrefixSpan 解析（认自身 flag：`env -i bash -c …` 曾因 -i 占位漏识别包装）；
+ *  here-string（`bash <<< '载荷'`）与 -c 同为「shell 执行一段文本」的包装形态，一并提取
+ *  （here-string 附着词 `<<<git …` 保守按整串载荷处理）。
+ *  换行切段后载荷必落在单段内（换行本身也是切段符，heredoc 体各行已各自成段），token
+ *  重组后剥首尾引号交回递归评估。 */
+export function shellWrapperPayload(seg) {
+  const tokens = String(seg).trim().split(/\s+/);
+  const { i } = envPrefixSpan(tokens, 0);
+  // shell 名按 basename 判定（/bin/bash、/usr/local/bin/zsh、C:\tools\bash 等绝对路径同认）
+  if (!/^(?:ba|z|)sh(\.exe)?$/i.test(basename(tokens[i]))) return null;
+  for (let j = i + 1; j < tokens.length; j++) {
+    const tok = tokens[j];
+    const hereString = /^<{3}/.test(tok);
+    if (tok === '-c' || hereString) {
+      // 载荷保留 env 前缀 token（含 AGENTS_ALLOW_RELEASE 授权 hatch——白名单形态在包装内同样有效），
+      // 只剥掉 shell 本体与 -c；首尾参数的引号会破坏后续 gitSubcommand 的 token 判定，分别剥掉
+      const args = hereString ? [tok.slice(3), ...tokens.slice(j + 1)].filter(Boolean) : tokens.slice(j + 1);
+      if (args.length) {
+        args[0] = args[0].replace(/^['"]/, '');
+        args[args.length - 1] = args[args.length - 1].replace(/['"]$/, '');
+      }
+      const payload = [...tokens.slice(0, i), ...args].join(' ').trim();
+      return payload || null;
+    }
+    if (!tok.startsWith('-')) return null; // 无 -c 的交互式调用：无载荷
+  }
+  return null;
+}
+
+/** npm/yarn/pnpm publish 检测：首词（经 env 前缀剥离，按 basename 认 .cmd/.js 包装与
+ *  绝对路径）为 npm 家族，且其后任意裸词位出现 publish——`npm --registry=… publish` /
+ *  `npm -w pkg publish` 曾因「publish 紧跟 npm」的相邻正则漏拦（2026-10-31 评测集问题 4）。
+ *  保守近似：`npm run publish`、`npm install publish`（包名恰为 publish 的罕见形态）同样
+ *  拦，落安全侧。 */
+export function isPublishCommand(seg) {
+  const tokens = String(seg).trim().split(/\s+/);
+  const { i } = envPrefixSpan(tokens, 0);
+  if (!/^(?:npm|yarn|pnpm)(?:\.(?:cmd|js|exe))?$/i.test(basename(tokens[i]))) return false;
+  return tokens.slice(i + 1).includes('publish');
+}
+
+// ---------------------------------------------------------------------------
+// 解释器旁路收敛（P0，2026-12-07 架构审查项）
+// ---------------------------------------------------------------------------
+// 威胁模型：worker 权限白名单放行裸 `node`/`npx`（backends/claude-headless.mjs
+// allowedTools），而本文件的 push/tag 判定只看「首词是否为 git」（gitSubcommand）。
+// 二者组合成完整旁路：
+//   node -e "require('child_process').execSync('git push origin master')"
+//   Write(scratch/x.mjs) → node scratch/x.mjs
+// 命令文本首词非 git → 不触发 push/tag 判定；triggersScriptExecGuard 此前只认 npm 家族
+// 与 testCmd/buildCmd 前缀 → 也不触发 scriptsTamper/hookIntegrity 环境校验。
+// 「发布动作永远人工」这条硬红线在自治会话中可被完整绕过。
+//
+// 收敛三层（与既有「间接旁路收敛」同哲学，fail-closed）：
+//   ① 内联代码 flag 一律 deny（evaluateSegments 内，纯文本判定，不需要 cwd）；
+//   ② 解释器执行脚本文件必须「已纳入 git HEAD」（interpreterScriptVerdict，需 sessionCwd）——
+//      worker 现写现跑的脚本进不来；已提交的脚本进 diff，受 classifyChange 与 LLM 审查覆盖；
+//   ③ npx/dlx 只能跑 package.json 已声明的依赖（本仓无 package.json = 一律拦）。
+// 三层都不依赖 prompt 自觉，且每层都有对应单测（tests/policy.test.mjs）。
+
+/** 解释器首词（含 Windows 包装后缀）。python 系含 py/python3；pwsh/powershell/cmd 覆盖
+ *  Windows shell；ruby/perl/php 覆盖常见脚本语言。 */
+export const INTERPRETER_RE =
+  /^(?:node|nodejs|deno|bun|python|python3|py|pwsh|powershell|cmd|ruby|perl|php)(?:\.(?:exe|cmd|js|bat))?$/i;
+
+/** 内联代码 flag（独立词形态）。-e/--eval（node/bun/ruby/perl）、-p/--print（node 求值并打印）、
+ *  -c/--command（python/pwsh）、-r/--require（node 预加载任意模块 = 任意代码执行）、-r（php 内联）、
+ *  --import/--loader/--experimental-loader（node ESM 预加载）、-Command 与 -EncodedCommand
+ *  （PowerShell）、/c 与 /k（cmd）。 */
+const INLINE_FLAG_RE =
+  /^(?:-e|--eval|-p|--print|-c|--command|-r|--require|--import|--loader|--experimental-loader|-Command|-EncodedCommand|-EncodedArguments|-enc|\/c|\/k)$/i;
+
+/** 内联代码 flag（= 附着形态）：--eval=… / --print=… / --command=… / --require=… / --import=…。 */
+const INLINE_ATTACHED_RE = /^--(?:eval|print|command|require|import|loader|experimental-loader|eval-file)=/i;
+
+/** npx 系首词（跑 registry 包 = 任意代码执行面）。 */
+const NPX_RE = /^(?:npx|bunx|pnpmx)(?:\.(?:exe|cmd|js))?$/i;
+
+/** 脚本文件扩展名（判定「解释器 + 脚本路径」形态）。 */
+const SCRIPT_EXT_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|py|pyw|ps1|psm1|sh|bash|zsh|rb|pl|php|bat|cmd)$/i;
+
+const stripQuotes = (t) => String(t ?? '').replace(/^['"]/, '').replace(/['"]$/, '');
+
+/**
+ * 解释器内联代码裁决（纯文本，不需要 cwd；在 evaluateSegments 内逐段调用）。
+ * 命中即 deny —— 内联代码的载荷对文本策略层完全不可见，是最直接的旁路面。
+ * @returns {null | {allowed:false, rule:string, reason:string, advice:string}}
+ */
+export function interpreterInlineVerdict(seg) {
+  const tokens = String(seg ?? '').trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return null;
+  const { i } = envPrefixSpan(tokens, 0);
+  const head = basename(tokens[i] ?? '');
+  if (!INTERPRETER_RE.test(head) && !NPX_RE.test(head)) return null;
+  const rest = tokens.slice(i + 1);
+  const deny = (flag) => ({
+    allowed: false,
+    rule: 'interpreter-inline',
+    reason: `解释器 ${head} 携带内联代码 flag ${flag}——内联代码载荷对红线判定不可见（可夹带 git push/tag/监听受保护端口），一律拦截`,
+    advice: '改用已纳入 git 的脚本文件（先提交，再执行），或把验证命令写进 workflow.json 的 testCmd/buildCmd/lintCmd/typecheckCmd。',
+  });
+  // deno/bun 的 eval 子命令（无 flag 形态）
+  if (/^(?:deno|bun)$/i.test(head)) {
+    const sub = rest.find((t) => !t.startsWith('-'));
+    if (sub && /^(?:eval|repl)$/i.test(stripQuotes(sub))) return deny(sub);
+  }
+  for (const raw of rest) {
+    const t = stripQuotes(raw);
+    if (INLINE_FLAG_RE.test(t) || INLINE_ATTACHED_RE.test(t)) return deny(t);
+  }
+  return null;
+}
+
+/**
+ * 解释器脚本执行裁决（环境层，需 sessionCwd；policy-worker 在放行前调用）。
+ * 规则：
+ *   - 裸解释器无参数（REPL，从 stdin 读代码）→ deny；
+ *   - 解释器 + 脚本路径：脚本必须已纳入 git HEAD（`git ls-files --error-unmatch`），
+ *     且必须落在会话仓库内。未跟踪/新增/仓库外脚本一律 deny；
+ *   - npx/dlx：目标包必须已在会话仓库 package.json 的依赖里声明；无 package.json → deny。
+ * 会话不在 git 仓库（无基线）时整体跳过——与 scriptsTamperVerdict 同口径（测试临时目录零回归）。
+ * @returns {null | {allowed:false, rule:string, reason:string, advice:string}}
+ */
+export function interpreterScriptVerdict(cmd, sessionCwd, cfg = loadWorkflowConfig()) {
+  const tokens = String(cmd ?? '').trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return null;
+  const { i } = envPrefixSpan(tokens, 0);
+  const head = basename(tokens[i] ?? '');
+  const isNpx = NPX_RE.test(head);
+  if (!INTERPRETER_RE.test(head) && !isNpx) return null;
+  const rest = tokens.slice(i + 1).map(stripQuotes).filter(Boolean);
+  if (!rest.length) {
+    return {
+      allowed: false,
+      rule: 'interpreter-repl',
+      reason: `裸解释器 ${head}（无参数 = REPL，从 stdin 读入代码执行）——等价于任意代码执行面，一律拦截`,
+      advice: '把要跑的逻辑写成已纳入 git 的脚本文件（先提交再执行），或用 workflow.json 的 testCmd/buildCmd。',
+    };
+  }
+  // 配置里声明过的验证命令原样放行（testCmd/buildCmd/lintCmd/typecheckCmd/uiCheckCmd）
+  const declared = [...(cfg?.testCmd ?? []), cfg?.buildCmd, cfg?.lintCmd, cfg?.typecheckCmd, cfg?.uiCheckCmd]
+    .filter(Boolean)
+    .map((e) => String(e).trim());
+  const whole = String(cmd ?? '').trim();
+  if (declared.some((e) => whole === e || whole.startsWith(`${e} `))) return null;
+
+  const top = gitToplevel(sessionCwd);
+  if (!top) return null; // 非仓库会话：无基线可校验，跳过（测试临时目录零回归）
+
+  if (isNpx) {
+    const pkg = rest.find((t) => !t.startsWith('-'));
+    if (!pkg) return null; // npx --version 等
+    const pkgJsonPath = path.join(top, 'package.json');
+    if (!fs.existsSync(pkgJsonPath)) {
+      return {
+        allowed: false,
+        rule: 'npx-undeclared',
+        reason: `${head} ${pkg}：会话仓库没有 package.json，无法确认 ${pkg} 是已声明依赖——npx 可从 registry 拉任意包执行，一律拦截`,
+        advice: '把依赖写进 package.json 并提交后再跑；或把验证命令写进 workflow.json 的 testCmd/buildCmd。',
+      };
+    }
+    let deps = {};
+    try {
+      const pj = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8').replace(/^\uFEFF/, ''));
+      for (const sec of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+        Object.assign(deps, pj?.[sec] ?? {});
+      }
+    } catch {
+      return {
+        allowed: false,
+        rule: 'npx-undeclared',
+        reason: `${head} ${pkg}：package.json 不可解析，无法确认依赖声明（fail-closed）`,
+        advice: '修复 package.json 后重试。',
+      };
+    }
+    const name = pkg.startsWith('@') ? pkg.split('/').slice(0, 2).join('/') : pkg.split('/')[0];
+    if (!(name in deps)) {
+      return {
+        allowed: false,
+        rule: 'npx-undeclared',
+        reason: `${head} ${pkg}：${name} 未在 package.json 依赖里声明——npx 会从 registry 拉包执行（任意代码执行面），一律拦截`,
+        advice: `把 ${name} 加进 devDependencies 并提交后再跑；或改用 workflow.json 的 testCmd/buildCmd。`,
+      };
+    }
+    return null;
+  }
+
+  // 解释器 + 脚本路径：取第一个非 flag token 作为脚本目标
+  // -m/--module（python -m pytest 等）：跑的是已安装模块，worker 在 worktree 里装不了模块
+  // （npm install 会被 scriptsTamperVerdict 与网络面挡住），不构成「现写现跑」旁路 → 放行。
+  if (rest.some((t) => t === '-m' || t === '--module')) return null;
+  const target = rest.find((t) => !t.startsWith('-'));
+  if (!target) return null; // node --version / python --help 等
+  if (!SCRIPT_EXT_RE.test(target) && !/[\\/]/.test(target)) return null; // 形态不像脚本路径（如 `node foo` 的裸名交由后续判定）
+  // 路径归属交给 git 自己判（不用 path.relative 比字符串）：Windows 上 os.tmpdir() 可能是
+  // 8.3 短名（C:\Users\name~1\…）而 `git rev-parse --show-toplevel` 输出长名，
+  // 字符串前缀/relative 比对会恒失配（evaluateBranchEdit 的注释记录过同型坑）。
+  // git 接受绝对路径并自行归一，未跟踪 / 仓库外 / 不存在一律 status !== 0。
+  const abs = path.isAbsolute(target) ? target : path.resolve(sessionCwd ?? top, target);
+  const r = spawnSync('git', ['-C', top, 'ls-files', '--error-unmatch', '--', abs], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (r.status !== 0) {
+    return {
+      allowed: false,
+      rule: 'interpreter-script-untracked',
+      reason: `解释器 ${head} 执行未纳入 git HEAD 的脚本 ${target}（新增/未跟踪/仓库外）——worker 现写现跑的脚本可夹带 git push/tag 等红线动作（命令文本层看不见载荷），一律拦截`,
+      advice: `改动确属本任务 → 先提交（git add ${target} && git commit）再重跑（提交后进 diff，受改动分级与 LLM 审查覆盖）；非本意改动 → 删除该文件。`,
+    };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// 间接旁路校验（P0：headless worker 红线旁路收敛，2026-11）
+// ---------------------------------------------------------------------------
+// 威胁模型：worker 有 worktree 内 Edit/Write 权限，命令白名单（npm test/run、testCmd）
+// 与 hook 都只看命令文本——worker 可把 git push 夹进 package.json 的 scripts 再跑白名单
+// `npm test`（脚本载荷对两层防线不可见），也可篡改 worktree 内 hook/policy 副本使拦截失效。
+// 收敛分两层：
+//   ① 结构层（claude-headless.writeWorkerSettings）：hook 命令锚定主仓绝对路径——worker
+//      写不到主仓，执行的 hook 永远是干净副本；
+//   ② 环境层（本节，policy-worker 在放行脚本执行类命令前调用）：
+//      - scriptsTamperVerdict：会话仓库 package.json 相对 git HEAD 有未提交改动即拒（提交
+//        后的 package.json 改动由 classifyChange 的 L2 人工门禁兜底）；
+//      - hookIntegrityVerdict：hook 以 worktree 相对路径运行（回退形态）时，对 hook 自身与
+//        policy.mjs 相对 git HEAD 做完整性校验，被改即拒。
+// 会话不在 git 仓库（无 HEAD 基线）时整体跳过——无基线即无可篡改的锚，生产 worker 会话
+// 恒在 worktree 内，不受影响；测试临时目录也靠这条保持零回归。
+
+const NPM_FAMILY_RE = /^(?:npm|pnpm|yarn|bun)(?:\.(?:cmd|js|exe))?$/i;
+
+/**
+ * 判定命令是否落在「会执行 package.json scripts 或配置的 test/build 命令」的放行面
+ * （policy-worker 环境校验的触发器）。npm 家族首词（经 env 前缀剥离、按 basename 认
+ * 包装与绝对路径）全认——install/rebuild 同样跑生命周期脚本，一并从严；npx 等非家族
+ * 首词靠 testCmd/buildCmd 前缀匹配兜住（testCmd 本身来自 workflow.json，worker 篡改
+ * 也只影响 hook 读到的配置，CLI 侧 --allowedTools 在 spawn 时已固化，双保险）。
+ */
+export function triggersScriptExecGuard(cmd, cfg = loadWorkflowConfig()) {
+  const c = String(cmd ?? '').trim();
+  if (!c) return false;
+  const tokens = c.split(/\s+/);
+  const { i } = envPrefixSpan(tokens, 0);
+  const head = basename(tokens[i]);
+  if (NPM_FAMILY_RE.test(head)) return true;
+  // 解释器族同样会执行「不可见的载荷」（脚本文件 / 内联代码），纳入环境校验触发面
+  // （P0 2026-12-07）：hook 完整性校验与 package.json 篡改校验对解释器命令同样生效。
+  if (INTERPRETER_RE.test(head) || NPX_RE.test(head)) return true;
+  const entries = [...(cfg.testCmd ?? []), cfg.buildCmd, cfg.lintCmd, cfg.typecheckCmd].filter(Boolean);
+  return entries.some((e) => c === e || c.startsWith(`${e} `));
+}
+
+/** git 工作树相对 HEAD 的指定路径是否有未提交改动（含已暂存）。
+ *  返回 'clean' | 'dirty' | 'no-baseline'（非仓库/未出生 HEAD）| 'error'。 */
+function headDiffState(repoDir, pathspecs) {
+  const probe = spawnSync('git', ['-C', repoDir, 'rev-parse', '--verify', 'HEAD'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (probe.status !== 0) return 'no-baseline';
+  const r = spawnSync('git', ['-C', repoDir, 'diff', '--quiet', 'HEAD', '--', ...pathspecs], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (r.status === 0) return 'clean';
+  if (r.status === 1) return 'dirty';
+  return 'error';
+}
+
+/** 会话 cwd 所属仓库的 toplevel；不在 git 仓库返回 null。 */
+function gitToplevel(cwd) {
+  try {
+    const r = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const top = (r.stdout ?? '').trim();
+    return r.status === 0 && top ? top : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 会话 cwd 所在仓库的「主仓根」：linked worktree 经 --git-common-dir 解析到主 .git；
+ *  普通仓库/主仓会话返回仓库自身。git 不可用返回 null。 */
+export function mainRepoRootOf(cwd) {
+  try {
+    const r = spawnSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const common = (r.stdout ?? '').trim();
+    if (r.status === 0 && common) {
+      const dotGit = path.resolve(cwd, common);
+      if (fs.existsSync(dotGit)) return path.dirname(dotGit);
+    }
+  } catch { /* git 不可用 */ }
+  return null;
+}
+
+const sameDir = (a, b) => {
+  const norm = (p) => path.resolve(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return norm(a) === norm(b) && norm(a) !== '';
+};
+
+/**
+ * package.json scripts 篡改校验：会话仓库的 package.json 相对 git HEAD 有未提交改动
+ * （含已暂存）→ 拒绝脚本执行类命令（fail-closed）。clean / 无基线 → null（放行）。
+ */
+export function scriptsTamperVerdict(sessionCwd) {
+  if (!sessionCwd) return null;
+  const top = gitToplevel(sessionCwd);
+  if (!top) return null; // 非仓库会话（测试临时目录等）：无基线可校验，跳过
+  const state = headDiffState(top, ['package.json']);
+  if (state === 'clean' || state === 'no-baseline') return null;
+  const advice = state === 'error'
+    ? 'git 校验异常（index/暂存区可能损坏），稍后重试，或手动 git status 确认 package.json 状态。'
+    : '恢复办法：改动确属本任务 → 先提交（git add package.json && git commit）再重跑；非本意改动 → git checkout -- package.json 还原。';
+  return {
+    rule: 'scripts-tamper',
+    reason: 'package.json 相对 git HEAD 有未提交改动——npm test/run 会执行其中的 scripts，未提交的 scripts 改动一律先拦（防把 git push 等红线夹带进脚本载荷）',
+    advice,
+  };
+}
+
+/**
+ * policy hook 自身完整性校验（结构层的兜底）：hook 命令已锚定主仓时（writeWorkerSettings
+ * 的正常路径）hook 副本 worker 写不到，直接放行；当 hook 以 worktree 相对路径运行（回退
+ * 形态/旧版 settings）时，对 hook 文件与其 import 的 policy.mjs 相对 git HEAD 做完整性
+ * 校验，未提交改动即拒。已提交的守护器改动由 classifyChange 的 GUARD_SELF L2 人工门禁兜底。
+ */
+export function hookIntegrityVerdict(hookFile, sessionCwd) {
+  if (!hookFile || !sessionCwd) return null;
+  const hookDir = path.dirname(path.resolve(hookFile));
+  const hookRepo = path.resolve(hookDir, '..', '..'); // <repo>/.dockmaster/hooks/x.mjs → <repo>
+  const sessionMain = mainRepoRootOf(sessionCwd);
+  if (!sessionMain) return null; // 会话不在 git 仓库：无锚点（测试临时目录），跳过
+  if (sameDir(hookRepo, sessionMain)) return null; // hook 已是主仓锚定副本（worker 写不到），无需自检
+  const rel = (p) => {
+    const r = path.relative(hookRepo, path.resolve(p));
+    return r.split(path.sep).join('/');
+  };
+  const state = headDiffState(hookRepo, [rel(hookFile), rel(path.join(hookDir, '..', 'scripts', 'policy.mjs'))]);
+  if (state === 'clean' || state === 'no-baseline') return null;
+  return {
+    rule: 'hook-tamper',
+    reason: 'policy hook 自身或其策略文件（.dockmaster/hooks/policy-worker.mjs / .dockmaster/scripts/policy.mjs）相对 git HEAD 有未提交改动——hook 可能被篡改，脚本执行类命令先拦（fail-closed）',
+    advice: '恢复办法：改动确属本任务 → 先提交（git add -A && git commit）再重跑；非本意改动 → git checkout -- .dockmaster/hooks/policy-worker.mjs .dockmaster/scripts/policy.mjs 还原。',
+  };
+}
+
+/** 段内嵌套载荷：命令替换 `$(…)`（括号深度配对）、反引号 `` `…` ``、子壳 `(…)`（段首 '('
+ *  剥壳、尾随 ')' 一并剥）——三者的首词不是 git/npm，整段 token 判定罩不住
+ *  （`echo $(git push origin main)`、`(git push origin main)` 曾漏拦，2026-10-31 评测集
+ *  问题 2）；提取出的载荷交回 evaluateSegments 递归评估。 */
+export function nestedCommandPayloads(seg) {
+  const s = String(seg);
+  const out = [];
+  const trimmed = s.trim();
+  const stripped = trimmed.replace(/^\(+/, '').replace(/\)+$/, '').trim();
+  if (stripped && stripped !== trimmed) out.push(stripped);
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '`') {
+      const end = s.indexOf('`', i + 1);
+      if (end > i + 1) { out.push(s.slice(i + 1, end)); i = end; }
+    } else if (s[i] === '$' && s[i + 1] === '(') {
+      let d = 1;
+      let j = i + 2;
+      while (j < s.length && d > 0) {
+        if (s[j] === '(') d += 1;
+        else if (s[j] === ')') d -= 1;
+        j += 1;
+      }
+      if (d === 0) { out.push(s.slice(i + 2, j - 1)); i = j - 1; }
+    }
+  }
+  return out;
+}
+
+/** 破坏性进程词表（受保护端口命中时的拦截依据）。stop-process 是 PowerShell 的
+ *  `Stop-Process -Id …`（2026-10-31 评测集问题 6 曾对受保护端口放行）。 */
+const DESTRUCTIVE_RE = /\b(?:kill|killall|pkill|taskkill|fuser|stop-process|lsof\s+-t)\b/i;
+
+/** 段级端口红线（2026-10-31 评测集问题 5/6）：status/logs/list 查询豁免与 --port 存在性
+ *  都按段独立判定——`<项目 CLI> start --port <受保护端口> && curl …/status` 曾借后段的
+ *  status 全文命中豁免漏拦、`echo x --port 18901 && <项目启动命令>` 曾借前段 --port 漏拦。
+ *  破坏性命令另有全文兜底（evaluateSegments 收尾处）：`lsof -i :<受保护端口> -t | xargs kill`
+ *  这类端口与 kill 跨段的形态段级罩不住，全文判定从严。 */
+function portViolation(seg, ports, cfg) {
+  const port = ports.find((p) => seg.includes(p));
+  if (port) {
+    if (DESTRUCTIVE_RE.test(seg)) {
+      return { allowed: false, rule: 'port', reason: `对端口 ${port} 相关进程执行 kill/stop（含 PowerShell Stop-Process；受保护端口见 workflow.json protectedPorts，永远人工处置）` };
+    }
+    const names = listenCommandNames(cfg).map(escapeRegExp);
+    const listenCmd = new RegExp(`\\b(?:node|tsx|npx|npm\\s+run(?:\\s+\\S+)?${names.length ? `|${names.join('|')}` : ''})\\b`, 'i');
+    // status/logs/list 查询类放行（read-only 诊断）——只看本段，复合命令的其他段借不到豁免
+    if (listenCmd.test(seg) && !/\b(?:status|logs|list)\b/.test(seg)) {
+      return { allowed: false, rule: 'port', reason: `启动/重启命令携带受保护端口 ${port}（受保护端口见 workflow.json protectedPorts，测试必须用随机/高位端口）` };
+    }
+    for (const p of ports) {
+      if (new RegExp(`listen\\s*\\(\\s*['"\`]?${p}\\b`).test(seg)) {
+        return { allowed: false, rule: 'port', reason: `代码中让服务监听受保护端口 ${p}（违反 workflow.json protectedPorts 红线）` };
+      }
+    }
+  }
+  // 缺省端口盲区：项目 CLI 的启动型子命令不带 --port 时落到代码默认端口——命令文本里
+  // 没有端口号，上面的 includes 检查罩不住（`gateway start` 默认监听生产端口，恰是最易
+  // 踩的坑）。listenCommandNames 的 start/restart/serve/ui/daemon 形态缺 --port 一律拦；
+  // 带 --port 已显式落到测试端口，放行。
+  if (ports.length) {
+    const names = listenCommandNames(cfg).map(escapeRegExp);
+    if (names.length) {
+      const defaultPortStart = new RegExp(`\\b(?:${names.join('|')})\\s+(?:start|restart|serve|ui|daemon)\\b`, 'i');
+      if (defaultPortStart.test(seg) && !/--port(?:=|\s)/.test(seg) && !/(^|\s)-{1,2}h(?:elp)?\b/.test(seg)) {
+        return { allowed: false, rule: 'port', reason: `启动命令未带 --port（缺省落到受保护的生产端口，见 workflow.json protectedPorts）。测试实例必须显式 --port <高位端口> 并与独立沙箱成对使用` };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Bash 命令红线裁决。返回 { allowed, rule?, reason? }。
+ * 覆盖：发布动作（push/tag/publish，人工授权制）、受保护端口（workflow.json protectedPorts）。
+ */
+export function evaluateCommand(cmd) {
+  return evaluateSegments(String(cmd ?? ''), 0);
+}
+
+function evaluateSegments(command, depth) {
+  if (!command) return { allowed: true };
+  // 单次评估只读一次 workflow.json（此前 releaseHatches/protectedPorts/listenCommandNames 各自
+  // 缺省重读，最多 4 次——agents-hygiene-batch 收敛；行为不变，见下方各调用点显式传 cfg）
+  const cfg = loadWorkflowConfig();
+  const HATCHES = releaseHatches(cfg.envPrefix);
+
+  // 前缀环境变量赋值是命令的一部分：剥离后既修 `VAR=x git push` 的漏拦洞，也识别发版授权 hatch。
+  // 复合命令按 shell 分隔符切段逐段检查——`git commit && git push` 的 push 藏在第二段，
+  // 只看首子命令会漏拦；切段是保守近似（引号内分隔符会误报拦截，落在安全侧）。
+  // 换行同样是分隔符：`echo hi\ngit push origin main` 的 push 藏在第二行，曾整体漏拦
+  // （评测集 runs/2026-10-30-policy-dispatch-tamper.md 问题 3 实测，2026-10-31 修复）。
+  const segments = command.replace(/\r\n?/g, '\n').split(/[;&|\n]+/).map((s) => s.trim()).filter(Boolean);
+  const single = segments.length === 1;
+  let pushSeen = false;
+  let tagSeen = false;
+  let releaseWhitelisted = false;
+  const ports = protectedPorts(cfg);
+  let portBlock = null;
+  for (const seg of segments) {
+    // 解释器内联代码（P0 2026-12-07）：node -e / python -c / pwsh -Command / cmd /c 等——
+    // 载荷对文本策略层完全不可见，最直接的旁路面，优先于其他判定直接 deny。
+    const inlineV = interpreterInlineVerdict(seg);
+    if (inlineV) return inlineV;
+    // 包装与嵌套载荷（bash -c '…'、env -S '…'、$(…)、反引号、子壳）：递归评估，被拦即整串被拦——
+    // 包装不改变载荷的裁决结果（`bash -c 'git push origin main'` 曾因 tokens[0]='bash' 漏拦）
+    if (depth < 3) {
+      const wrapper = shellWrapperPayload(seg);
+      if (wrapper) {
+        const subv = evaluateSegments(wrapper, depth + 1);
+        if (!subv.allowed) return subv;
+      }
+      const { sPayload } = envPrefixSpan(seg.split(/\s+/), 0);
+      if (sPayload) {
+        const subv = evaluateSegments(sPayload.replace(/^['"]|['"]$/g, ''), depth + 1);
+        if (!subv.allowed) return subv;
+      }
+      for (const inner of nestedCommandPayloads(seg)) {
+        const subv = evaluateSegments(inner, depth + 1);
+        if (!subv.allowed) return subv;
+      }
+    }
+    const t = seg.split(/\s+/);
+    const { i, auth } = envPrefixSpan(t, 0, HATCHES);
+    const bare = t.slice(i).join(' ');
+    const gc = gitCommandTokens(seg);
+    const sub = gc?.sub ?? null;
+    // git 经 xargs 调用：子命令与参数都可能来自标准输入（`echo push | xargs git`、
+    // `echo "--exec git push" | xargs git rebase develop`），文本层看不见；xargs 的取值 flag 又
+    // 因平台而异（-J / -d…），解析不可靠——git 命令不经 xargs，一律拒
+    if (gc?.viaXargs) {
+      return { allowed: false, rule: 'git-stdin-args', reason: 'git 命令经 xargs 调用时，子命令与参数可能来自标准输入，文本策略看不见——把 git 命令连同参数写全' };
+    }
+    // 指定别处的 git 可执行目录：旧版 git 的子命令是外部脚本，等于让 git 去跑那个目录里的程序
+    if (gc?.foreignExec) {
+      return { allowed: false, rule: 'git-exec-path', reason: 'git --exec-path=<dir> / GIT_EXEC_PATH 指定的是「去哪个目录找 git 子命令程序」——自治会话只用系统自带的 git' };
+    }
+    // worker 白名单放行 git rebase（合并回炉要 worker 自己同步分支）后的红线收口：--exec 能跑
+    // 任意命令（含 push / tag / publish），第二个分支参数能改写非当前分支——逐参数裁决
+    if (sub === 'rebase') {
+      const why = rebaseVerdict(gc.args);
+      if (why) return { allowed: false, rule: 'rebase-args', reason: why };
+    }
+    // 合并入口收口（2026-12-09）：手工 git merge 会绕过 feature-branch finish 的 rebase、
+    // testCmd、.finish.lock 串行化与 worktree 清理。finish 内部直接 execFileSync('git', ...)
+    // 不经过本策略，不受影响；--abort/--continue/--quit 是收尾动作，放行。
+    if (sub === 'merge' && !/--(?:abort|continue|quit)\b/.test(seg)
+        && !/(?:^|\s)AGENTS_ALLOW_MANUAL_MERGE=1(?:\s|$)/.test(seg)) {
+      return {
+        allowed: false,
+        rule: 'merge-entry',
+        reason: '手工 git merge（绕过 feature-branch finish 的 rebase/门禁/.finish.lock/清理）。请用 node .dockmaster/scripts/feature-branch.mjs finish <task-id>；确需手工合并时以 AGENTS_ALLOW_MANUAL_MERGE=1 前缀单条执行并说明理由',
+      };
+    }
+    if (sub === 'push') {
+      pushSeen = true;
+      if (single && auth && RELEASE_ALLOW.some((re) => re.test(bare))) releaseWhitelisted = true;
+    } else if (sub === 'tag' && !/-l|--list/.test(seg)) {
+      tagSeen = true;
+      if (single && auth && RELEASE_ALLOW.some((re) => re.test(bare))) releaseWhitelisted = true;
+    }
+    // npm publish 红线段级判定（变体形态见 isPublishCommand 注释）
+    if (isPublishCommand(seg)) {
+      return { allowed: false, rule: 'publish', reason: 'npm publish（对外发布，永远人工）' };
+    }
+    // 端口红线逐段独立判定（豁免词/缺 --port 不再全文共享，见 portViolation 注释）
+    if (!portBlock && ports.length) portBlock = portViolation(seg, ports, cfg);
+  }
+
+  // 红线 1：发布动作人工授权制——默认拦截。用户明确授权发版（release.md「代理发布」）时，
+  // 单条命令前缀 <envPrefix>_ALLOW_RELEASE=1 且整串命中白名单形态才放行；复合命令一律拦
+  if (pushSeen) {
+    if (releaseWhitelisted && !tagSeen) return { allowed: true, rule: 'release-hatch' };
+    return { allowed: false, rule: 'publish', reason: 'git push（发布动作人工授权制：默认拦截。代理发布须用户明确授权，按 release.md「代理发布」节以 <envPrefix>_ALLOW_RELEASE=1 前缀仅单条执行白名单形态）' };
+  }
+  if (tagSeen) {
+    if (releaseWhitelisted) return { allowed: true, rule: 'release-hatch' };
+    return { allowed: false, rule: 'publish', reason: 'git tag（打 tag 触发 Release，人工授权制：同 git push，见 release.md「代理发布」）' };
+  }
+  // 破坏性命令全文兜底：端口与 kill 跨段（`lsof -i :<受保护端口> -t | xargs kill`）时段级各自
+  // 都不构成「带端口的破坏」，全文同现从严拦——豁免词/--port 的段级化只放宽查询类，不放宽破坏类
+  if (!portBlock && ports.length) {
+    const portAnywhere = ports.find((p) => command.includes(p));
+    if (portAnywhere && DESTRUCTIVE_RE.test(command)) {
+      return { allowed: false, rule: 'port', reason: `对端口 ${portAnywhere} 相关进程执行 kill/stop（含 PowerShell Stop-Process；受保护端口见 workflow.json protectedPorts，永远人工处置）` };
+    }
+  }
+  if (portBlock) return portBlock;
+  return { allowed: true };
+}
+
+// ---------------------------------------------------------------------------
+// 分支保护（guard-base 的裁决核心；git 调用留在 hook，这里只做纯判断）
+// ---------------------------------------------------------------------------
+
+/** 非源代码类文档扩展名（无执行语义）：基准分支可直改。CI 工作流 yml、hook 注册与包清单
+ *  json 等带执行语义的配置不在其列，仍走 feature-branch（.github/workflows 属 L3 发布流水线）。
+ *  CMakeLists.txt 是 .txt 后缀的构建配置（有执行语义），绝不按文档放行。 */
+export const DOC_FILE_RE = /\.(md|markdown|txt|rst|adoc)$/i;
+
+/** 判定「真文档」：DOC_FILE_RE 命中且不是 CMakeLists.txt（.txt 后缀的构建脚本）。 */
+export function isDocFile(filePath) {
+  const p = String(filePath ?? '');
+  return DOC_FILE_RE.test(p) && !/CMakeLists\.txt$/i.test(p);
+}
+
+/** 「带执行语义的文档」：后缀是 .md，但改它就是改 agent 行为，基准分支不得直改。
+ *  - `.dockmaster/skills/**`：技能 = 路由 + 流程 + 硬约束，命中即注入模型上下文，等价 prompt 代码。
+ *    （2026-12 实证：技能面整批改动全是 .md，按 DOC_FILE_RE 会被放行，绕过 feature-branch。）
+ *  - `AGENTS.md` / `CLAUDE.md`：常驻指令，每个会话都读。
+ *  路径只做归一化后缀/前缀比对（不解析 realpath）：绝对路径与仓库相对路径都能命中。 */
+export const CODE_BEARING_DOC_RE = [/(^|\/)\.dockmaster\/skills\//i, /(^|\/)(AGENTS|CLAUDE)\.md$/i];
+
+/** 判定「带执行语义的文档」（技能面 / 常驻指令）。 */
+export function isCodeBearingDoc(filePath) {
+  const p = String(filePath ?? '').replace(/\\/g, '/');
+  return CODE_BEARING_DOC_RE.some((re) => re.test(p));
+}
+
+/**
+ * 基准分支直改裁决。branch/repoRoot/fileRoot 由 hook 用 git 取得后传入；cfg 可显式注入
+ * （测试 / repoRoot 锚定场景），缺省读脚本锚定配置。
+ * 放行条件：基准分支按下方矩阵；非基准分支仅当文件不在主检出（mainRoot 未传或 fileRoot !=
+ * mainRoot）时放行——主检出被切到特性分支时禁止直接编辑（main-checkout），linked worktree
+ * 内编辑才是工作流 prescribed。
+ * 严格度分两档：合并目标分支（baseBranch）放行非源代码类文档直改；其余受保护分支（main/master
+ * 等发布侧）一律拦——只接受合入，文档也不例外。
+ * 路径只比 git 自己产出的 repoRoot/fileRoot（同机同源，形式必然一致），绝不拿 Node 侧解析的
+ * filePath 字符串参与比对：Windows 上 fs.realpath 不展开 8.3 短名（CI 的 TEMP 是
+ * C:\Users\RUNNER~1\...，git 输出 runneradmin 长名），此前拿 filePath 与 repoRoot 做前缀比对
+ * 永远失配，导致 Windows CI 漏拦。git 认得短名路径且稳定输出长名，fileRoot === repoRoot
+ * 即「文件在本仓库」的充分判定。
+ */
+export function evaluateBranchEdit({ branch, repoRoot, fileRoot, filePath, mainRoot }, cfg) {
+  const c = cfg ?? loadWorkflowConfig();
+  const norm = (p) => String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const mergeTarget = c.baseBranch || 'develop';
+  const onBase = BASE_BRANCHES(c).includes(branch);
+  // 主检出占用防护（2026-12-09）：主检出当前不在基准分支时，禁止直接编辑主检出文件。
+  // 只认 fileRoot（文件自身 git 根）与 mainRoot（--git-common-dir 的父目录）：
+  //   fileRoot === mainRoot  = 文件在主检出；
+  //   fileRoot 为 linked worktree（.dockmaster/worktrees/<id>）= 工作流 prescribed，放行。
+  // 从 worktree 的绝对路径改主检出文件同样命中（不看会话 cwd），堵住“worker 在 worktree、
+  // 却用绝对路径改主目录”的旁路。mainRoot 由 hook 取证传入；旧调用不传时行为不变。
+  if (!onBase && mainRoot && fileRoot && norm(fileRoot) === norm(mainRoot)) {
+    return {
+      allowed: false,
+      rule: 'main-checkout',
+      reason: `主检出当前在 "${branch}"（非基准分支 "${mergeTarget}"），禁止直接编辑主检出文件；请用 feature-branch worktree（feature-branch.mjs start），主检出保持 ${mergeTarget}`,
+    };
+  }
+  if (!onBase) return { allowed: true, reason: '非基准分支' };
+  if (!repoRoot) return { allowed: true, reason: '无法定位仓库' };
+  if (!fileRoot) return { allowed: true, reason: '文件不在 git 仓库内' };
+  if (norm(fileRoot) !== norm(repoRoot)) return { allowed: true, reason: '文件属于独立 worktree 或其他仓库' };
+  // 发布侧基准分支（非合并目标）一律拦截（代码与文档）：只接受合并/hotfix 合入。
+  if (branch !== mergeTarget) return { allowed: false, reason: `基准分支 ${branch} 直改（含文档，只接受合入）` };
+  // 合并目标分支放行非源代码类文档直改（CHANGELOG/README 等对外文档的既定实践）；
+  // 代码与带执行语义的配置（CI 工作流 yml、hook/包清单 json 等）仍走 feature-branch。
+  // 技能面与常驻指令虽以 .md 落盘，但改它们等于改 agent 行为，按「有执行语义」处理。
+  if (isDocFile(filePath)) {
+    if (isCodeBearingDoc(filePath)) {
+      return { allowed: false, rule: 'skills', reason: `基准分支 ${branch} 直改技能面/常驻指令（技能即 prompt 代码，改行为须走 feature-branch）` };
+    }
+    return { allowed: true, reason: '基准分支文档直改（非源代码类文档）' };
+  }
+  return { allowed: false, reason: `基准分支 ${branch} 直改` };
+}
+
+// ---------------------------------------------------------------------------
+// 改动分级（L0/L1 自动合并的裁决原语；闸门摘要先行展示）
+// ---------------------------------------------------------------------------
+
+/**
+ * 按改动文件集合分级（取最高级）。corePaths/releasePaths 可显式注入（orchestrator 场景
+ * 传入 repoRoot 配置），缺省读脚本锚定配置：
+ *   L3 发布流水线（workflow.json releasePaths）——永远人工
+ *   L2 核心路径（workflow.json corePaths）/ package.json / 未识别文件（保守归高）——人工批准
+ *   L1 普通代码改动（cfg.layout.codeRoots 下）
+ *   L0 纯文档/测试（cfg.layout.docRoots/testRoots + 与项目无关的固定形态）
+ */
+// corePaths（精确相等）/ releasePaths（前缀）单文件命中判定：classifyChange 与
+// hitsCoreOrRelease 共用同一匹配口径（防两处口径漂移），匹配语义改动只改这里。
+const isCorePathHit = (f, core) => core.includes(f);
+const isReleasePathHit = (f, release) => release.some((p) => f.startsWith(p) || f === p);
+
+/**
+ * 改动文件集合中命中 corePaths/releasePaths 的文件（分级同源口径：core 精确相等、
+ * release 前缀）。双 critic 触发等消费方复用，勿自行重写匹配；package.json 与
+ * GUARD_SELF 的保守归高不在此列——未识别文件的保守 L2 不算「卡面声明的核心面」。
+ */
+export function hitsCoreOrRelease(changedFiles, cfg) {
+  const files = (changedFiles ?? []).map((f) => String(f).replace(/\\/g, '/'));
+  const core = corePaths(cfg);
+  const release = releasePaths(cfg);
+  return files.filter((f) => isCorePathHit(f, core) || isReleasePathHit(f, release));
+}
+
+export function classifyChange(changedFiles, cfg) {
+  const files = (changedFiles ?? []).map((f) => String(f).replace(/\\/g, '/'));
+  if (!files.length) return { level: 'L0', reasons: ['无改动'] };
+  const core = corePaths(cfg);
+  const release = releasePaths(cfg);
+  // 项目布局（可移植描述符）：注入 cfg 可能是部分对象（测试只给 corePaths/releasePaths），
+  // 必须经 resolveLayout 回落 node-ts 画像——缺省即可运行
+  const layout = resolveLayout(cfg?.layout);
+  const reasons = [];
+  let level = 'L0';
+  const bump = (l, why) => {
+    reasons.push(why);
+    const order = ['L0', 'L1', 'L2', 'L3'];
+    if (order.indexOf(l) > order.indexOf(level)) level = l;
+  };
+  for (const f of files) {
+    if (isReleasePathHit(f, release)) bump('L3', `${f}（发布流水线）`);
+    else if (GUARD_SELF.some((re) => re.test(f))) bump('L2', `${f}（守护器自身/评测题库，守卫自持性）`);
+    else if (isCorePathHit(f, core) || f === 'package.json') bump('L2', `${f}（核心路径）`);
+    else if (L0_ALLOW_FIXED.some((re) => re.test(f)) || pathUnderRoots(f, layout.docRoots) || pathUnderRoots(f, layout.testRoots)) {
+      /* L0 候选，保持当前级别 */
+    } else if (pathUnderRoots(f, layout.codeRoots)) bump('L1', `${f}（普通代码改动）`);
+    else bump('L2', `${f}（未识别文件，保守归高）`);
+  }
+  if (reasons.length === 0) reasons.push(level === 'L0' ? '纯文档/测试改动' : '混合改动');
+  return { level, reasons: [...new Set(reasons)] };
+}
+
+// ---------------------------------------------------------------------------
+// 审计（拦截与放行都留痕；尽力而为，失败不阻断 hook）
+// ---------------------------------------------------------------------------
+
+let auditFileOverride = null;
+/** 测试注入审计文件路径；生产路径 = 脚本锚定 <repoRoot>/.dockmaster/state/audit/policy.jsonl
+ *  （hook 进程 cwd 是任意客户端工作目录，可能与仓库根无关——锚定策略见 workflow-config.mjs
+ *  「锚定策略」节，2026-11-17：此前锚 process.cwd()，会话 cwd 在仓库子目录时审计落错位）。 */
+export function setAuditFile(p) {
+  auditFileOverride = p;
+}
+
+// audit.jsonl 每次 Edit/Write/Bash 都追加、无界增长（2026-10-29 已 638KB/2531 行）——按大小
+// 轮转，先例：orchestrator.mjs 的 nightly.log 5MB（NIGHTLY_LOG_MAX）。只留一代、不引入配置项。
+const AUDIT_ROTATE_BYTES = 5 * 1024 * 1024;
+
+// 缺省审计落盘脚本锚定：policy.mjs 随仓库装在 <repoRoot>/.dockmaster/scripts/，往上一级两级即
+// repoRoot——会话 cwd 深于仓库根（如 .dockmaster/state）时审计仍落仓库根单一文件。
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT_ANCHORED_REPO_ROOT = path.resolve(HERE, '..', '..');
+
+export function audit({ hook, tool, decision, reason, target }) {
+  const file = auditFileOverride ?? auditFile(SCRIPT_ANCHORED_REPO_ROOT);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    try {
+      if (fs.statSync(file).size > AUDIT_ROTATE_BYTES) fs.renameSync(file, `${file}.1`);
+    } catch {
+      /* 首次不存在（尚无审计）/ Windows 目标被句柄占用：跳过轮转，不阻断本次审计 */
+    }
+    fs.appendFileSync(file, JSON.stringify({ ts: toIsoLocal(), hook, tool, decision, reason, target }) + '\n');
+  } catch {
+    /* 审计失败不影响裁决 */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 并行调度分区（多 worker 按 files_hint 分区派任务，docs 10.6）
+// ---------------------------------------------------------------------------
+
+/** 每条 hint 取首个通配段之前的固定前缀全段：`src/net/x.ts` → `src/net/x.ts`，
+ *  `src/**` → `src`，`.github/workflows/` → `.github/workflows`；反斜杠写法归一为正斜杠。
+ *  任一 hint 首段即通配（`**`、`*.md`——可能命中任何路径）→ 返回 null（独占）。 */
+function hintFixedPrefixes(hints) {
+  const set = new Set();
+  for (const h of (hints ?? []).map((x) => String(x).replace(/\\/g, '/'))) {
+    const fixed = [];
+    for (const seg of h.split('/')) {
+      if (seg.includes('*') || seg.includes('?')) break;
+      if (seg) fixed.push(seg);
+    }
+    if (!fixed.length) return null; // 完全通配 → 独占
+    set.add(fixed.join('/'));
+  }
+  return set;
+}
+
+/** 两个固定前缀是否可能覆盖同一文件：相等，或一方是另一方的上级目录（按段，不做字符串前缀）。 */
+function prefixesIntersect(x, y) {
+  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+}
+
+/**
+ * 判定两个任务的 files_hint 是否可能改动同一片文件（并行互斥判定）。
+ * 口径（2026-12-12 并发优化）：比较**完整固定前缀**，按段判父子——`src/a.ts` 与 `src/b.ts`、
+ * `src/net/**` 与 `src/ui/**` 可并行；`src/**` 与 `src/net/x.ts` 相交。此前只比首段，
+ * 单一顶层目录下的项目（代码都在 src/ 或 .dockmaster/ 下）任意两张卡两两相交，
+ * 并发调度的实际并发度退化为 1。
+ * 保守面保留（宁可串行不可冲突）：任一 hint 首段即通配 / 未声明 → 相交（独占）。
+ */
+export function hintsOverlap(a, b) {
+  const A = hintFixedPrefixes(a);
+  const B = hintFixedPrefixes(b);
+  if (!A || !B) return true;
+  if (!A.size || !B.size) return true;
+  for (const x of A) {
+    for (const y of B) {
+      if (prefixesIntersect(x, y)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * files_hint 与路径清单是否相交（引水闸的文件级精确口径；与 hintsOverlap 同一套前缀判定）。
+ * 专供引水闸（pilotageReason）：只有 hint 与清单真重叠（同文件 / 清单条目目录下）才值得
+ * 人审——2026-11-16 夜航实证：粗口径下 src/ 下任何卡全撞闸、drain 永不派出。
+ * 保守面保留（宁误勿漏）：完全通配（**、*）→ 独占相交；未声明 files_hint → 相交（与
+ * hintsOverlap「未声明 = 独占」同款）；清单为空 → 不相交（航道未设限）。
+ */
+export function hintsIntersectExact(a, b) {
+  const A = hintFixedPrefixes(a);
+  const B = hintFixedPrefixes(b);
+  if (!A || !B) return true;
+  if (!B.size) return false; // 清单为空 = 航道未设限（调用方另有守卫，纯函数口径自洽）
+  if (!A.size) return true; // 未声明 files_hint = 可能动任何文件 → 保守相交
+  for (const x of A) {
+    for (const y of B) {
+      if (x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)) return true;
+    }
+  }
+  return false;
+}
+
+/** 读取审计日志（容错半行）。 */
+export function readAudit(file) {
+  try {
+    return fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => {
+        try {
+          return JSON.parse(l);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}

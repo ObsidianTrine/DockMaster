@@ -1,0 +1,23 @@
+{
+  "$comment": [
+    "ZCode 的 hook 注册真源（结构与 Claude 不同：多一层 hooks.events）。",
+    "本仓未启用 ZCode（仓库里没有 .zcode/），host-sync 默认 auto 模式会跳过它；",
+    "启用 ZCode 的项目跑 node .dockmaster/scripts/host-sync.mjs --host zcode 即可生成 .zcode/config.json。",
+    "Bash 那条是编排器自治会话的红线（policy-zcode），与 guard-base 覆盖面互补。"
+  ],
+  "host": "zcode",
+  "detect": [".zcode"],
+  "file": ".zcode/config.json",
+  "eventPath": ["hooks", "events", "PreToolUse"],
+  "defaults": { "hooks.enabled": true },
+  "entries": [
+    {
+      "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+      "hooks": [{ "type": "command", "command": "node .dockmaster/hooks/guard-base.mjs" }]
+    },
+    {
+      "matcher": "Bash",
+      "hooks": [{ "type": "command", "command": "node .dockmaster/hooks/policy-zcode.mjs" }]
+    }
+  ]
+}

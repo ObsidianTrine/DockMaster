@@ -32,7 +32,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: Gate
-        run: node .agents/project/gate/test-gate.mjs
+        run: node .dockmaster/project/gate/test-gate.mjs
 
   gate-macos:
     name: gate (macos-latest, node 24)
@@ -46,7 +46,7 @@ jobs:
         with:
           node-version: 24
       - name: Gate
-        run: node .agents/project/gate/test-gate.mjs
+        run: node .dockmaster/project/gate/test-gate.mjs
 
   drill:
     name: orchestrator drill (mock)
@@ -58,7 +58,7 @@ jobs:
         with:
           node-version: 24
       - name: Drill
-        run: node .agents/scripts/orchestrator.mjs drill --backend mock
+        run: node .dockmaster/scripts/orchestrator.mjs drill --backend mock
 
   coverage:
     name: coverage (informational)
@@ -70,4 +70,4 @@ jobs:
         with:
           node-version: 24
       - name: Tests with coverage
-        run: node .agents/scripts/run-tests.mjs --coverage
+        run: node .dockmaster/scripts/run-tests.mjs --coverage

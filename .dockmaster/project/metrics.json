@@ -1,0 +1,30 @@
+{
+  "schema": "dockmaster.metrics.project/v1",
+  "project": "dockmaster",
+  "dimensions": [
+    "type",
+    "backend",
+    "model",
+    "prompt_profile",
+    "tier",
+    "created_by"
+  ],
+  "slo": {
+    "funnel.merge_rate": 0.65,
+    "quality.auto_merge_escape_rate": 0.02,
+    "efficiency.lead_time_p90_minutes": 240,
+    "efficiency.queue_wait_p90_minutes": 30,
+    "cost.billable_per_merged": 400000
+  },
+  "sources": {
+    "git": true,
+    "gateway": false,
+    "ci": ".github/workflows",
+    "incidents": ".dockmaster/project/incidents"
+  },
+  "privacy": {
+    "store_prompts": false,
+    "store_code": false,
+    "hash_paths": true
+  }
+}

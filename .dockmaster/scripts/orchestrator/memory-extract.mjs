@@ -79,11 +79,13 @@ function existingAnchors(repoRoot) {
   return anchors;
 }
 
-/** 批示原文 → slug（小写字母/数字/中文段转短横线，截 24；退化为 memo 由调用方加序号）。 */
+/** 批示原文 → slug（只留小写字母/数字/短横线，截 24；退化为 memo 由调用方加序号）。
+ *  ASCII-only：必须与 memory-store 的 MEMORY_SLUG_RE 对齐——曾保留中文段导致提取产的
+ *  候选被 promote 的 slug 校验整批拒绝（中文批示永远无法入库，2026-12-17 实测发现）。 */
 function slugifyEvidence(text) {
   const slug = String(text)
     .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+    .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 24)
     .replace(/-+$/g, '');

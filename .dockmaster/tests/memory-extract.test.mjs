@@ -130,3 +130,20 @@ test('空仓库：零候选零异常', (t) => {
   assert.equal(r.produced, 0);
   assert.equal(r.totalPending, 0);
 });
+
+test('中文批示 → slug 纯 ASCII（与 promote 的 MEMORY_SLUG_RE 对齐，纯中文退化为 memo）', (t) => {
+  const repo = mkRepo(t);
+  writeEvents(repo, 'cjk', [
+    { type: 'human_gate', decision: 'rejected', reason: 'CHANGELOG 条目要带 commit 引用，按 Keep-a-Changelog 重写' },
+    { type: 'human_gate', decision: 'rejected', reason: '纯中文没有英文词的批示' },
+  ]);
+  runMemoryExtraction(repo);
+  const files = fs.readdirSync(candidateDir(repo)).filter((f) => f.endsWith('.md')).sort();
+  assert.equal(files.length, 2);
+  for (const f of files) {
+    const slug = f.replace(/^memc-\d{8}-\d{6}-/, '').replace(/-\d+\.md$|\.md$/, '');
+    assert.match(slug, /^[a-z0-9][a-z0-9-]*$/, `候选 slug 含非 ASCII：${f}`);
+  }
+  // 纯中文批示退化为 memo 段（可被 promote 接受，id 去重序号保唯一）
+  assert.ok(files.some((f) => f.includes('-memo')));
+});

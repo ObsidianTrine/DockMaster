@@ -2284,6 +2284,9 @@ function cmdSubmit(repoRoot, cardFile, opts = {}) {
   log(renderCardDigest(meta, body));
   // origin 溯源戳（2026-12-07 humanSlot 前置）：人工 submit = human——并行调度据此插队挑卡。
   fs.writeFileSync(cardPath(root, 'pending', meta.id), stampCardOrigin(text, 'human'));
+  // T-8 状态板：submit 是新建文件、不走 moveCard 钩子——显式补一次投影刷新，
+  // 否则待跑段滞后到下一次位移才收敛（首次实测发现，漂移提示只是兜底不是体验）。
+  refreshStatusSnapshot(path.join(root, '..'));
   // 提交的是 drafts/ 提案 → 草稿同步清掉（提案态终结：队列接管，drafts 只留未处理项）。
   // 前缀比对必须走 realpath：macOS 的 tmpdir 是符号链接（/var/folders→/private/var/folders），
   // argv 侧（调用方传入）与 cwd 侧（findRepoRoot 经 process.cwd()）解析不一致会误判前缀，

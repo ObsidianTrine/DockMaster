@@ -71,6 +71,13 @@ function contentObligations(kind, text) {
       if (entries.length && noRef.length === entries.length) {
         violations.push({ level: 'warn', id: 'commit-ref', msg: '「未发布」段全部条目均未带 commit 短哈希引用（宜补，可追溯）' });
       }
+      // 条目纪律（W 级，docs-writing.md「条目从提交翻译而来」）：条目出现疑似内部标识符
+      // （驼峰词 / 函数调用形态）= 内部视角漏翻，提醒翻译成用户语言。启发式，允许误报
+      // （审阅人自行裁决），所以 W 不阻断。
+      const jargon = entries.filter((l) => /\b[a-z]+[A-Z]\w*\b|\b\w+\(\)/.test(l));
+      if (jargon.length) {
+        violations.push({ level: 'warn', id: 'internal-jargon', msg: `${jargon.length} 条条目疑似含内部函数名/调用形态——CHANGELOG 面向用户，应翻译成用户语言（docs-writing.md 反例对照）` });
+      }
     }
   }
   if (kind === 'design-outline') {

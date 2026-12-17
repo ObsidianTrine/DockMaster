@@ -23,6 +23,7 @@ import path from 'node:path';
 import { logsDir } from './paths.mjs';
 import { STATES, cardPath, listCards, moveCard } from './queue.mjs';
 import { appendEvent, logDir, readEvents } from './events.mjs';
+import { refreshStatusSnapshot } from './status-snapshot.mjs';
 import { obsAdminReady, resolveGatewayAdmin } from './tiers.mjs';
 import { loadWorkflowConfig } from '../workflow-config.mjs';
 
@@ -499,9 +500,11 @@ function forceSettleCard(root, id, from) {
   const src = cardPath(root, from, id);
   if (!fs.existsSync(src)) return false; // 并发变动：卡已不在原状态目录，跳过
   try {
-    moveCard(root, id, from, 'merged');
+    moveCard(root, id, from, 'merged'); // 白名单内的迁移自带状态板投影刷新
   } catch {
     fs.renameSync(src, cardPath(root, 'merged', id));
+    // 白名单旁路（pending/blocked/failed → merged）绕过了 moveCard 钩子：显式补一次投影刷新
+    refreshStatusSnapshot(path.join(root, '..'));
   }
   return true;
 }

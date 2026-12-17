@@ -61,6 +61,14 @@ test('changelog：条目全部无 commit 引用 = warn（不阻断）', () => {
   assert.ok(vs.some((v) => v.level === 'warn' && v.id === 'commit-ref'));
 });
 
+test('changelog：条目疑似内部函数名 = internal-jargon warn（docs-writing 条目翻译纪律）', () => {
+  const withJargon = lint('# Changelog\n## 未发布\n### Fixed\n- **修复同步问题**（refreshBakedModelClients 按文件去重） commit abc1234', 'changelog');
+  assert.ok(withJargon.some((v) => v.level === 'warn' && v.id === 'internal-jargon'));
+
+  const clean = lint('# Changelog\n## 未发布\n### Fixed\n- **切换服务后模型列表自动同步**，默认模型跟随设置 commit abc1234', 'changelog');
+  assert.equal(clean.filter((v) => v.id === 'internal-jargon').length, 0);
+});
+
 // ---- design-outline（核心流程内容义务） ----
 
 const OUTLINE_FLOW = [

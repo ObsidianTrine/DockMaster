@@ -4,14 +4,14 @@
 
 ### Changed
 
-- **layout v4：引擎迁入 `.dockmaster/` 自有命名空间**（破坏性；首个发行版即 v4，无旧布局兼容）：引擎此前独占共享的 `.agents/` 约定目录，第三方宿主已有一套自己的 `.agents/` 时会撞用户资产、且引擎布局不变量（I1）会把宿主条目判成异常。现在引擎全部内容住 `.dockmaster/`（与 `.claude/`、`.zcode/` 同构），宿主的 `.agents/` 引擎零主权——唯一写入是技能投影（见 Added）。manifest `layout.version=4`；`portability-lint` hardPatterns 翻转为封禁 `.agents/` 引擎面路径回潮（`skills` 投影除外）；机器级 hook 安装位改为 `~/.dockmaster/hooks/`（已装 `~/.agents/hooks/` 的机器需重跑 `host-sync --install-machine`）；撞窗 marker 随迁 `.dockmaster/orchestrator/.orch-collision.flag`（外部机器级 host-guard 需用新版重装后契约才一致）。
+- **layout v4：引擎迁入 `.dockmaster/` 自有命名空间**（破坏性；首个发行版即 v4，无旧布局兼容）：引擎此前独占共享的 `.agents/` 约定目录，第三方宿主已有一套自己的 `.agents/` 时会撞用户资产、且引擎布局不变量（I1）会把宿主条目判成异常。现在引擎全部内容住 `.dockmaster/`（与 `.claude/`、`.zcode/` 同构），宿主的 `.agents/` 引擎零主权——唯一写入是技能投影（见 Added）。manifest `layout.version=4`；`portability-lint` hardPatterns 翻转为封禁 `.agents/` 引擎面路径回潮（`skills` 投影除外）；机器级 hook 安装位改为 `~/.dockmaster/hooks/`（已装 `~/.agents/hooks/` 的机器需重跑 `host-sync --install-machine`）；撞窗 marker 随迁 `.dockmaster/orchestrator/.orch-collision.flag`（外部机器级 host-guard 需用新版重装后契约才一致）。（commit fc1a92b）
 - **`agent-init.mjs` 更名 `init.mjs`**：新宿主接入是高频入口，短名好记；引擎内 117 处引用与全部文档同步。子命令不变（`init / migrate / profile / doctor / refresh-lock / upgrade`）。
 - `portability.md` 与 `releasing.md` 对「新宿主安装」的口径矛盾收口：统一为「整目录拷贝 `.dockmaster/` + `init.mjs new`」（`init` 对已有配置原样保留，会把母仓红线继承进新项目，不再是推荐路径）。
 
 - **整合重构——门禁即验证、锁内只落钩（2026-12-12 并发优化）**：`feature-branch.mjs finish` 改为三段式：锁外 rebase → 锁外 `testCmd` 验证 → 持锁只做「复查基准 tip 与分支 tip 未变 → merge --no-ff → 清理」。`.finish.lock` 只罩秒级落钩，并发 finish 的验证不再互相排队；验证期间基准被推进则放锁重来（至多 3 次，仍失效回落持锁全量）。不变量不变：合入的树必须是针对确切基准 tip 验证过的那棵。撞窗预检由「命中即拒绝」改为**等编排器静默**（上限 10min，等待在锁外）。
 - **门禁前预整合**：worker 收工后、门禁开跑前先把任务分支 rebase 到当前基准（`base_sync` 事件）——门禁与审查看的就是即将合入的树，门禁结论直接用于免验证落钩（此前门禁跑在旧基准上，整合时多半要全量重跑）。
 - **合并冲突自愈（有界）**：预整合时 rebase 冲突当场打回 worker——回炉指令（冲突文件、基准上动了这些文件的提交、解决步骤）注入下一个 worker 会话，worker 用 `git rebase` 自己解决；整合阶段（approve / 自动合并 / 合并列车）的 rebase 冲突与同步后的整合验证失败同样打回（串行 drain 缺省路径此前遇这两种情形直接退出、把卡留给人工）。回炉次数受卡面 `budget.max_merge_retries`（缺省 2）约束，超限转 blocked 或留人工。`start` 为仓库打开 `rerere` 与 `merge.conflictStyle zdiff3`（Git ≥ 2.35；已显式设置则不覆盖）。
-- **并发 drain 分区精确化**：分区对照面由「本进程子进程的 files_hint」扩到**在途登记**（子进程 ∪ 别的终端的 `run` ∪ 交互 agent 认领的卡 ∪ 合并列车待整合的卡），判定面由声明面扩到在途 worktree 的**实际改动面**（卡写窄了照样拦，fleet 记 `partition_overlap`）；`hintsOverlap` 由首段前缀改为完整固定前缀按段比较（`app/app.pro` 与 `app/src/**` 现在可并行）。挑卡按优先级（与串行 drain 同序，`scheduling.humanSlot` 仍优先人工卡）；队首被在途挡住时与它相交的后车不许插队。
+- **并发 drain 分区精确化**：分区对照面由「本进程子进程的改动声明」扩到**在途登记**（子进程 ∪ 别的终端的 `run` ∪ 交互 agent 认领的卡 ∪ 合并列车待整合的卡），判定面由声明面扩到在途 worktree 的**实际改动面**（卡写窄了照样拦）；分区判定由首段前缀改为完整固定前缀按段比较（`app/app.pro` 与 `app/src/**` 现在可并行）。挑卡按优先级（与串行 drain 同序，人工卡仍优先）；队首被在途挡住时与它相交的后车不许插队。
 - **合并列车**：并发 drain 下自动合并卡的整合收口到 drain 父进程——子进程就绪即退（`merge_ready`），父进程在静默点把就绪卡一批整合、**一批只跑一次门禁**；在途未清空时只做免验证落钩。遗留的就绪卡有接续方：串行 `drain` 开头与 `autoapprove` sweep 都接续整合（sweep 不再把就绪卡当超时批示；别处还有任务在跑时只做免验证落钩），整合不了的留人；拿不到任务锁的卡本轮不带，仍是就绪态。人工闸门卡不走列车，`approve` 仍是即时合并。
 - 合并队列 `feature-branch.mjs queue`：与基准或前序候选冲突的卡当场隔离（不再砍队尾），批验红了退回逐张整合定位元凶（不再缩批重跑）；不再因活跃编排器任务锁拒绝启动，改为等其静默。批验前在临时集成分支跑一遍 `setupCmd`（按验证命令同款超时收割）；新增批验现场锁 `.batch.lock`——现场是固定路径、建链与验证在整合锁之外，同一时间只许一个批量整合动它；回放前连批验现场一起复查，回放时逐张比对落钩的树与验证过的树；候选之间冲突但 rerere 有既往解法的，建链与回放都按既往解法续跑；回放失败先把主检出还原；回放前复查失效的逐张回退、以及合并后的 worktree 清理都在放锁之后跑；候选分支被别处合并清理的按 `gone` 跳过；hotfix 卡合并后同样落回合并欠条；避让等合并列车整合的卡。
 - **已被别的整合合入、只是分支 / worktree 没清干净的卡**（如合并列车合完就崩、卡没落位）：`finish` / `approve` / 合并队列 / 合并列车不再撞零提交门、也不按「漏提交」跳过，而是补完清理并按已合并落位、记真正的那笔合并提交。只认「基准分支上有一笔合并提交的第二父提交正是它的 tip」的形态——从没提交过的分支不算，防假合并门不放宽。
@@ -88,6 +88,9 @@ Dockmaster 引擎独立成母仓后的第一个稳定基线。
 - **旧环境变量别名**：删除来源项目的 tier token 与 webhook 变量别名，不设兼容期；tier tokenEnv 统一为 `<envPrefix>_TIER_AHEAD<N>_TOKEN`。
 - **来源项目物料**：示例归档、五个宿主专用技能、宿主写作约定；全部移出仓库归档，不随 1.0.0 分发。
 - `.dockmaster/docs/TODOList.md` 迁入项目面 `.dockmaster/project/TODOList.md`；评测 README 的来源项目红线与“模板项目/原项目回迁”措辞清除。
+- **记忆系统（T-8 四期）**：给编排器装上三层记忆面——`memory status` 港务状态板一屏看清在途/待批示/阻塞（跨会话 30 秒接上全局）；`project/memory/` 策展记忆沉淀项目决策与批示偏好（随仓库跨机同步，自动注入各船 prompt）；nightly 自动把人工批示翻成记忆候选；`memory search` 跨任务查历史批示与决策（commit 431ead5、e73ae1c、444a120、f0ce92c）。
+- **记忆系统实测修复**：任务提交后状态板即时刷新（此前待跑段滞后到下一次位移）；中文批示的候选不再被 slug 校验拒收（commit eec1d4d）。
+- **文档式样 V2**：README / CHANGELOG / 概要设计 / 详细设计 / 调研报告五份式样模板（每节带内容义务与可裁剪声明）+ `docs-lint.mjs` 结构检查 + research / spec prompt 自动附加式样参考；对外文档写作规范自 modeldock 收编（用户视角五原则、条目从提交翻译、反例对照、自检清单）（commit 4076fc3、0a9729c）。
 
 ### Fixed
 

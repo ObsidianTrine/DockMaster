@@ -1,6 +1,26 @@
 # Dockmaster
 
-本机自治编码代理编排系统。命令行入口仍是 `.dockmaster/scripts/orchestrator.mjs`；Dockmaster 是体系名（坞长），不是命令名。
+**本机自治编码代理编排系统**——把一句话任务编译成「拆卡 → 隔离施工 → 机器门禁 → 独立审查 → 合并」的完整闭环，多 agent 并行互不踩脚。命令行入口仍是 `.dockmaster/scripts/orchestrator.mjs`；Dockmaster 是体系名（坞长），不是命令名。
+
+## 解决什么问题
+
+- **AI 说做完了 ≠ 真做对了**：每张任务卡强制机器门禁 + 独立 LLM 审查双重验证，自报与实测不符时以实测为准。
+- **多任务并行就互相踩**：worktree 隔离 + 按改动面分区互斥 + 合并列车批量整合，多 agent 同仓干活互不踩脚。
+- **换个会话就失忆**：事件账 + 港务状态板 + 策展记忆三层记忆面，新会话 30 秒接上「项目现在在干什么、上次为什么那么决定」。
+
+一句话：把「多个 AI 代理在一个仓库里可靠地干活」所需的全部机制，做成一个可整目录拷贝进任何项目的引擎目录。
+
+## 工作原理
+
+```
+任务卡 ──► 调度 ──► worker（worktree 隔离施工）──► 静态门禁 ──► LLM 独立审查
+            ▲                                        │失败（回炉，有界）      │通过
+            │                                        └──────────────────────►│
+            └─ 记忆面（状态板/策展记忆/检索）◄─ 事件账                     awaiting-human
+                                                                            │人工/分级批示
+                                                                            ▼
+                                                                       merge --no-ff 合并
+```
 
 - **零第三方依赖**：纯 Node 标准库，Node ≥ 22。
 - **嵌入宿主项目**：引擎以 `.dockmaster/` 目录随宿主仓库同进退；宿主只需要提供 `workflow.json` 与 `project/`。
@@ -31,7 +51,7 @@ node .dockmaster/scripts/run-tests.mjs       # 引擎自测应全绿
 ## 本仓开发（引擎母仓）
 
 ```bash
-npm test                 # node .dockmaster/scripts/run-tests.mjs（200+ 用例）
+npm test                 # node .dockmaster/scripts/run-tests.mjs（340+ 用例）
 npm run gate             # 引擎自测 + doctor + host 漂移 + portability + skill + metrics
 npm run doctor           # init doctor（需要 git 仓库）
 npm run lint:portability # 引擎代码项目字面量棘轮

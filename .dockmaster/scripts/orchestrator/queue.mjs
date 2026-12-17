@@ -9,6 +9,7 @@ import { resolveLayout } from './layout.mjs';
 import { orderKey, keyLess } from './score.mjs';
 import { queueDir } from './paths.mjs';
 import { DEFAULT_LANE, LANES, normalizeLane } from './lanes.mjs';
+import { refreshStatusSnapshot } from './status-snapshot.mjs';
 
 /** 7 个队列状态目录；merged/failed 为终态。 */
 export const STATES = ['pending', 'running', 'reviewing', 'awaiting-human', 'merged', 'failed', 'blocked'];
@@ -551,6 +552,10 @@ export function moveCard(root, id, from, to) {
   if (!fs.existsSync(src)) fail(`任务卡不存在：${src}`);
   fs.renameSync(src, cardPath(root, to, id));
   syncSpecProgress(root, id, to);
+  // 港务状态板投影（T-8 阶段一）：root 是队列根，其父目录即 state 根（syncSpecProgress
+  // 的 `root/../specs` 同款兄弟推导）。refresh 内部全捕获且内容去抖，失败只留旧投影，
+  // 绝不阻断状态机。
+  refreshStatusSnapshot(path.join(root, '..'));
 }
 
 /** 列出某状态下全部任务卡的 id（按文件名排序）。 */

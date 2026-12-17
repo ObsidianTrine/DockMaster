@@ -1,18 +1,22 @@
 // memory-snapshot.test.mjs — T-8 阶段一：港务状态板（status-snapshot.mjs）回归锚。
 // 覆盖：moveCard 钩子联动、内容去抖、revision 递增、损坏重建、写失败不阻断状态机、
-// 最近落位排序与上限、failed 不上板。夹具 = 临时目录手工摆 queue/logs 树（status-snapshot
-// 从调用方传入的 state 根推导兄弟目录，不依赖真实仓库根——与模块头注的夹具契约一致）。
+// 最近落位排序与上限、failed 不上板、submit 直建卡也刷新投影（spawn 端到端）。
+// 夹具 = 临时目录手工摆 queue/logs 树（status-snapshot 从调用方传入的 state 根推导兄弟
+// 目录，不依赖真实仓库根——与模块头注的夹具契约一致）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { buildStatusBody, refreshStatusSnapshot, STATUS_FILENAME } from '../scripts/orchestrator/status-snapshot.mjs';
 import { moveCard } from '../scripts/orchestrator/queue.mjs';
 import { appendEvent } from '../scripts/orchestrator/events.mjs';
 
 const ALL_STATES = ['pending', 'running', 'reviewing', 'awaiting-human', 'merged', 'failed', 'blocked'];
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 /** 摆一个最小 state 根：queue 七目录 + logs/。返回 state 根路径。 */
 function mkState(t) {
@@ -135,4 +139,41 @@ test('空队列：全段落为（无）占位，结构稳定', (t) => {
     const seg = new RegExp(`## ${title.replace(/[()（）+]/g, '\\$&')}\\n- （无）`);
     assert.match(text, seg);
   }
+});
+
+test('submit 后状态板即更新（spawn 端到端：直建卡不走 moveCard 也刷投影）', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 't8-submit-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  fs.mkdirSync(path.join(repo, '.dockmaster', 'workflows'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.dockmaster', 'workflow.json'), JSON.stringify({ version: 1, projectName: 'fixture' }));
+  // submit 需要的 playbook 存在性按卡面 workflows 校验——给一份最小副本
+  const srcPlaybook = path.join(HERE, '..', 'workflows', 'feature-branch.md');
+  fs.copyFileSync(srcPlaybook, path.join(repo, '.dockmaster', 'workflows', 'feature-branch.md'));
+  const card = [
+    '---',
+    'id: submit-snap-test',
+    'type: docs',
+    'priority: normal',
+    'files_hint: [docs/]',
+    'workflows: [feature-branch]',
+    'gate: L3',
+    '---',
+    '',
+    '# 目标',
+    '验证 submit 后状态板即更新。',
+    '',
+    '# 验收标准',
+    '1. `test -f docs/notes.md` 应返回 0。',
+  ].join('\n');
+  const cardFile = path.join(repo, 'card.md');
+  fs.writeFileSync(cardFile, card);
+
+  const orch = path.join(HERE, '..', 'scripts', 'orchestrator.mjs');
+  const out = execFileSync('node', [orch, 'submit', cardFile], { cwd: repo, encoding: 'utf8' });
+  assert.match(out, /任务卡已提交/);
+
+  // 核心断言：submit 直建 pending 卡后，状态板无需 --rebuild 即包含该卡
+  const text = fs.readFileSync(path.join(repo, '.dockmaster', 'state', 'memory', STATUS_FILENAME), 'utf8');
+  assert.match(text, /## 待跑（pending）\n- submit-snap-test/);
 });

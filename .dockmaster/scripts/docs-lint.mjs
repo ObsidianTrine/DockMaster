@@ -21,7 +21,9 @@ import { fileURLToPath } from 'node:url';
 /** 必备节匹配（heading 行）：re 命中任一即视为该节存在。 */
 const SECTIONS = {
   changelog: [
-    { id: 'unreleased', desc: '「未发布 / Unreleased」段', re: /^##\s+.*(未发布|Unreleased)/im },
+    // 发布态合法：活跃开发期有「未发布/Unreleased」段，或已发布形态有任意 `## [X.Y.Z]` 版本段——
+    // 两者任一即过（2026-12-17 合并 [1.0.0] 后不再常驻未发布段，此前误报，实测发现）。
+    { id: 'unreleased', desc: '「未发布 / Unreleased」段或版本段（## [X.Y.Z]）', re: /^##\s+(\[?(未发布|Unreleased)\]?|\[\d+\.\d+)/im },
   ],
   readme: [
     { id: 'title', desc: '一级标题', re: /^#\s+\S+/m },

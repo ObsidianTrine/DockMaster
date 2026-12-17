@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-17T14:59:11.343Z",
+  "generatedAt": "2026-12-17T15:21:57.641Z",
   "files": {
     ".dockmaster/conventions/spec-review.md": "afd968432c5f8b433905c44f149f17812b1b361bcaea03e5c629490126d398cd",
     ".dockmaster/docs/ai-pipeline-guide.md": "517fa5a23277689af6cb8cbfef722ec49b3e8a8c5409133e8fb8a8c8bd668844",
@@ -177,7 +177,7 @@
     ".dockmaster/tests/claude-default-model.test.mjs": "7965c2bd3f31421a9a42ca2c7d196e4ad3a957c6d0a90b6caec9da818109707c",
     ".dockmaster/tests/config.test.mjs": "5311bf85218c3d38e494ee7a8374424a949ed015cc94423f2f045464cb5ef63f",
     ".dockmaster/tests/docs-links.test.mjs": "5441993ef44fe1b092472c5ae611483a4ce91114f315117ab8dbfd5ddd275e3f",
-    ".dockmaster/tests/docs-style.test.mjs": "7254495551bffd05c54ab9fc7779bc031c2b80cb3fb68c101657126d57ffcd55",
+    ".dockmaster/tests/docs-style.test.mjs": "cfd8f3c8c8fc70c606849838f2b93e57b85175f1c8f3b822c8f5e8ccd8dbf330",
     ".dockmaster/tests/eventfilter.test.mjs": "e14907acba4e5c01d65108b8ec5038f70049b3a0dcb5563d3db3c1586ce681ed",
     ".dockmaster/tests/format-check.test.mjs": "ea202d6d59eb7ef83c5f5d2fd3cdab3fb91daad7198a004bf22ceb02f317df02",
     ".dockmaster/tests/gates.test.mjs": "ad31e6c0d5059b599b2560bdbc50da1462cd7e2ec86d7f3f2699ed8cf032c682",

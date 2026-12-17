@@ -45,13 +45,18 @@ const CHANGELOG_OK = [
   '- **港务状态板**（跨会话 30 秒全局感；动机：批示经验不回流） commit 431ead5',
 ].join('\n');
 
-test('changelog：未发布段缺失 = E；段在且条目带引用 = 通过', () => {
-  const bad = lint('# Changelog\n## [1.0.0] - 2026-01-01\n旧版本', 'changelog');
+test('changelog：无任何段（未发布/版本都没有）= E；未发布段在且条目带引用 = 通过', () => {
+  const bad = lint('# Changelog\n只有一句话，没有任何段。', 'changelog');
   assert.ok(bad.some((v) => v.level === 'error' && v.id === 'section-unreleased'));
 
   const good = lint(CHANGELOG_OK, 'changelog');
   assert.equal(good.filter((v) => v.level === 'error').length, 0);
   assert.equal(good.filter((v) => v.id === 'commit-ref').length, 0);
+});
+
+test('changelog：发布态合法——只有版本段（## [X.Y.Z]）无未发布段不报错（2026-12-17 实测误报修复）', () => {
+  const released = lint('# Changelog\n## [1.0.0] - 2026-12-17\n\n### 新增\n\n- **某能力**（说明） commit abc1234', 'changelog');
+  assert.equal(released.filter((v) => v.level === 'error' && v.id === 'section-unreleased').length, 0);
 });
 
 test('changelog：条目全部无 commit 引用 = warn（不阻断）', () => {
@@ -180,7 +185,7 @@ test('docs-lint CLI：违规 exit 1、通过 exit 0、用法错误 exit 2', (t) 
   const bad = path.join(os.tmpdir(), `t8-lint-bad-${Date.now()}.md`);
   t.after(() => { fs.rmSync(good, { force: true }); fs.rmSync(bad, { force: true }); });
   fs.writeFileSync(good, CHANGELOG_OK);
-  fs.writeFileSync(bad, '# Changelog\n## [1.0.0]\n');
+  fs.writeFileSync(bad, '# Changelog\n只有一句话，没有任何段。');
 
   assert.equal(execFileSync('node', [orch, good, '--kind', 'changelog'], { encoding: 'utf8' }).includes('✓'), true);
   const exitBad = (() => { try { execFileSync('node', [orch, bad, '--kind', 'changelog'], { encoding: 'utf8' }); return 0; } catch (e) { return e.status; } })();

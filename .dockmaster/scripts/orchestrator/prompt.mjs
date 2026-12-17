@@ -49,6 +49,19 @@ function sysLayer(repoRoot) {
 }
 
 /**
+ * docs-style V2：读式样模板（templates/docs/<name>）供 prompt 追加式注入。
+ * 缺失返回 ''——调用方以「缺失即与历史逐字节一致」的零回归口径拼接（与策展记忆注入
+ * 同款）；模板是式样样例不是校验契约，冲突时以产出契约与 conventions/ 规约为准。
+ */
+function readDocTemplate(repoRoot, name) {
+  try {
+    return fs.readFileSync(path.join(repoRoot, '.dockmaster', 'templates', 'docs', name), 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+/**
  * 组装 worker prompt（五层结构，docs 5.5）。
  * @param {object} card loadCard 的返回值 { meta, body }
  * @param {{ repoRoot: string, worktreePath?: string, playbooksDir: string, buildCmd?: string | null }} ctx
@@ -824,6 +837,9 @@ export function buildSpecPrompt(intentText, repoRoot, redlines = '', brief = '',
   const briefSection = brief
     ? `## 调研结论（research brief 已产出，设计须以此为据；与其冲突时在「取舍」段说明理由）\n\n${String(brief).trim()}\n\n`
     : '';
+  // docs-style V2：详细设计式样模板存在则追加为式样参考（缺失 = prompt 与历史逐字节一致，
+  // 零回归面）；结构义务以上方产出契约 + conventions/spec-review.md 为权威，模板只管式样。
+  const styleTmpl = readDocTemplate(repoRoot, 'design-detail.tmpl');
   return (
     `# 系统层：仓库约定（${agentsMd.label}，必须遵守其中的工程约定与红线）\n\n${agentsMd.body}\n\n` +
     `# 任务：把下面的意图编译成规格三件套（requirements → design → tasks）\n\n` +
@@ -876,6 +892,9 @@ export function buildSpecPrompt(intentText, repoRoot, redlines = '', brief = '',
         `3. 全状态覆盖：空态/加载态/错误态/成功态逐一设计并写进 tasks 的呈现层验收，不许只画理想态。\n` +
         `4. 刷新策略：打开即拉取数据（数据陈旧可接受）；手动刷新只作次行动（图标化或与主行动并列），禁止孤儿刷新按钮（无主行动配对的独占刷新）。\n` +
         `5. 呈现面论证（规约 §1.6 既有检查点）持续适用。\n`
+      : '') +
+    (styleTmpl
+      ? `\n# 式样参考（templates/docs/design-detail.tmpl）\n\ndesign 的结构义务与上方产出契约一致；本模板只补充写作式样与内容义务（现状对账/融入位置三问/EARS 验收），冲突时以上方产出契约与 conventions/spec-review.md 为准：\n\n${styleTmpl}\n`
       : '')
   );
 }
@@ -952,6 +971,9 @@ export function buildResearchPrompt(questionText, repoRoot, { goalsText = '', mi
   const agentsMd = sysLayer(repoRoot);
   const clean = sanitizeIntent(questionText);
   const fence = '```';
+  // docs-style V2：调研报告式样模板存在则追加（缺失 = 与历史逐字节一致）；五段契约
+  // 与 validateBriefBody 校验是权威，模板只补写作式样与义务。
+  const styleTmpl = readDocTemplate(repoRoot, 'research-report.tmpl');
   return (
     `# 系统层：仓库约定（${agentsMd.label}，必须遵守其中的工程约定与红线）\n\n${agentsMd.body}\n\n` +
     `# 任务：把下面的问题调研清楚，产出一份带引用的调研结论（research brief）\n\n` +
@@ -977,7 +999,10 @@ export function buildResearchPrompt(questionText, repoRoot, { goalsText = '', mi
     `2. 来源可信核查：**优先一手来源**（官方文档/官方公告/榜单原始页，如 OpenRouter Rankings、LMArena、HuggingFace、GitHub 官方仓库）；关键结论至少 2 个独立来源交叉；检索结果与你的训练知识冲突时以检索为准；\n` +
     `3. 禁止编造：URL、日期、数据、型号名一律以本次检索所见为准；查不到就如实写「未证实」并减少结论，**不要为了凑引用数编造来源**；\n` +
     `4. 结论必须有来源支撑（[n] 标注）；\n` +
-    `5. 围栏外只允许一句话概述，不要输出其他内容。\n`
+    `5. 围栏外只允许一句话概述，不要输出其他内容。\n` +
+    (styleTmpl
+      ? `\n# 式样参考（templates/docs/research-report.tmpl）\n\n五段结构与上方产出契约一致；本模板只补充各段写作义务（结论带来源标注/引用带当日日期/建议回指结论），冲突时以上方产出契约为准：\n\n${styleTmpl}\n`
+      : '')
   );
 }
 

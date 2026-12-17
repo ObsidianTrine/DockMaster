@@ -15,6 +15,7 @@
 | 技能面 | `skills/dockmaster/SKILL.md`（≤160 行 / ≤8KB；细节下沉 `references/`） |
 | 项目面（自举） | `project/goals.md`、`project/metrics.json`、`project/rules.json`、`workflow.json` |
 | 版本 | `engine-manifest.version`、`package.json.version`、`CHANGELOG.md`、`refresh-lock` |
+| 文档式样 | `templates/docs/*.tmpl`（五模板：README/CHANGELOG/概要设计/详细设计/调研报告）、`conventions/docs-style.md`（导览+lint 清单）、`scripts/docs-lint.mjs`（校验口径改动时同步） |
 
 ## 2. 检查清单
 

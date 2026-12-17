@@ -57,3 +57,12 @@
 
 新栈加模板只需两步：建 `templates/<名>/` 目录 + 在对应画像加 `format` 声明。
 `init` 不含任何语言字面量。
+
+## docs/（式样模板，docs-style V2，2026-12-17）
+
+`templates/docs/*.tmpl` 是**文档式样模板**（README/CHANGELOG/概要设计/详细设计/调研报告），
+与上面的「落盘模板」语义不同：它们不进画像 `format`，而是两条消费路——**卡面引用**
+（worker 按引用自读）与 **prompt 追加式注入**（research / spec builder 读到即附加式样段，
+缺失回落内嵌缺省）。导览、lint 清单（scripts/docs-lint.mjs，review 口径起步）与
+release-propose 不接注入的理由见 `conventions/docs-style.md`。
+

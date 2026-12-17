@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { toIsoLocal } from './events.mjs';
 import { splitAcceptanceItems } from './queue.mjs';
+import { readMemoryIndex } from './memory-store.mjs';
 import { loadWorkflowConfig } from '../workflow-config.mjs';
 
 /** worker 结束前必须产出的契约块标记（fenced code block 的语言名）。 */
@@ -30,13 +31,21 @@ function sysLayer(repoRoot) {
     }
   }
   const label = found.length ? found.map((d) => d.name).join(' + ') : docs.join(' + ');
-  if (found.length === 1 && found[0].name === 'AGENTS.md') return { label, body: found[0].text };
-  if (found.length) return { label, body: found.map((d) => `## ${d.name}\n\n${d.text}`).join('\n\n') };
-  const notes = String(cfg.reviewNotes ?? '').trim();
-  return {
-    label,
-    body: `（本仓库未提供约定文档（onboardingDocs：${docs.join('、')}）。先读 README 与任务卡背景了解项目；硬红线${notes ? `：${notes}` : '（reviewNotes 未配置）：只做任务卡范围内的事，验收标准全绿才算完成'}。）`,
-  };
+  let body0;
+  if (found.length === 1 && found[0].name === 'AGENTS.md') {
+    body0 = found[0].text;
+  } else if (found.length) {
+    body0 = found.map((d) => `## ${d.name}\n\n${d.text}`).join('\n\n');
+  } else {
+    const notes = String(cfg.reviewNotes ?? '').trim();
+    body0 = `（本仓库未提供约定文档（onboardingDocs：${docs.join('、')}）。先读 README 与任务卡背景了解项目；硬红线${notes ? `：${notes}` : '（reviewNotes 未配置）：只做任务卡范围内的事，验收标准全绿才算完成'}。）`;
+  }
+  // T-8 阶段二：项目策展记忆索引（project/memory/MEMORY.md）存在才追加——缺失时 body
+  // 与历史逐字节一致（零回归面，含「单文档直出全文」的历史约定）。冻结快照式：prompt
+  // 组装时读一次，会话中途不更新；条目全文由 boat 按索引路径自读（worktree 内即
+  // project/memory/entries/<slug>.md，被跟踪文件 worktree 天然携带）。
+  const mem = cfg.memory?.injection === false ? null : readMemoryIndex(repoRoot);
+  return { label, body: mem ? `${body0}\n\n${mem}` : body0 };
 }
 
 /**
@@ -167,9 +176,10 @@ export function buildPromptFileRefBody({ promptPath, card, ctx, originalChars = 
  * @param {string} redlines 项目红线文本（workflow.json reviewNotes；缺省 = 不列具体红线）
  * @param {string} discipline 审查纪律文本（如 REVIEW.md 摘要；缺省 = 不注入——
  *   与人工/PR 审查同一套失败形态与红线标准，异构引擎 + 同一纪律）
- * @param {object} reviewContext 可选审查上下文 { notesRecap?, recitationFact? }：
+ * @param {object} reviewContext 可选审查上下文 { notesRecap?, recitationFact?, memoryIndexText? }：
  *   notesRecap = worktree NOTES.md 复诵段（截 800 字）；recitationFact = 编排器确定性
- *   预检事实句（复诵缺失/疑似模板）。两者都以事实形式交给 reviewer 裁决，不直接阻断。
+ *   预检事实句（复诵缺失/疑似模板）；memoryIndexText = 项目策展记忆索引全文（T-8 阶段二，
+ *   readMemoryIndex 产物或 null）。都以事实形式交给 reviewer 裁决，不直接阻断。
  */
 export function buildReviewerPrompt(card, diff, redlines = '', discipline = '', reviewContext = {}) {
   const { meta, body } = card;
@@ -196,6 +206,9 @@ export function buildReviewerPrompt(card, diff, redlines = '', discipline = '', 
   const goalsNote = body.goalsAlign
     ? `\n# 罗盘对齐（本卡与项目目标面的关系）\n\n${body.goalsAlign}\n\n`
     : '';
+  // T-8 阶段二：策展记忆索引注入（reviewer 不经 sysLayer，走 reviewContext 单独传）。
+  // 决策者拿同一份事实面：历史批示偏好/项目决策可作审查视角，软约束不覆盖红线与验收标准。
+  const memoryNote = reviewContext.memoryIndexText ? `\n${reviewContext.memoryIndexText}\n` : '';
   return (
     `请审查这个 diff。任务目标是：${body.goal}\n\n` +
     `请检查（维度 0 一票否决——交付物再精致，主体做错了就是零分）：\n` +
@@ -214,6 +227,7 @@ export function buildReviewerPrompt(card, diff, redlines = '', discipline = '', 
     `4. 有没有不必要的改动混入（顺手重构、无关格式化、超出预期范围：${meta.files_hint.join(', ')}）？\n${reciteNote}${plannerNote}\n` +
     backgroundNote +
     goalsNote +
+    memoryNote +
     disciplineNote +
     `只报告问题，不修改代码。每个问题给出严重级别（阻塞/建议/提示）。输出末尾用一行汇总：\n` +
     `REVIEW_SUMMARY: blockers=<n> suggestions=<n> notes=<n>\n\n` +

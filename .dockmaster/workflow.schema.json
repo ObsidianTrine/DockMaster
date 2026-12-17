@@ -38,6 +38,15 @@
     "gateTimeoutMinutes": { "type": "integer", "minimum": 1 },
     "retryWaitBaseMs": { "type": "integer", "minimum": 0 },
     "fastlaneAllowed": { "type": "boolean", "description": "缺省 true；仅显式 false 关闭任务卡 fastlane 快速通道" },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "T-8 记忆系统开关（缺省全开；不设键 = 与历史行为一致的项目零变化）",
+      "properties": {
+        "injection": { "type": "boolean", "description": "策展记忆索引注入各船 prompt（sysLayer 八船 + reviewer）；缺省 true" },
+        "extraction": { "type": "boolean", "description": "nightly 偏好提取产候选（阶段三消费）；缺省 true" }
+      }
+    },
     "gatePreflight": {
       "type": "object",
       "additionalProperties": false,

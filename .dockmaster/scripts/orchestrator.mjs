@@ -101,6 +101,7 @@ import { cmdAutoApprove, maybeSpawnAutoApproveSweep } from './orchestrator/autoa
 import { weatherHoldCount, announceWeatherHold } from './orchestrator/weather-hold.mjs';
 import { statePath, stateRoot, draftsDir as stateDraftsDir, specsDir as stateSpecsDir, watchStopFile, sailLogsDir } from './orchestrator/paths.mjs';
 import { refreshStatusSnapshot, STATUS_FILENAME } from './orchestrator/status-snapshot.mjs';
+import { readMemoryIndex, promoteCandidate, discardCandidate, regenerateIndex, listCandidates } from './orchestrator/memory-store.mjs';
 export { resetWeatherSnapshotCache } from './orchestrator/weather-hold.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1572,6 +1573,9 @@ export async function cmdRun(repoRoot, taskId, opts) {
           {
             notesRecap: recite.present ? String(notesText).slice(0, 800) : '',
             recitationFact: recite.fact,
+            // T-8 阶段二：策展记忆索引注入（reviewer 不经 sysLayer；cfg.memory.injection 显式
+            // false 时关。readMemoryIndex 文件缺失返回 null → 注入缺席，prompt 与历史逐字节一致）
+            memoryIndexText: cfg.memory?.injection === false ? null : readMemoryIndex(repoRoot),
           }
         );
         fs.writeFileSync(reviewPromptFile, reviewPromptText);
@@ -2389,6 +2393,38 @@ function cmdMemoryStatus(repoRoot, opts) {
     }
   } catch { /* 队列目录缺失等：漂移检查静默跳过 */ }
   console.log(fs.readFileSync(file, 'utf8'));
+}
+
+/** 列记忆候选（T-8 阶段二消费面；生产者在阶段三 nightly extract）。 */
+function cmdMemoryList(repoRoot) {
+  const rows = listCandidates(repoRoot);
+  if (!rows.length) {
+    log('暂无待批示的记忆候选（nightly 提取产物会落在 state/memory/candidates/）。');
+    return;
+  }
+  for (const r of rows) {
+    log(`${r.id} ｜ ${r.type} ｜ 锚点×${r.anchorCount} ｜ ${r.evidence}`);
+  }
+  log(`共 ${rows.length} 条候选。批准：memory promote <id>；丢弃：memory discard <id>`);
+}
+
+function cmdMemoryPromote(repoRoot, id) {
+  const file = path.join(statePath(repoRoot, 'memory', 'candidates'), `${id}.md`);
+  if (!fs.existsSync(file)) die(`候选不存在：${file}（memory list 可列候选）`);
+  const r = promoteCandidate(repoRoot, file);
+  if (!r.ok) die(`promote 失败（exit ${r.code}）：${r.message}`, r.code);
+  log(r.message);
+}
+
+function cmdMemoryDiscard(repoRoot, id) {
+  if (!discardCandidate(repoRoot, id)) die(`候选不存在：${id}`, 1);
+  log(`已丢弃候选 ${id}`);
+}
+
+function cmdMemoryRebuildIndex(repoRoot) {
+  const r = regenerateIndex(repoRoot);
+  if (!r.ok) die(`rebuild-index 失败：${r.error}`, 5);
+  log(`索引已从 entries/ 重建（${r.rows} 条${r.bad?.length ? `；跳过缺 description：${r.bad.join('、')}` : ''}）。`);
 }
 
 function cmdLogs(repoRoot, taskId) {
@@ -6234,6 +6270,10 @@ function usage() {
   autoapprove [--timeout N] [--dry-run]   分层审核超时 sweep（D6.5）：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关——拆卡人工闸 opt-in 委托），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0/skipped→merge；blockers>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。等合并列车整合的卡（merge_ready）不当超时批示，改由合并列车接续整合（整合不了的留人；别处还有任务在跑时只做免验证落钩）。调度器锁被持有界重试（60s×10，耗尽放弃交周期 sweep）。--dry-run 只报告；--sleep-first 先睡满窗口再扫（drain 落位自动拉起）；watch/sail/nightly 每周期开头自动跑一次
   status [task-id]                        队列全貌 / 单任务事件时间线
   memory status [--rebuild]               港务状态板（state/memory/STATUS.md，队列+事件账的可重建投影，不依赖 VTS 常驻）：跨会话 30 秒全局感；文件缺失现场生成；--rebuild 强制重建
+  memory list                             列待批示的记忆候选（nightly 提取产物落 state/memory/candidates/）
+  memory promote <id>                     批准候选：锚点核验（事件账可回查）+ 密钥扫描 → 写入 project/memory/entries/ 并机械重建索引（exit 2=锚点缺失 3=密钥 4=slug 冲突 5=超预算）
+  memory discard <id>                     丢弃候选
+  memory rebuild-index                    从 entries/ 机械重建 MEMORY.md 索引（人工手改会被覆写）
   intent "<一句话描述>" [--from-file <需求文档>] [--answers "<澄清回答>"] [--draft] [--backend mock]
                                           Planner 把意图编译成任务卡；纯问答直接回答不建卡；feature 自动转入规格流程（--draft 只留草稿）；意图歧义时先反问（--answers 续跑）；产出打印 5-8 行计划摘要；--from-file 长文档上限 8000 字符
   spec "<一句话描述特性>" [--from-brief <brief-id|topic-id[,id2…]>] [--backend mock]
@@ -6505,10 +6545,21 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     case 'drill':
       return cmdDrill(repoRoot, opts);
     case 'memory': {
-      // T-8 记忆系统命令族：阶段一只有 status；后续阶段在此扩 promote/extract/search
+      // T-8 记忆系统命令族：阶段一 status；阶段二 list/promote/discard/rebuild-index；
+      // 后续阶段在此扩 extract/search
       const sub = args[0];
       if (sub === 'status') return cmdMemoryStatus(repoRoot, opts);
-      die(`未知 memory 子命令 "${sub ?? ''}"（当前支持：status）`);
+      if (sub === 'list') return cmdMemoryList(repoRoot);
+      if (sub === 'promote') {
+        if (!args[1]) die('用法：memory promote <候选id>');
+        return cmdMemoryPromote(repoRoot, args[1]);
+      }
+      if (sub === 'discard') {
+        if (!args[1]) die('用法：memory discard <候选id>');
+        return cmdMemoryDiscard(repoRoot, args[1]);
+      }
+      if (sub === 'rebuild-index') return cmdMemoryRebuildIndex(repoRoot);
+      die(`未知 memory 子命令 "${sub ?? ''}"（当前支持：status / list / promote / discard / rebuild-index）`);
       return;
     }
     case 'notify-digest':

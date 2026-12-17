@@ -27,6 +27,14 @@
 - 待做：文档三处对齐（并考虑加「usage() 命令集合 ⊆ orch-commands 表格」断言）；hook 侧逃生口统一走 `policy.mjs` 的 prefix 派生；`main()` 入口加一行 `TASK_ID_RE` 校验（全命令覆盖）；删死分支。
 - 前置：无（合计半天量级）。
 
+### T-8. 记忆系统：状态板 + 策展记忆 + 偏好提取 + 情节检索（P1，2026-12-17 立项）
+- 现状：全局视图依赖 VTS 常驻（session.json 是可重建缓存）；批示经验（human_gate rejected/reason、retry/note）落账不回流；跨任务检索无入口；git 不承载决策叙事。
+- 待做：四期落地（概要设计见 `.dockmaster/project/research/2026-12-17-memory-system-design.md`）——①状态板 `state/memory/STATUS.md`（moveCard 钩子自动刷新，可重建投影）；②策展记忆 `project/memory/`（入 git、索引≤120 行、sysLayer 八船+reviewer 注入）；③nightly 偏好提取→候选→`memory promote` 人工批示入库；④`memory search` 跨任务检索（无索引全扫）。
+- 前置：无（阶段一有 parallel-drain 等既有锚）；阶段二触 corePaths 两项（engine-manifest.json / workflow.schema.json），保护思路见设计 §7。
+- 数据驱动义务：阶段三上线两周后按候选批示率裁决 M3 去留。
+
+### T-1. CI webhook 瞭望哨细化
+
 ### T-1. CI webhook 瞭望哨细化
 - 现状：`vts-hook.mjs event --kind ci --detail ... --meta ...` 通用事件通道已通（CI 侧跑脚本或落文件即可）；`.git/hooks/post-commit` 已可 `vts hook install`。
 - 待做：与真实 CI 对接的适配（拉取最近失败 run → 落 `event-ci_result` 事件）；判定哪些 CI 信号值得开工单（建议接 `scan.smartFilter` LLM 慢通道过滤）。

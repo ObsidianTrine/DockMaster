@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-17T14:37:43.273Z",
+  "generatedAt": "2026-12-17T14:59:11.343Z",
   "files": {
     ".dockmaster/conventions/spec-review.md": "afd968432c5f8b433905c44f149f17812b1b361bcaea03e5c629490126d398cd",
     ".dockmaster/docs/ai-pipeline-guide.md": "517fa5a23277689af6cb8cbfef722ec49b3e8a8c5409133e8fb8a8c8bd668844",
@@ -158,7 +158,7 @@
     ".dockmaster/templates/README.md": "9ca369332bfa7ae2dc2cc2b7b1510c5a055c23094280cd34053a5f53d39a7fd4",
     ".dockmaster/templates/clang-format/README.md": "0bec235d986181f9d521fd265277d5e6a57f1bd5b239616b75dc3366689a7ade",
     ".dockmaster/templates/clang-format/clang-format": "4ebdab707ab4f0cce4d026277416f551e0b8a5455c6f6e9729d06b2b99cbc5ae",
-    ".dockmaster/templates/docs/CHANGELOG.md.tmpl": "d4d36439189f54a2e6199c9cc6ba171bc9c10a89f7304b45aed42ab32b83fdee",
+    ".dockmaster/templates/docs/CHANGELOG.md.tmpl": "8198b8366497269a9ebd31c4dcde39b64cf22025d900de9c02320f03ef94d939",
     ".dockmaster/templates/docs/README.md.tmpl": "43658bb032396e7b9f59d4cbbb9716716a10a9e214b088c2f3082e349784fce3",
     ".dockmaster/templates/docs/design-detail.tmpl": "034ab19f144052815ba10445c31102b104c95f820a8dad9fcd95628eaf65bfdb",
     ".dockmaster/templates/docs/design-outline.tmpl": "0d3eb152d01c4d297acdbe589ebc53c6237aaaa7dd2688386d8fa80580135fe2",
@@ -177,7 +177,7 @@
     ".dockmaster/tests/claude-default-model.test.mjs": "7965c2bd3f31421a9a42ca2c7d196e4ad3a957c6d0a90b6caec9da818109707c",
     ".dockmaster/tests/config.test.mjs": "5311bf85218c3d38e494ee7a8374424a949ed015cc94423f2f045464cb5ef63f",
     ".dockmaster/tests/docs-links.test.mjs": "5441993ef44fe1b092472c5ae611483a4ce91114f315117ab8dbfd5ddd275e3f",
-    ".dockmaster/tests/docs-style.test.mjs": "0d009ff9fb376f2ab28ec6539925d9b3e9bbe183e04f9f71b95d1e9628765b1d",
+    ".dockmaster/tests/docs-style.test.mjs": "7254495551bffd05c54ab9fc7779bc031c2b80cb3fb68c101657126d57ffcd55",
     ".dockmaster/tests/eventfilter.test.mjs": "e14907acba4e5c01d65108b8ec5038f70049b3a0dcb5563d3db3c1586ce681ed",
     ".dockmaster/tests/format-check.test.mjs": "ea202d6d59eb7ef83c5f5d2fd3cdab3fb91daad7198a004bf22ceb02f317df02",
     ".dockmaster/tests/gates.test.mjs": "ad31e6c0d5059b599b2560bdbc50da1462cd7e2ec86d7f3f2699ed8cf032c682",

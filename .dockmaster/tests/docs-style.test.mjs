@@ -69,6 +69,20 @@ test('changelog：条目疑似内部函数名 = internal-jargon warn（docs-writ
   assert.equal(clean.filter((v) => v.id === 'internal-jargon').length, 0);
 });
 
+test('changelog：中文分类段为默认口径（有分类不警告，条目无分类段 = categories warn）', () => {
+  // 中文分类（默认）+ 有 commit 引用 → 干净
+  const zh = lint('# Changelog\n## 未发布\n### 新增\n- **港务状态板**（跨会话 30 秒全局感） commit 431ead5', 'changelog');
+  assert.equal(zh.filter((v) => v.id === 'categories').length, 0);
+
+  // 有条目但无任何分类段（中英文都算）→ categories warn
+  const noCategory = lint('# Changelog\n## 未发布\n- 散落的条目没有归组 commit 431ead5', 'changelog');
+  assert.ok(noCategory.some((v) => v.level === 'warn' && v.id === 'categories'));
+
+  // 英文分类（Added）同样被认——存量条目不强制一次性转换
+  const en = lint('# Changelog\n## 未发布\n### Added\n- **某能力**（说明） commit abc1234', 'changelog');
+  assert.equal(en.filter((v) => v.id === 'categories').length, 0);
+});
+
 // ---- design-outline（核心流程内容义务） ----
 
 const OUTLINE_FLOW = [

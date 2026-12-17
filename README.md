@@ -1,5 +1,8 @@
 # Dockmaster
 
+**简体中文** ｜ [English](docs/en/README.md)
+<!-- i18n-slot：新增语言时在上一行末尾追加链接（如 ｜ [日本語](docs/ja/README.md)），约定见 .dockmaster/conventions/docs-writing.md -->
+
 **本机自治编码代理编排系统**——把一句话任务编译成「拆卡 → 隔离施工 → 机器门禁 → 独立审查 → 合并」的完整闭环，多 agent 并行互不踩脚。命令行入口仍是 `.dockmaster/scripts/orchestrator.mjs`；Dockmaster 是体系名（坞长），不是命令名。
 
 ## 解决什么问题

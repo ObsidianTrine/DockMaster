@@ -185,6 +185,19 @@ export function workflowConfigPath(repoRoot) {
 }
 
 /**
+ * T-8 记忆系统开关（2026-12-17）：injection = 策展记忆索引注入各船 prompt；
+ * extraction = nightly 偏好提取产候选。两键缺省 true，显式 false 才关（其余值视为未配置
+ * ——与 fastlaneAllowed 同款「仅显式 false 关闭」口径）。
+ */
+function resolveMemory(raw) {
+  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {
+    injection: r.injection !== false,
+    extraction: r.extraction !== false,
+  };
+}
+
+/**
  * workflow.json 合法顶层键清单（2026-11-05 审查项）：各 resolveXxx 只校验自己的键，
  * 顶层键拼写错误会被静默忽略、对应功能悄悄关闭。这里收口「全量合法键」用于 load 时
  * 未知键告警——主配置消费方（loadWorkflowConfig 直读 + 各 resolveXxx）之外，还有两个
@@ -205,6 +218,8 @@ export const KNOWN_TOP_LEVEL_KEYS = new Set([
   'worker', 'review', 'tiers', 'budgetProfiles', 'scheduling', 'watchdog', 'autopilot', 'propose',
   'weatherHold', 'autoResume', 'trace', 'configGuard', 'draftsGc', 'scanAutoFix', 'escalation',
   'dynamicDispatch', 'notify', 'research', 'freeSail', 'upstream', 'autoApprove', 'spec', 'scopePurity',
+  // T-8 记忆系统开关（2026-12-17）：injection/extraction 两布尔，缺省全开
+  'memory',
   // 可移植描述符键（descriptor v2，2026-12-05）
   'layout', 'onboardingDocs', 'knownIssuesDoc', 'productPaths', 'pushReviewNotes', 'securityScan', 'ci',
   // 网关观测适配器契约 + 发版提案配置（可移植收口，2026-12-05 卡 4）
@@ -318,6 +333,8 @@ export function loadWorkflowConfig(repoRoot) {
     upstream: resolveUpstream(raw.upstream),
     // spec 流程开关（工业级设计增补，2026-11-22 船东授权）：缺省关 = prompt 与历史逐字节一致
     spec: resolveSpec(raw.spec),
+    // T-8 记忆系统开关（2026-12-17）：缺省全开；显式 false 才关（其余值视为未配置）
+    memory: resolveMemory(raw.memory),
     scopePurity: resolveScopePurity(raw.scopePurity),
     // 分层审核超时委托（D6.5，2026-11-10）：L2/L3 卡 awaiting-human 后人工 3 分钟内拍板，
     // 超时由 autoapprove sweep 按最后一条 review_verdict 的推荐自动 merge/retry

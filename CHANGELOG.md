@@ -1,8 +1,13 @@
 # Changelog
 
+**简体中文** ｜ [English](docs/en/CHANGELOG.md)
+<!-- i18n-slot：新增语言时在上一行末尾追加链接（如 ｜ [日本語](docs/ja/CHANGELOG.md)），约定见 .dockmaster/conventions/docs-writing.md -->
+
+本项目的所有显著变更都记录在本文件中。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
 ## 未发布
 
-### Changed
+### 更改
 
 - **layout v4：引擎迁入 `.dockmaster/` 自有命名空间**（破坏性；首个发行版即 v4，无旧布局兼容）：引擎此前独占共享的 `.agents/` 约定目录，第三方宿主已有一套自己的 `.agents/` 时会撞用户资产、且引擎布局不变量（I1）会把宿主条目判成异常。现在引擎全部内容住 `.dockmaster/`（与 `.claude/`、`.zcode/` 同构），宿主的 `.agents/` 引擎零主权——唯一写入是技能投影（见 Added）。manifest `layout.version=4`；`portability-lint` hardPatterns 翻转为封禁 `.agents/` 引擎面路径回潮（`skills` 投影除外）；机器级 hook 安装位改为 `~/.dockmaster/hooks/`（已装 `~/.agents/hooks/` 的机器需重跑 `host-sync --install-machine`）；撞窗 marker 随迁 `.dockmaster/orchestrator/.orch-collision.flag`（外部机器级 host-guard 需用新版重装后契约才一致）。（commit fc1a92b）
 - **`agent-init.mjs` 更名 `init.mjs`**：新宿主接入是高频入口，短名好记；引擎内 117 处引用与全部文档同步。子命令不变（`init / migrate / profile / doctor / refresh-lock / upgrade`）。
@@ -28,7 +33,7 @@
 - `scan` / `nightly` / `drift` / `reconcile` / `push-review` 的基准分支缺省统一为 `develop`（显式配置优先）。
 - **许可证由「内部专有 / UNLICENSED」改为 MIT**：根 `LICENSE` 换成 MIT 全文，`package.json` 的 `license` 字段、README 许可段同步；对外发布形态定为公开仓库。
 
-### Added
+### 新增
 
 - **`init.mjs new`——新项目接入一条命令**：整目录拷 `.dockmaster/` 到宿主项目后跑它，四步闭环：① `project/` 重置为骨架 ② 清空运行期（`state/` + `worktrees/`，母仓队列残留不再被误认）③ 按探测链/问答重建 `workflow.json` ④ 宿主 hook 注册 + 技能投影。交互模式先确认；母仓目录里跑会被拒（保护自举项目面）。`init` 对已有配置检测外来项目名（`projectName` ≠ 目录名）并提示改用 `new`。
 - **项目骨架模板 `templates/project-skeleton/`**：中性 gate（引擎健康门禁，项目可改）+ 目标罗盘/TODOList/评测集/事故台账占位 + 最小合法 `metrics.json` / `rules.json`——新宿主开箱即有能跑的门禁，再按自己技术栈填肉。
@@ -52,7 +57,7 @@
 - `run-tests.mjs --coverage`：透传 Node 原生覆盖率，供 CI 报告。
 - 文档链接自检增加大小写精确比对（Windows/macOS 不再放过错误大小写）。
 
-### Fixed
+### 修复
 
 - `feature-branch finish` 在 Windows 8.3 短路径下（`os.tmpdir()` 常见）误判「no worktree」：worktree 定位改为分支反解 + realpath 归一，清理改用 git 规范路径。
 - 修正 orchestrator / scan 中写死的 `main` 缺省值，统一为 `develop`。
@@ -66,14 +71,14 @@
 
 Dockmaster 引擎独立成母仓后的第一个稳定基线。
 
-### Added
+### 新增
 
 - 根 `LICENSE`（MIT）与 `REVIEW.md`（审查口径：引擎边界、零依赖、锁、状态、文档中性化、无兼容层）。
 - `.dockmaster/workflows/release.md`：发版提案 → 人工授权 → `<envPrefix>_ALLOW_RELEASE=1` 白名单命令的完整发布序。
 - `.dockmaster/project/incidents/`：项目面事故账本，`metrics.json` 的 `sources.incidents` 指向这里。
 - `tests/docs-links.test.mjs`：引擎文档本地链接自检（`manifest.engine.docs` 内相对链接必须可解析）。
 
-### Changed
+### 更改
 
 - 版本统一为 `1.0.0`：`engine-manifest.version`、`package.json`、`engine.lock.json` 由测试锁死。
 - 分支守卫 hook 更名为 `guard-base.mjs`（原先的 `guard-develop` / `guard-main` 名称只描述来源分支，不再符合通用引擎语义）；所有宿主注册、DSH 插件、文档同步更新。
@@ -81,7 +86,7 @@ Dockmaster 引擎独立成母仓后的第一个稳定基线。
 - `reference/orch-config.md` 按当前 schema 重写：移除陈旧“本仓取值”、重复键与来源项目残留；默认值以代码/schema 为准。
 - 文档示例中性化：引擎面不再出现宿主项目名、端口、路径或旧仓库命令；`code-review.md`、`repo-layout.md`、`portability.md`、`design-orchestrator.md` 等同步修正。
 
-### Removed
+### 移除
 
 - **兼容层**（不设过渡期）：旧布局 `legacyStateRoots`、`init migrate --layout`、`legacyScheduleNames`、`legacyReleaseHatches`、`LEGACY_ALLOW_RELEASE`、`NIGHTLY_WEBHOOK_ENV_CANONICAL`、旧审计账/旧 goals/旧状态面回退、旧 push-review 产物路径，以及 `AGENTS_ALLOW_BASE_EDIT` 的历史别名说明。
 - **命令/配置别名**：`router` 子命令与 `workflow.json.router` 配置键删除（只认 `vts`）；tier 别名 `heavy`/`light` 删除（只认 `ahead-1..4`）；无 `beat` 字段的旧 finish/task 锁直接判陈（不再按 pid 兜底）。
@@ -92,7 +97,7 @@ Dockmaster 引擎独立成母仓后的第一个稳定基线。
 - **记忆系统实测修复**：任务提交后状态板即时刷新（此前待跑段滞后到下一次位移）；中文批示的候选不再被 slug 校验拒收（commit eec1d4d）。
 - **文档式样 V2**：README / CHANGELOG / 概要设计 / 详细设计 / 调研报告五份式样模板（每节带内容义务与可裁剪声明）+ `docs-lint.mjs` 结构检查 + research / spec prompt 自动附加式样参考；对外文档写作规范自 modeldock 收编（用户视角五原则、条目从提交翻译、反例对照、自检清单）（commit 4076fc3、0a9729c）。
 
-### Fixed
+### 修复
 
 - CLI 可用性探测（claude/codex/dsh）在 Windows 上补回 `shell` 选项：`shellCommandline` 产出的单串命令现在能命中 PATH 上的 `.cmd` 包装；新增 `.dockmaster/tests/backend-cli-probe.test.mjs` 回归用例，避免 `drain` 预检误判 CLI 不可用。
 - `init.mjs` 删除 `--layout` 迁移分支与旧状态面 doctor 检查，只认 layout v3；`layout` 缺省常量更名 `DEFAULT_LAYOUT`。

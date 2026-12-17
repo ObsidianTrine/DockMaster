@@ -41,8 +41,8 @@ node .dockmaster/scripts/docs-lint.mjs xxx-design-outline.md # 概要设计：�
 node .dockmaster/scripts/docs-lint.mjs any.md --kind readme  # 显式指定
 ```
 
-- 规则集：零 LLM 的正则/结构检查（必备节存在、CHANGELOG「未发布」段、条目 commit 引用、
-  概要设计核心流程非空等）；exit 0 通过 / 1 违规。
+- 规则集：零 LLM 的正则/结构检查（必备节存在、CHANGELOG「未发布」段与分类段、条目 commit
+  引用与内部术语提醒、概要设计核心流程非空等；中文/英文分类段均认）；exit 0 通过 / 1 违规。
 - **口径：review 工具，起步不进 test-gate 硬门禁**——先在人工/审查口径跑两周看误报率，
   再决定是否升硬（对齐 TODOList 收敛纪律：数据驱动）。
 - 修改校验口径的规则 = 改 docs-lint.mjs + 本清单同步（docs-sync 义务）。

@@ -78,6 +78,13 @@ function contentObligations(kind, text) {
       if (jargon.length) {
         violations.push({ level: 'warn', id: 'internal-jargon', msg: `${jargon.length} 条条目疑似含内部函数名/调用形态——CHANGELOG 面向用户，应翻译成用户语言（docs-writing.md 反例对照）` });
       }
+      // 分类段纪律（W 级，Keep a Changelog）：「未发布」段有条目但没有任何分类段（中文
+      // 新增/更改/修复/安全 或英文 Added/Changed/Fixed/Security，改进/Improvement 亦认）
+      // = 条目散在段头无处归组。
+      const hasCategory = /(^|\n)###\s+.*(新增|更改|修复|安全|移除|改进|Added|Changed|Fixed|Security|Removed|Deprecated)/.test(body);
+      if (entries.length && !hasCategory) {
+        violations.push({ level: 'warn', id: 'categories', msg: '「未发布」段有条目但没有分类段（### 新增/更改/修复…）——按 Keep a Changelog 归组' });
+      }
     }
   }
   if (kind === 'design-outline') {

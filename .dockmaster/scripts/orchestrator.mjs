@@ -102,6 +102,7 @@ import { weatherHoldCount, announceWeatherHold } from './orchestrator/weather-ho
 import { statePath, stateRoot, draftsDir as stateDraftsDir, specsDir as stateSpecsDir, watchStopFile, sailLogsDir } from './orchestrator/paths.mjs';
 import { refreshStatusSnapshot, STATUS_FILENAME } from './orchestrator/status-snapshot.mjs';
 import { readMemoryIndex, promoteCandidate, discardCandidate, regenerateIndex, listCandidates } from './orchestrator/memory-store.mjs';
+import { runMemoryExtraction } from './orchestrator/memory-extract.mjs';
 export { resetWeatherSnapshotCache } from './orchestrator/weather-hold.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -2406,6 +2407,21 @@ function cmdMemoryList(repoRoot) {
     log(`${r.id} ｜ ${r.type} ｜ 锚点×${r.anchorCount} ｜ ${r.evidence}`);
   }
   log(`共 ${rows.length} 条候选。批准：memory promote <id>；丢弃：memory discard <id>`);
+}
+
+/** 手动跑偏好提取（T-8 阶段三）。--dry 只报告不落盘；nightly 自动档走 cmdNightly 1.0.1 步。 */
+function cmdMemoryExtract(repoRoot, opts) {
+  const dry = opts.flags?.has('--dry');
+  const r = runMemoryExtraction(repoRoot, { dry });
+  if (dry) {
+    log(r.produced
+      ? `dry-run：将产 ${r.produced} 条候选（未写入；去掉 --dry 实际提取）。`
+      : 'dry-run：无新候选。');
+  } else {
+    log(r.produced
+      ? `🧠 记忆提取完成：新候选 ${r.produced} 条（累计待批示 ${r.totalPending}）——memory list 查看、memory promote <id> 批准。`
+      : `记忆提取完成：无新候选（累计待批示 ${r.totalPending}）。`);
+  }
 }
 
 function cmdMemoryPromote(repoRoot, id) {
@@ -5495,6 +5511,20 @@ async function cmdNightly(repoRoot, opts) {
     for (const s of skipped) log(`已存在，跳过：${s}`);
     if (!created.length && !skipped.length && !warnings.length) log('巡检完成：无新信号。');
 
+    // 1.0.1) 偏好提取（T-8 阶段三）：扫事件账的人工批示 → 记忆候选（state/memory/candidates/，
+    //    待 memory promote 人工批示入库）。memory.extraction=false 关；调度器锁域内（cmdNightly
+    //    开头已持锁），尽力而为失败不阻断巡检。候选批示率随 nightly 报告暴露——两周数据驱动去留。
+    if (ncfg.memory?.extraction !== false) {
+      try {
+        const mem = runMemoryExtraction(repoRoot, {});
+        if (mem.produced || mem.totalPending) {
+          log(`🧠 记忆提取：新候选 ${mem.produced} 条（累计待批示 ${mem.totalPending}；memory list 查看）`);
+        }
+      } catch (e) {
+        log(`⚠ 记忆提取失败（不阻断巡检）：${e?.message ?? e}`);
+      }
+    }
+
     // 1.1) autopilot 白名单自动提交（enabled 才生效；提交的卡进 pending，纳入下方 --auto 的 drain）
     autoSubmitProposals(repoRoot, root);
 
@@ -6271,6 +6301,7 @@ function usage() {
   status [task-id]                        队列全貌 / 单任务事件时间线
   memory status [--rebuild]               港务状态板（state/memory/STATUS.md，队列+事件账的可重建投影，不依赖 VTS 常驻）：跨会话 30 秒全局感；文件缺失现场生成；--rebuild 强制重建
   memory list                             列待批示的记忆候选（nightly 提取产物落 state/memory/candidates/）
+  memory extract [--dry]                  手动跑偏好提取（扫事件账人工批示→候选；--dry 只报告不落盘；nightly 自动档每夜自跑，memory.extraction=false 关）
   memory promote <id>                     批准候选：锚点核验（事件账可回查）+ 密钥扫描 → 写入 project/memory/entries/ 并机械重建索引（exit 2=锚点缺失 3=密钥 4=slug 冲突 5=超预算）
   memory discard <id>                     丢弃候选
   memory rebuild-index                    从 entries/ 机械重建 MEMORY.md 索引（人工手改会被覆写）
@@ -6559,7 +6590,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         return cmdMemoryDiscard(repoRoot, args[1]);
       }
       if (sub === 'rebuild-index') return cmdMemoryRebuildIndex(repoRoot);
-      die(`未知 memory 子命令 "${sub ?? ''}"（当前支持：status / list / promote / discard / rebuild-index）`);
+      if (sub === 'extract') return cmdMemoryExtract(repoRoot, opts);
+      die(`未知 memory 子命令 "${sub ?? ''}"（当前支持：status / list / promote / discard / rebuild-index / extract）`);
       return;
     }
     case 'notify-digest':

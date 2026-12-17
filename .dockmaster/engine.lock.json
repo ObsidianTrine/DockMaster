@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-17T01:34:38.221Z",
+  "generatedAt": "2026-12-17T01:43:16.812Z",
   "files": {
     ".dockmaster/conventions/spec-review.md": "afd968432c5f8b433905c44f149f17812b1b361bcaea03e5c629490126d398cd",
     ".dockmaster/docs/ai-pipeline-guide.md": "517fa5a23277689af6cb8cbfef722ec49b3e8a8c5409133e8fb8a8c8bd668844",
@@ -68,7 +68,7 @@
     ".dockmaster/scripts/metrics/schema.mjs": "58ca8eefb0ef788969bd9733c8b4fa75d08d03e681ed29058b683702a8238508",
     ".dockmaster/scripts/metrics/stats.mjs": "3b582d8d2c4a165db8fe95c42cd0f83533b2cbdb07ea964e830fd434704eb3c6",
     ".dockmaster/scripts/metrics/store.mjs": "aaa4fa9b2d535949fb7206c461e88175ba7a6fe4264b2c7923f60e173d17e705",
-    ".dockmaster/scripts/orchestrator.mjs": "82354338d94b3b83e691e03b3013154d2e94e4f47ec10d96e9ce40b7726da50d",
+    ".dockmaster/scripts/orchestrator.mjs": "c4f6d89ef16b85664cd2832ffee8ea3c79e3b8228a70109e714b252ec98b6ebb",
     ".dockmaster/scripts/orchestrator/autoapprove.mjs": "dcdd9856b67ba90eac41222775d5582b551de2be64ca95d0c657788a3476d8be",
     ".dockmaster/scripts/orchestrator/autopilot.mjs": "a6eb8c23a9a05a3af5e10200e49957e888d43bafde105000a53c5419e7db3095",
     ".dockmaster/scripts/orchestrator/autoresume.mjs": "4b0a557ab81f1bcaf4ae52dd47a95b7c407dad39f67ec7aad111cde1f9c685bf",
@@ -103,6 +103,7 @@
     ".dockmaster/scripts/orchestrator/lanes.mjs": "af6035c4896bc77304e024b90e46110ceda2a4e90b539e12bab2a9f0ff925adf",
     ".dockmaster/scripts/orchestrator/layout.mjs": "7e38e4effd7dd8a6290d24972c8a3bcc8c31637078bf5b8c7edebc44de68fbc5",
     ".dockmaster/scripts/orchestrator/lockio.mjs": "6c63a3e8e1f8aa1086e9533d0aacb3ced036aefc8130c418b8de9b0819707458",
+    ".dockmaster/scripts/orchestrator/memory-extract.mjs": "6890adba14472628020ee5d4990a3cee8e209e1b169dc12ad1867cee8350ee5a",
     ".dockmaster/scripts/orchestrator/memory-store.mjs": "b7984835f2fa20dba593094ef06d709bff9aeadf010b204b65fd6d70df31ade9",
     ".dockmaster/scripts/orchestrator/merge-train.mjs": "230aa3c22f70bf9fbd71880f8dea38f5808c08bd34a013383671a6253677fd26",
     ".dockmaster/scripts/orchestrator/nightly-state.mjs": "cefd31ae7489aa4022c42c133aa40b511a0d6ede70c60abdc41fc4274910e869",
@@ -181,6 +182,7 @@
     ".dockmaster/tests/integration.test.mjs": "cbfe8bca4c9de959b67724c6d314e9b794813c6c26296c1b42f3ad0ca8b92d5a",
     ".dockmaster/tests/intent-entry.test.mjs": "3c98e6425acaec93426bbd440b18827a3a829ac88a875170dab4c00e04b3db0c",
     ".dockmaster/tests/layout.test.mjs": "ea1b8f34391493ac4f8ccf4b2d35736e1cd7c2aedcf6b688389e86101c27eb39",
+    ".dockmaster/tests/memory-extract.test.mjs": "c1415a8d03353e8bd510cf15c1cc125ac8c8c6c8bb0cee1fa78970a501461436",
     ".dockmaster/tests/memory-snapshot.test.mjs": "9d773e752cfccdb8c1a742f84dc10886c57904a8e19579f6d751920c1caa5424",
     ".dockmaster/tests/memory-store.test.mjs": "cf38817bb4b6ccbcd10ec8bb099226459cf25059cd04779ece71faef1e3a1d8d",
     ".dockmaster/tests/merge-lanes.test.mjs": "b942440695237b35dc88647a438461918779e584253d29937b47c618b3878cc1",

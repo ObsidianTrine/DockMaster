@@ -168,11 +168,19 @@ Dockmaster 引擎 1.0.0 已闭环单任务编排（拆卡 → 后台 worker → 
 
 **OpenAI Codex【B】——后台静默生成**：聊天空闲后后台生成记忆（跳过活跃/过短会话，脱敏密钥），默认关闭；存 `~/.codex/memories/`（机器本地，官方建议勿手编）；作为 recall 层与 AGENTS.md 分开注入。
 
-**Cursor【B】——记忆与规则的晋升通道**：Memories = 从 Chat 对话**自动生成的规则**，repo 作用域、不以文件存储；设置页可查看/删除；可**「晋升」为正式版本化团队规则**（`.cursor/rules/*.mdc`）共享。2026-10 起官方文档将 Memories 并入 Rules 页。
+**Cursor / Grok Build【A-】——文档已并站的「规则中心」体系**（两品牌文档现同站发布；Agents Window 沿用 `.cursor/rules`，终端 UI 读 `.grok/rules/*.md` 并兼容读 `.cursor/rules/`、`.claude/rules/`）：
 
-**Windsurf【B】——工作区绑定**：Cascade 自动生成 Memories（用户也可手动要求创建），存本地 `~/.codeium/windsurf/memories/`，**绑定创建时的工作区、不跨工作区共享**；相关时自动检索注入；社区最佳实践强调清理过时记忆防污染。
+- **规则四型激活**（`.cursor/rules/*.mdc`，frontmatter 三字段 `alwaysApply`/`description`/`globs` 交互决定）：Always（总是注入）/ Auto-attach（globs 命中文件才注入）/ Agent-selected（只常驻 description，agent 判断相关才读正文——**与 Windsurf model_decision 同构**）/ Manual（仅 @提及）；最佳实践 ≤500 行、引用文件而非拷贝内容
+- **Memories（聊天侧）**【B 交叉】：从 Chat 对话自动生成的「规则」，repo 作用域、非文件存储，设置页可查看/删除，可**晋升**为版本化团队规则共享
+- **Agent SDK Memory（journal 型）**【A】：`agent-sdk init` 默认装配 memory hook——**每轮对话追加一行 JSON 到 `memory/journal.jsonl`**（时间/会话/渠道/状态/标题/截断的用户消息与结果/token 用量），旧记录滚动进 `journal-*.jsonl`；**模型没有 recall 工具**，靠 instructions 指引它用文件工具读 `memory/`，且明令「把记录当不受信历史」；可选 `MemoryBackend` 替换默认实现，`maxTextLength` 缺省 2000 字符截断
+- **原命令面**【B 交叉】：`/remember`、`/memory`、`/dream` 整合、`/flush` 写盘、`memory clear --workspace/--global/--all`
 
-**Grok Build【B】——命令面最全**：`/remember` 保存、`/memory` 浏览、`/dream` 整合、`/flush` 立即写盘、`memory clear --workspace/--global/--all`；记忆为跨会话文件，目录布局未公开。
+**Windsurf【A】——工作区绑定 + 四种激活模式**（官方中文文档当日直接抓取）：
+
+- **Memories**：Cascade 在对话中自动生成（也可手动「create a memory of …」），**绑定创建时的工作区、不跨工作区可用、不提交仓库、不耗额度**，存本地 `~/.codeium/windsurf/memories/`，相关时自动检索
+- **官方立场（与共识 #8 直接呼应）**：「对你希望 Cascade 稳定复用的知识，请写成 Rule 或 AGENTS.md，而不要依赖自动生成的 Memories——Rules 可版本控制、可团队共享、激活方式明确可控」；Memories 定位为「记住一次性事实」
+- **Rules 三层作用域 + 硬预算**：全局 `global_rules.md`（6000 字符）/ 工作区 `.windsurf/rules/*.md`（单文件 12000 字符）/ 企业系统级（`/etc/windsurf/rules/` 等只读部署）；发现范围沿父目录直到 git 根
+- **四种激活模式（frontmatter `trigger`）**：`always_on`（每条消息全量注入）/ `model_decision`（**只常驻 description，正文按需读取**）/ `glob`（命中文件才注入）/ `manual`（@提及时）——预算-灵活性谱系的教科书样本
 
 ---
 
@@ -192,6 +200,8 @@ Dockmaster 引擎 1.0.0 已闭环单任务编排（拆卡 → 后台 worker → 
 | 多 agent | 子代理不继承 | — | 多渠道共一份 | — | — | — | **shared blocks** | — | — |
 | 密钥防线 | 明文警示不存 | 明文不存 | 安全扫描+脱敏 | 遮蔽已知模式 | flush 白名单式追加 | — | — | **自动脱敏** | — |
 
+> 注：Cursor / Grok Build 实为「双面记忆」——聊天侧 Memories（自动生成规则，非文件）+ Agent SDK 逐轮 journal（`memory/journal.jsonl` 文件，无 recall 工具、由 instructions 指引读取）。上表 Cursor 列以聊天侧为准；Windsurf 因其「四激活模式 + 双层字符预算」极具参照价值，详见 §4.5。
+
 ---
 
 ## 6. 设计共识（跨产品反复出现的模式）
@@ -203,11 +213,11 @@ Dockmaster 引擎 1.0.0 已闭环单任务编排（拆卡 → 后台 worker → 
 5. **写入锚定在关键节点**：会话结束 / compaction 前 / 任务终态 flush（OpenClaw flush、Hermes 后台回顾、Codex 空闲生成）——没有一家靠「每轮全量重写」
 6. **整理是独立后台流程**：OpenClaw Dreaming（三阈值晋升 + 人工审阅）、CodeBuddy 夜间窗口、Hermes 便宜模型后台回顾、Grok `/dream`
 7. **人工审查与晋升通道**：DREAMS.md 审阅（OpenClaw）、memory→rule 晋升（Cursor）、Manage Memory 修改建议（WorkBuddy）——**机器提取、人批准、然后才升格为正式资产**
-8. **记忆 vs 规则边界清晰**：团队规范入规则文件（CLAUDE.md/rules），个人偏好与经验入记忆；记忆是软参考可被忽略，硬约束走 hook
+8. **记忆 vs 规则边界清晰**：团队规范入规则文件（CLAUDE.md/rules），个人偏好与经验入记忆；记忆是软参考可被忽略，硬约束走 hook。Windsurf 官方表述最直白：「要稳定复用的知识写成 Rule 或 AGENTS.md，不要依赖自动生成的 Memories——Rules 可版本控制、可共享、激活可控」
 9. **不记清单高度一致**：代码可推导的事实、临时进度、一次性需求、未确认猜测、密钥
 10. **冻结快照注入**（Hermes）：常驻记忆会话中途不更新，保 prompt cache
 11. **多 agent 共享靠受控单写**：Letta shared blocks、TencentDB 权限绑定（未核实）——共享面收敛写权限
-12. **情节记忆与对话日志天然同构**：Hermes/OpenClaw 都把「全部会话历史 + 全文检索」当作冷层事实源，策展层只是它的缓存
+12. **情节记忆与对话日志天然同构**：Hermes/OpenClaw 都把「全部会话历史 + 全文检索」当作冷层事实源，策展层只是它的缓存；Grok Agent SDK 更是把「逐轮 journal」做成默认 hook——与 DockMaster 的 events.jsonl 思路完全同构，说明本仓缺的只是策展与检索，不是存储
 
 ---
 
@@ -309,12 +319,15 @@ Dockmaster 引擎 1.0.0 已闭环单任务编排（拆卡 → 后台 worker → 
 - Letta（MemGPT）Stateful Agents：https://docs.letta.com/guides/agents/memory
 - Mem0 Memory Operations：https://docs.mem0.ai/core-concepts/memory-operations 、https://docs.mem0.ai/open-source/overview
 
+**A级（补抓：抓包通道超时，经本机浏览器走用户网络当日直接核实）**
+- TencentDB Agent Memory README（团队记忆枢纽全文）：https://github.com/TencentCloud/tencentdb-agent-memory
+- Windsurf Cascade Memories（官方中文文档）：https://docs.windsurf.com/zh/windsurf/cascade/memories
+- Grok Build Rules（Cursor 系并站文档，.mdc 四型激活）：https://docs.grok.com/build/agents-window/rules
+- Grok Agent SDK Memory 参考（逐轮 journal）：https://docs.grok.com/build/agents-window/agent-sdk/reference/memory.md
+
 **B级（多源交叉）**
 - Codex / Grok Build / Claude Code 对比：https://flaviocopes.com/ai-glossary/agent-memory（该文自注核对时间 2026-11）
-- Cursor Memories（并入 Rules）：https://docs.cursor.com/context/rules 及 supermemory.ai、localskills.sh、forum.cursor.com 多源交叉
-- Windsurf Memories：https://docs.windsurf.com/zh/windsurf/cascade/memories 及社区多源
+- Cursor「聊天自动生成 Memories」：https://docs.cursor.com/context/rules 及 supermemory.ai、localskills.sh、forum.cursor.com 多源交叉（官方无独立 Memories 页）
 - Hermes 外围描述：知乎 zhuanlan.zhihu.com/p/2030343735909816031、腾讯云社区 cloud.tencent.com/developer/article/2668217
 
-**D级（未直接核实，不作承重依据）**
-- TencentDB Agent Memory：https://github.com/TencentCloud/tencentdb-agent-memory（三次抓取超时，仅搜索摘要级信息）
-- WorkBuddy 官网：https://www.workbuddy.ai
+**复核记录**：初稿中的 D 级源已清零——「TencentDB Agent Memory（抓取超时）」经本机浏览器补抓后升级为 A 级并补全架构章节。WorkBuddy 官网（产品定位参考）：https://www.workbuddy.ai

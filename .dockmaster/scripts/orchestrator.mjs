@@ -103,6 +103,7 @@ import { statePath, stateRoot, draftsDir as stateDraftsDir, specsDir as stateSpe
 import { refreshStatusSnapshot, STATUS_FILENAME } from './orchestrator/status-snapshot.mjs';
 import { readMemoryIndex, promoteCandidate, discardCandidate, regenerateIndex, listCandidates } from './orchestrator/memory-store.mjs';
 import { runMemoryExtraction } from './orchestrator/memory-extract.mjs';
+import { searchMemory } from './orchestrator/memory-search.mjs';
 export { resetWeatherSnapshotCache } from './orchestrator/weather-hold.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -2441,6 +2442,24 @@ function cmdMemoryRebuildIndex(repoRoot) {
   const r = regenerateIndex(repoRoot);
   if (!r.ok) die(`rebuild-index 失败：${r.error}`, 5);
   log(`索引已从 entries/ 重建（${r.rows} 条${r.bad?.length ? `；跳过缺 description：${r.bad.join('、')}` : ''}）。`);
+}
+
+/** 跨任务检索（T-8 阶段四）：events/cards/research 三域全文子串。无命中 exit 1（脚本化消费友好）。 */
+function cmdMemorySearch(repoRoot, opts, queryArgs) {
+  const query = queryArgs.join(' ').trim();
+  if (!query) die('用法：memory search "<查询词>" [--limit N] [--scope all|events|cards|research]');
+  const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? Math.min(opts.limit, 100) : 20;
+  const scope = opts.scope ?? 'all';
+  const { hits, total } = searchMemory(repoRoot, query, { limit, scope });
+  if (!hits.length) {
+    log(`0 hits（无命中；scope=${scope}）`);
+    process.exitCode = 1;
+    return;
+  }
+  for (const h of hits) {
+    log(`${h.file}:${h.lineNo}${h.task ? `（${h.task}）` : ''}  ${h.text}`);
+  }
+  log(`${hits.length}${total > hits.length ? `/${total}` : ''} hits（scope=${scope}${hits.length < total ? '；--limit 截断' : ''}）`);
 }
 
 function cmdLogs(repoRoot, taskId) {
@@ -6302,6 +6321,8 @@ function usage() {
   memory status [--rebuild]               港务状态板（state/memory/STATUS.md，队列+事件账的可重建投影，不依赖 VTS 常驻）：跨会话 30 秒全局感；文件缺失现场生成；--rebuild 强制重建
   memory list                             列待批示的记忆候选（nightly 提取产物落 state/memory/candidates/）
   memory extract [--dry]                  手动跑偏好提取（扫事件账人工批示→候选；--dry 只报告不落盘；nightly 自动档每夜自跑，memory.extraction=false 关）
+  memory search "<查询词>" [--limit N] [--scope all|events|cards|research]
+                                          跨任务情节检索（事件账/队列卡/调研 brief 全文子串，无索引全扫；无命中 exit 1；不含 worktree NOTES.md——落位即清理）
   memory promote <id>                     批准候选：锚点核验（事件账可回查）+ 密钥扫描 → 写入 project/memory/entries/ 并机械重建索引（exit 2=锚点缺失 3=密钥 4=slug 冲突 5=超预算）
   memory discard <id>                     丢弃候选
   memory rebuild-index                    从 entries/ 机械重建 MEMORY.md 索引（人工手改会被覆写）
@@ -6405,6 +6426,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     else if (a === '--answers') opts.answers = argv[++i];
     else if (a === '--from-file') opts.fromFile = argv[++i];
     else if (a === '--min-citations') opts.minCitations = parseInt(argv[++i], 10);
+    else if (a === '--limit') opts.limit = parseInt(argv[++i], 10); // memory search：命中数上限（缺省 20，上限 100）
+    else if (a === '--scope') opts.scope = argv[++i]; // memory search：扫描域 all|events|cards|research
     else if (a === '--dim') (opts.dims ??= []).push(argv[++i]); // research multi：可重复，每维一项
     else if (a === '--model') opts.model = argv[++i];
     else if (a === '--range') opts.range = argv[++i]; // push-review：待审 git range（A..B / A...B）
@@ -6591,7 +6614,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       }
       if (sub === 'rebuild-index') return cmdMemoryRebuildIndex(repoRoot);
       if (sub === 'extract') return cmdMemoryExtract(repoRoot, opts);
-      die(`未知 memory 子命令 "${sub ?? ''}"（当前支持：status / list / promote / discard / rebuild-index / extract）`);
+      if (sub === 'search') return cmdMemorySearch(repoRoot, opts, args.slice(1));
+      die(`未知 memory 子命令 "${sub ?? ''}"（当前支持：status / list / promote / discard / rebuild-index / extract / search）`);
       return;
     }
     case 'notify-digest':

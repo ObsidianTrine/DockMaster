@@ -12,6 +12,13 @@
 | `run <task-id\|--next> [--backend mock] [--review-backend <name\|same>]` | 启动单任务闭环（--next 自动取最高优先级 pending；审查后端缺省自动异构互审） |
 | `drain [--max N] [--workers N] [--backend mock] [--review-backend …]` | 清空 pending 队列（--workers N 并发跑，按改动面分区互斥、按优先级挑卡；自动合并卡由合并列车在静默点批量整合，见 orch-loop.md『互斥与并行』） |
 | `status [task-id]` | 队列全貌 / 单任务事件时间线 |
+| `memory status [--rebuild]` | 港务状态板（state/memory/STATUS.md，队列+事件账的可重建投影，不依赖 VTS 常驻）：跨会话 30 秒全局感；文件缺失现场生成；--rebuild 强制重建 |
+| `memory list` | 列待批示的记忆候选（nightly 提取产物落 state/memory/candidates/） |
+| `memory extract [--dry]` | 手动跑偏好提取（扫事件账人工批示→候选；--dry 只报告不落盘；nightly 自动档每夜自跑，workflow.json memory.extraction=false 关） |
+| `memory promote <id>` | 批准记忆候选：锚点核验（事件账可回查）+ 密钥扫描 → 写入 project/memory/entries/ 并机械重建索引（exit 2=锚点缺失 3=密钥 4=slug 冲突 5=超预算） |
+| `memory discard <id>` | 丢弃记忆候选 |
+| `memory rebuild-index` | 从 entries/ 机械重建 MEMORY.md 索引（人工手改会被覆写） |
+| `memory search "<查询词>" [--limit N] [--scope all\|events\|cards\|research]` | 跨任务情节检索（事件账/队列卡/调研 brief 全文子串，无索引全扫；无命中 exit 1；不含 worktree NOTES.md——落位即清理） |
 | `resume <task-id> [--backend mock]` | 崩溃任务带恢复上下文续做 |
 | `abandon <task-id>` | 放弃任务（worktree 清理按 Rescue 手册人工做） |
 | `approve <task-id>` | 人工闸门：批准合并（调 feature-branch finish；rebase 冲突退出码 3、整合验证失败退出码 4——卡留在闸门并打印「人工解决 / retry 打回」两条出路；分支已被别的整合合入、只是分支 / worktree 没清的，补完清理并落 merged/） |

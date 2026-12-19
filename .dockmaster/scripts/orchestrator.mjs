@@ -634,7 +634,9 @@ export async function cmdRun(repoRoot, taskId, opts) {
   }
 
   const worktree = ensureWorktree(repoRoot, taskId);
-  installWorkspaceDeps(worktree, taskId, cfg.setupCmd);
+  // 异步等待：此刻持有任务锁，装依赖期间心跳靠事件循环续写（同步实现会冻结心跳，超 60s 即被
+  // 判为陈锁接管——见 deps.mjs 头注）
+  await installWorkspaceDeps(worktree, taskId, cfg.setupCmd);
   copySpecArtifacts(repoRoot, worktree, meta);
   appendEvent(qdir, 'worktree_ready', { path: worktree, branch: `feature/${taskId}` });
 
@@ -4462,6 +4464,7 @@ async function runResearchSession(repoRoot, { question, backendName, minCitation
         maxTurns: 25,
         onEvent: () => {}, // 无任务事件线；researcher 用量不记账（同 planner 家族）
         web: true,
+        readonly: true, // 「无 Bash 无写」必须显式传给后端：不认 web 的后端（zcode/dsh）靠它才落只读档，缺省即全权限（2026-12-19 审查）
         model,
         settingsFile,
       });
@@ -4534,6 +4537,7 @@ async function runArbitrationSession(repoRoot, { claims, snapshots, backendName,
         maxTurns: 20,
         onEvent: () => {},
         web: true,
+        readonly: true, // 同 researcher：只读保证显式传给后端，不靠后端对 web 的默认处理
         model,
         settingsFile,
       });
@@ -4869,7 +4873,7 @@ async function researchSelftest(repoRoot, opts) {
       'SELFTEST-DONE',
     ].join('\n'));
     if (opts.backend === 'claude-headless') writeWorkerSettings(settingsFile, {}, repoRoot);
-    const result = await backend.spawn({ role: 'researcher', promptFile, cwd: repoRoot, maxTurns: 6, onEvent: () => {}, web: true, model: opts.model || loadWorkflowConfig(repoRoot).research?.model || undefined, settingsFile });
+    const result = await backend.spawn({ role: 'researcher', promptFile, cwd: repoRoot, maxTurns: 6, onEvent: () => {}, web: true, readonly: true, model: opts.model || loadWorkflowConfig(repoRoot).research?.model || undefined, settingsFile });
     const out = String(result.output ?? '');
     log(`═══ 联网工具自检（后端 ${opts.backend}）═══`);
     const wf = /WEBFETCH:\s*(ok|fail)(.*)/i.exec(out);

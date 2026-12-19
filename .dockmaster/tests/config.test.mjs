@@ -64,3 +64,12 @@ test('BOM 容错', () => {
   const cfg = loadWorkflowConfig(repo);
   assert.equal(cfg.projectName, 'x');
 });
+
+test('autoApprove 缺省关：「超时即替人批准合并」只允许显式 opt-in（2026-12-19 审查）', () => {
+  // init new 生成的 workflow.json 不写这个键——此前缺省开，新宿主漏配即生效
+  const off = loadWorkflowConfig(tmpRepo({ '.dockmaster/workflow.json': '{"version":1}' }));
+  assert.equal(off.autoApprove.enabled, false);
+  assert.equal(off.autoApprove.timeoutMinutes, 3, '窗口与限次的缺省不变，只是不再默认启用');
+  const on = loadWorkflowConfig(tmpRepo({ '.dockmaster/workflow.json': '{"version":1,"autoApprove":{"enabled":true,"timeoutMinutes":5}}' }));
+  assert.deepEqual(on.autoApprove, { enabled: true, timeoutMinutes: 5, maxAutoRetry: 1, specBuild: { enabled: false } });
+});

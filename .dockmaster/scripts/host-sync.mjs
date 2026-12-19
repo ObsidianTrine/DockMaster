@@ -193,7 +193,7 @@ function applyDefaults(doc, defaults, file) {
  * @param doc 已解析的目标文档
  * @param descriptor {file, eventPath, defaults?, entries}
  */
-export function mergeHostDoc(doc, descriptor, targetLabel) {
+export function mergeHostDoc(doc, descriptor, targetLabel, { baseDir = null } = {}) {
   const label = targetLabel ?? descriptor.file
   const eventPath = descriptor.eventPath
   if (!Array.isArray(eventPath) || eventPath.length === 0) {
@@ -228,13 +228,53 @@ export function mergeHostDoc(doc, descriptor, targetLabel) {
       changed = true
     }
     for (const h of Array.isArray(entry.hooks) ? entry.hooks : []) {
-      const key = hookKey(h)
-      if (target.hooks.some((x) => hookKey(x) === key)) continue
-      target.hooks.push(JSON.parse(JSON.stringify(h)))
-      changed = true
+      const key = hookKey(h);
+      if (target.hooks.some((x) => hookKey(x) === key)) continue;
+      target.hooks.push(JSON.parse(JSON.stringify(h)));
+      changed = true;
     }
   }
-  return changed
+
+  // 回收引擎名下的失效条目（2026-12-19 审查）：引擎 hook 改名/搬家后，目标文件里会留下指向旧
+  // 脚本的命令——而「只增不删」的合并让它们永远清不掉，每次工具调用都先跑一条必败的 hook。
+  // 只动归引擎的 hook 条目，宿主自己的 hook 一个不碰：
+  //   - 组的 matcher 是描述文件声明的：组内不在该组期望集合里的引擎 hook 删掉；
+  //   - 组的 matcher 描述文件已不再声明：组里的引擎 hook 一律视为失效，摘干净后组若为空则整组移除。
+  // 「归引擎」的判据见 isEngineHook——只看脚本在不在引擎命名空间、在不在盘上，不记得任何
+  // 历史路径。baseDir 是项目级目标的仓库根，用来判脚本是否还在；不传则不做悬空判定。
+  const expectedByMatcher = new Map();
+  for (const entry of Array.isArray(descriptor.entries) ? descriptor.entries : []) {
+    const set = expectedByMatcher.get(matcherOf(entry)) ?? new Set();
+    for (const h of Array.isArray(entry.hooks) ? entry.hooks : []) set.add(hookKey(h));
+    expectedByMatcher.set(matcherOf(entry), set);
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    const group = list[i];
+    if (!group || typeof group !== 'object' || !Array.isArray(group.hooks)) continue;
+    const expected = expectedByMatcher.get(matcherOf(group)) ?? new Set();
+    const kept = group.hooks.filter((h) => !(isEngineHook(h, baseDir) && !expected.has(hookKey(h))));
+    if (kept.length === group.hooks.length) continue;
+    if (kept.length === 0) list.splice(i, 1); // 因回收而清空的引擎遗留组：没有存在意义
+    else group.hooks = kept;
+    changed = true;
+  }
+  return changed;
+}
+
+/** 引擎命名空间下的 hook 脚本（.dockmaster/hooks/<名字>.mjs）：命令指向它就归引擎。 */
+const ENGINE_HOOK_RE = /\.dockmaster[\\/]hooks[\\/][^\s'"]+\.mjs/;
+/** 引擎 hook 的调用形态：`node <路径>/hooks/<名字>.mjs`（引擎的 hook 命令全是这个形态）。 */
+const HOOK_INVOCATION_RE = /^node\s+(\S*[\\/]hooks[\\/][^\s'"]+\.mjs)\s*$/;
+
+/** hook 条目是否归引擎：指向引擎命名空间下的脚本，或者是引擎 hook 的调用形态而脚本已不存在
+ *  ——后者正是改名/搬家留下的遗骸（悬空条目每跑必败，回收它不丢任何有效行为）。 */
+function isEngineHook(h, baseDir) {
+  const command = String(h?.command ?? '').trim();
+  if (ENGINE_HOOK_RE.test(command)) return true;
+  const m = HOOK_INVOCATION_RE.exec(command);
+  if (!m || !baseDir) return false;
+  const script = m[1].replace(/\\/g, '/');
+  return !script.startsWith('/') && !fs.existsSync(path.join(baseDir, script));
 }
 
 /** 序列化：沿用目标文件既有的缩进风格（缺省 2 空格）+ 末尾换行。 */
@@ -394,7 +434,9 @@ export function syncTarget({ repoRoot, descriptor, mode, vars }) {
   }
   let changed
   try {
-    changed = mergeHostDoc(doc, spec, target)
+    // 项目级目标的相对路径以仓库根解析，可判脚本是否还在；机器级目标（绝对路径）的相对路径
+    // 要到宿主运行时才解析，不做悬空判定
+    changed = mergeHostDoc(doc, spec, target, { baseDir: path.isAbsolute(expandHome(descriptor.file)) ? null : repoRoot })
   } catch (e) {
     die(`${String(e.message)}\n  目标：${target}\n  处理办法：手工把该结构改成对象/数组后重跑；本脚本不会覆盖它。`)
   }

@@ -244,8 +244,7 @@ async function cmdNew(repoRoot, flags) {
   await cmdInit(repoRoot, newFlags);
 
   console.log('── 4/4 收尾 ──');
-  const lock = writeEngineLock(repoRoot, { dryRun });
-  if (lock) console.log(`${dryRun ? '· [dry-run] 将写' : '✓ 已写'}引擎锁（${Object.keys(lock.files).length} 个文件）`);
+  // 引擎锁已在上一步 cmdInit 里落位（只补缺、不重签，见 ensureEngineLock）
   console.log('');
   console.log('✓ 新项目接入完成。下一步：');
   console.log('  node .dockmaster/scripts/init.mjs doctor    # 自检（按提示补 testCmd / protectedPorts）');
@@ -347,6 +346,45 @@ function writeEngineLock(repoRoot, { dryRun = false } = {}) {
   const lock = computeEngineLock(repoRoot, manifest);
   if (!dryRun) writeLock(repoRoot, lock);
   return lock;
+}
+
+/**
+ * init / new 路径的引擎锁落位（2026-12-19 审查收口）：只在锁文件缺失时生成（首次落位，没有
+ * 基线可被洗白）；锁已在时只校验、不重签——重签是「人工确认引擎面改动」的动作，只属于显式的
+ * refresh-lock（见 cmdRefreshLock 的注释：刻意不做成 init 的副作用）。此前这三条路径都顺手
+ * writeEngineLock，任何一次 init 都会把引擎面漂移洗成新基线，doctor 的漂移判红形同虚设。
+ * 返回 { status: 'none' | 'written' | 'ok' | 'drift', lock?, detail? }。
+ */
+function ensureEngineLock(repoRoot, { dryRun = false } = {}) {
+  const manifestPath = path.join(repoRoot, '.dockmaster', 'engine-manifest.json');
+  if (!fs.existsSync(manifestPath)) return { status: 'none' };
+  let manifest;
+  try {
+    manifest = readJson(manifestPath);
+  } catch {
+    return { status: 'none' };
+  }
+  if (readLock(repoRoot)) {
+    const v = verifyLock(repoRoot, manifest);
+    return v.ok
+      ? { status: 'ok', lock: v.lock }
+      : { status: 'drift', detail: `missing=${v.missing.length} changed=${v.changed.length} extra=${v.extra.length}` };
+  }
+  const lock = computeEngineLock(repoRoot, manifest);
+  if (!dryRun) writeLock(repoRoot, lock);
+  return { status: 'written', lock };
+}
+
+function reportEngineLock(result, dryRun) {
+  if (result.status === 'none') return;
+  const n = Object.keys(result.lock?.files ?? {}).length;
+  if (result.status === 'written') {
+    console.log(`${dryRun ? '· [dry-run] 将写' : '✓ 已生成'}引擎锁（此前缺失；${n} 个文件）`);
+  } else if (result.status === 'ok') {
+    console.log(`✓ 引擎锁与引擎文件一致（${n} 个文件；未重签——重签只属于 refresh-lock）`);
+  } else {
+    console.warn(`⚠ 引擎锁漂移（${result.detail}）：未重签——确认引擎面 diff 无误后跑 node .dockmaster/scripts/init.mjs refresh-lock；doctor 会把漂移判红`);
+  }
 }
 
 /**
@@ -487,8 +525,8 @@ function cmdInit(repoRoot, flags) {
         format: a.merged.format,
       }, { dryRun });
     }
-    const lock = writeEngineLock(repoRoot, { dryRun });
-    if (lock) console.log(`${dryRun ? '· [dry-run] 将写' : '✓ 已写'}引擎锁：.dockmaster/engine.lock.json（${Object.keys(lock.files).length} 个文件）`);
+    const lock = ensureEngineLock(repoRoot, { dryRun });
+    reportEngineLock(lock, dryRun);
     printHandoff();
     return;
   }
@@ -519,7 +557,7 @@ function cmdInit(repoRoot, flags) {
         format: analyze(repoRoot).merged.format,
       }, { dryRun });
     }
-    writeEngineLock(repoRoot, { dryRun });
+    reportEngineLock(ensureEngineLock(repoRoot, { dryRun }), dryRun);
     printHandoff();
   });
 }
@@ -831,8 +869,21 @@ function cmdUpgrade(repoRoot, flags) {
   const m = migrateConfig(repoRoot, { dryRun });
   if (m.ok && m.added.length) console.log(`${dryRun ? '· [dry-run] 将补齐' : '✓ 已补齐'}配置键：${m.added.join(', ')}`);
   if (!dryRun) registerHooks(repoRoot);
-  const lock = writeEngineLock(repoRoot, { dryRun });
-  if (lock) console.log(`${dryRun ? '· [dry-run] 将写' : '✓ 已写'}引擎锁（${Object.keys(lock.files).length} 个文件）`);
+  // 引擎换完后的锁：基线取自引擎源，而不是对「刚拷进来的文件」现算——现算等于把拷贝结果
+  // 无论对错都盖成新基线（2026-12-19 审查）。源自身的锁必须先与源的引擎文件一致，否则
+  // 源处于「改过未重签」状态，不能当基线用。源没有锁（更早的引擎）时才对目标现算。
+  const srcRoot = path.dirname(srcAgents);
+  const srcLock = readLock(srcRoot);
+  if (srcLock) {
+    const sv = verifyLock(srcRoot, srcManifest);
+    if (!sv.ok) {
+      die(`引擎源自身的锁与引擎文件不一致（missing=${sv.missing.length} changed=${sv.changed.length} extra=${sv.extra.length}），拒绝以它为基线升级。先在引擎源里确认 diff 并重签（node .dockmaster/scripts/init.mjs refresh-lock），或换一个干净的引擎源。`);
+    }
+    if (!dryRun) writeLock(repoRoot, srcLock);
+    console.log(`${dryRun ? '· [dry-run] 将写' : '✓ 已写'}引擎锁（基线取自引擎源；${Object.keys(srcLock.files ?? {}).length} 个文件）`);
+  } else {
+    reportEngineLock(ensureEngineLock(repoRoot, { dryRun }), dryRun);
+  }
   console.log('下一步：node .dockmaster/scripts/init.mjs doctor');
 }
 

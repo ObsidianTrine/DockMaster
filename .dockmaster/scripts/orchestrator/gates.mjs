@@ -15,6 +15,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isNpmFamily } from '../workflow-config.mjs';
+import { isPathUnder } from '../policy.mjs';
 import { pathUnderRoots } from './layout.mjs';
 import { killTree } from './kill-tree.mjs';
 
@@ -338,9 +339,10 @@ export function gateScopePurity(cwd, filesHint, baseBranch = 'develop', opts = {
 
 /**
  * cli_entry：diff 触及 workflow.json corePaths 的任一路径 → 人工闸门标红。
- * 返回被触及的核心路径列表（空数组 = 未触及）；corePaths 缺省空 = 永不标红。
+ * 返回被触及的核心路径条目列表（空数组 = 未触及）；corePaths 缺省空 = 永不标红。
+ * 按路径段前缀判（与 classifyChange / hitsCoreOrRelease 同口径）：目录条目罩住其下全部文件。
  */
 export function gateCliEntry(cwd, baseBranch = 'develop', corePaths = []) {
   const changed = changedFiles(cwd, baseBranch);
-  return (corePaths ?? []).filter((p) => changed.includes(p));
+  return (corePaths ?? []).filter((p) => changed.some((f) => isPathUnder(f, p)));
 }

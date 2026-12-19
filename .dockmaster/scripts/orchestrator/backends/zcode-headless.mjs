@@ -20,6 +20,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { billableTokens } from '../budget.mjs';
+import { workerEnv } from './spawn-support.mjs';
 
 /** zcode headless prompt 的 argv 长度上限（字符数）：Windows 命令行 ~32KB 防线，
  *  escalation 升档判定与 buildZcodeArgs 校验共用同一口径。 */
@@ -155,7 +156,7 @@ export const zcodeHeadlessBackend = {
         cwd,
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, ORCH_POLICY_ENFORCE: '1', ...(envPatch && Object.keys(envPatch).length ? envPatch : {}) },
+        env: workerEnv({ ORCH_POLICY_ENFORCE: '1', ...(envPatch && Object.keys(envPatch).length ? envPatch : {}) }),
       });
       // role 区分 worker/reviewer：resolveBackendName 只认 worker 侧（防异构互审后 retry 静默换船）
       onEvent({ type: 'worker_spawned', role: readonly ? 'reviewer' : 'worker', backend: 'zcode-headless', pid: child.pid });

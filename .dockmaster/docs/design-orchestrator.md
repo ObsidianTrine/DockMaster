@@ -416,12 +416,25 @@ worker 报告 done
 │                                    （含 `- <分支>`）、非内置的 -s/--strategy（会执行 git-merge-<名字>）——
 │                                    缩写 / 引号 / 环境变量前缀 / --opt=value 等变形同样识别）；
 │                                    git-stdin-args：git 经 xargs 调用的形态一律拒；
-│                                    git-exec-path：--exec-path / GIT_EXEC_PATH 指定别处 git 可执行目录的拒
+│                                    git-exec-path：--exec-path / GIT_EXEC_PATH 指定别处 git 可执行目录的拒；
+│                                    git-obfuscated：git 本体不是字面量 git（绝对路径 / 带引号 / git.exe）的拒；
+│                                    git-wrapped：git 经 command / sudo / find -exec / then … 间接调用的拒；
+│                                    git-inline-config：带 -c / --config-env 临时配置的拒（可改写别名 / 编辑器 / 分页器）；
+│                                    git-unknown-subcommand：别名与自定义子命令的拒（`git config alias.p push` 后的 `git p`）；
+│                                    git-config-write：git config 写入的拒（可植入别名、把 core.hooksPath 指向自己写的 hook）；
+│                                    engine-control：worker 会话直接调用 orchestrator / feature-branch start·finish·queue·
+│                                    train·backport / init 接入类子命令（init·new·upgrade·migrate）/
+│                                    host-sync --install-machine 的拒——状态机与合并闸门不归 worker 自己执笔
+│                                    （doctor / refresh-lock / 项目级 host-sync 放行：只写本检出、进 diff 受审）；
+│                                    interpreter-script-*：解释器执行的脚本必须已提交进 HEAD 且未被再改动
+│                                    （基线是 HEAD 不是 index——worker 白名单含 git add）
 ├─ evaluateBranchEdit(...)           分支保护：受保护分支直改拒绝（.md 在合并目标分支放行）；
 │                                    worktree 内编辑与仓库外文件放行（路径归一化比对）
 ├─ classifyChange(files) → L0–L3    改动分级（自动合并的裁决原语）：
 │                                    L3 发布流水线（releasePaths 配置的前缀）→ 永人工
 │                                    L2 核心路径（corePaths 配置的前缀）+ 未识别文件（保守归高）
+│                                    L2 守护器自身与指令面：.dockmaster 的 scripts/hooks/tests/hosts/workflows/
+│                                    conventions/project/gate/project/memory、锁与清单文件、AGENTS.md
 │                                    L1 普通源码（layout.codeRoots 下的代码）；
 │                                    L0 纯文档/测试（全命中白名单才可 L0）
 └─ audit(event) → .dockmaster/state/audit/policy.jsonl*   拦截与放行都留痕（append-only，

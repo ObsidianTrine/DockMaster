@@ -1032,18 +1032,22 @@ function resolveAutoResume(raw) {
 
 /**
  * 分层审核超时委托配置（D6.5，2026-11-10）：{ enabled: boolean, timeoutMinutes: 正整数,
- * maxAutoRetry: 非负整数, specBuild: { enabled: boolean } }，缺省 true / 3 / 1 /
- * { enabled: false }——L2/L3 卡落 awaiting-human 后人工缺省有 3 分钟拍板窗口，超时由
- * autoapprove sweep 按最后一条 review_verdict 的推荐执行（merge / 限次 retry）。
+ * maxAutoRetry: 非负整数, specBuild: { enabled: boolean } }，缺省 false / 3 / 1 /
+ * { enabled: false }。enabled=true 时：L2/L3 卡落 awaiting-human 后人工有 timeoutMinutes
+ * 分钟拍板窗口，超时由 autoapprove sweep 按最后一条 review_verdict 的推荐执行（merge /
+ * 限次 retry）。
+ * enabled **缺省关**（2026-12-19 审查收口，此前缺省开）：「超时即替人批准合并」是危险自动化，
+ * 只能显式 opt-in——与 researchAutoDim/snapshotMirror「危险自动化缺省关」同口径。此前
+ * `init new` 生成的 workflow.json 不写这个键，新宿主漏配即生效：L2 卡（hooks、policy.mjs、
+ * workflow.json 的改动）落闸门 3 分钟无人处置就自动合并。
  * fail-closed 底线：没有审查结论的卡超时也绝不动作；blockers>0 只自动返工且每卡最多
- * maxAutoRetry 次，超限留人。enabled 显式 false = 整个功能关闭（行为与历史一致）。
+ * maxAutoRetry 次，超限留人。
  * specBuild.enabled（2026-11-11 巡航修复）：spec 审查 approve_to_build 超时自动拆卡
- * **缺省关**——拆卡进真实施工，「拆卡人工拍板」闸门只允许显式 opt-in 委托（与
- * researchAutoDim/snapshotMirror「危险自动化缺省关」同口径）；卡级自动合并（enabled
- * 缺省 true）语义不变。非法值回落缺省并 console.warn（与 resolveAutoResume 同风格）。
+ * **缺省关**——拆卡进真实施工，「拆卡人工拍板」闸门只允许显式 opt-in 委托。非法值回落
+ * 缺省并 console.warn（与 resolveAutoResume 同风格）。
  */
 function resolveAutoApprove(raw) {
-  const DEFAULTS = { enabled: true, timeoutMinutes: 3, maxAutoRetry: 1, specBuild: { enabled: false } };
+  const DEFAULTS = { enabled: false, timeoutMinutes: 3, maxAutoRetry: 1, specBuild: { enabled: false } };
   const warn = (detail) =>
     console.warn(`[workflow-config] autoApprove 配置非法，已回落缺省：${detail}（.dockmaster/workflow.json 的 autoApprove 键：{ enabled?: boolean, timeoutMinutes?: 正整数, maxAutoRetry?: 非负整数, specBuild?: { enabled?: boolean } }）`);
   if (raw === undefined || raw === null) return DEFAULTS;

@@ -42,6 +42,62 @@ test('重复合并无副作用（幂等）', () => {
   assert.equal(doc.hooks.PreToolUse[0].hooks.length, 1);
 });
 
+test('回收：引擎名下的失效 hook 条目被移除，宿主自己的 hook 不碰（2026-12-19 审查）', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hostsync-reclaim-'));
+  try {
+    // 引擎当前的 hook 脚本在位；改名/搬家前的旧路径下脚本已不存在（遗骸）
+    for (const f of ['.dockmaster/hooks/guard-base.mjs', '.dockmaster/hooks/policy-audit.mjs', '.dockmaster/hooks/other.mjs', 'tools/hooks/mine.mjs']) {
+      fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true });
+      fs.writeFileSync(path.join(repo, f), '');
+    }
+    const doc = {
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Edit|Write', hooks: [
+            { type: 'command', command: 'node old-place/hooks/guard-base.mjs' }, // 悬空遗骸
+            { type: 'command', command: 'node .dockmaster/hooks/guard-base.mjs' },
+            { type: 'command', command: 'node .dockmaster/hooks/other.mjs' }, // 引擎命名空间里但不在期望集合
+            { type: 'command', command: 'node tools/hooks/mine.mjs' }, // 宿主自己的，脚本在位
+            { type: 'command', command: 'node tools/my-guard.sh' },
+          ] },
+          { matcher: 'Bash', hooks: [{ type: 'command', command: 'node old-place/hooks/policy-audit.mjs' }, { type: 'command', command: 'node .dockmaster/hooks/policy-audit.mjs' }] },
+          { matcher: 'Legacy', hooks: [{ type: 'command', command: 'node .dockmaster/hooks/removed.mjs' }] },
+          { matcher: 'UserOnly', hooks: [{ type: 'command', command: 'node tools/hooks/mine.mjs' }, { type: 'command', command: 'sh tools/x.sh' }] },
+          { matcher: 'Mixed', hooks: [{ type: 'command', command: 'node .dockmaster/hooks/old.mjs' }, { type: 'command', command: 'node user.sh' }] },
+          { matcher: 'Empty', hooks: [] },
+        ],
+      },
+    };
+    const desc = {
+      file: 'f',
+      eventPath: ['hooks', 'PreToolUse'],
+      entries: [
+        { matcher: 'Edit|Write', hooks: [{ type: 'command', command: 'node .dockmaster/hooks/guard-base.mjs' }] },
+        { matcher: 'Bash', hooks: [{ type: 'command', command: 'node .dockmaster/hooks/policy-audit.mjs' }] },
+      ],
+    };
+    assert.equal(mergeHostDoc(doc, desc, 'f', { baseDir: repo }), true, '有回收即算改动');
+    const group = (m) => doc.hooks.PreToolUse.find((e) => e.matcher === m);
+    const cmds = (m) => (group(m)?.hooks ?? []).map((h) => h.command);
+    assert.deepEqual(cmds('Edit|Write'), ['node .dockmaster/hooks/guard-base.mjs', 'node tools/hooks/mine.mjs', 'node tools/my-guard.sh'], '声明组：悬空遗骸与不在期望集合的引擎 hook 摘掉，宿主自己的留着');
+    assert.deepEqual(cmds('Bash'), ['node .dockmaster/hooks/policy-audit.mjs']);
+    assert.equal(group('Legacy'), undefined, '描述文件不再声明、组里只剩引擎 hook：整组移除');
+    assert.deepEqual(cmds('UserOnly'), ['node tools/hooks/mine.mjs', 'sh tools/x.sh'], '未声明的组里宿主自己的 hook 原样保留');
+    assert.deepEqual(cmds('Mixed'), ['node user.sh'], '未声明的组：只摘引擎 hook');
+    assert.deepEqual(group('Empty'), { matcher: 'Empty', hooks: [] }, '原本就空的组不动');
+    assert.equal(mergeHostDoc(doc, desc, 'f', { baseDir: repo }), false, '回收后重跑幂等');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('悬空判定只对项目级目标生效：不给 baseDir 就只认引擎命名空间（机器级目标的相对路径运行时才解析）', () => {
+  const doc = { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node old-place/hooks/policy-audit.mjs' }, { type: 'command', command: 'node .dockmaster/hooks/policy-audit.mjs' }] }] } };
+  const desc = { file: 'f', eventPath: ['hooks', 'PreToolUse'], entries: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node .dockmaster/hooks/policy-audit.mjs' }] }] };
+  assert.equal(mergeHostDoc(doc, desc, 'f'), false, '没有 baseDir：无法判定脚本是否还在，不动');
+  assert.equal(doc.hooks.PreToolUse[0].hooks.length, 2);
+});
+
 test('目标结构不是对象/数组时拒绝覆盖', () => {
   assert.throws(() => mergeHostDoc({ hooks: [] }, { file: 'f', eventPath: ['hooks', 'PreToolUse'], entries: [] }, 'f'));
   assert.throws(() => mergeHostDoc({ hooks: { PreToolUse: {} } }, { file: 'f', eventPath: ['hooks', 'PreToolUse'], entries: [] }, 'f'));

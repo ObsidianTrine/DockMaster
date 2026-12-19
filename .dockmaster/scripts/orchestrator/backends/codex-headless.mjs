@@ -20,6 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { billableTokens } from '../budget.mjs';
 import { quoteArgsForShell, shellCommandline } from '../spawn-shell.mjs';
+import { workerEnv, writePrompt } from './spawn-support.mjs';
 
 /**
  * 组装 codex exec 参数（纯函数，供单测断言）。prompt 用 '-' 占位（stdin 读入）。
@@ -55,7 +56,8 @@ export function codexSpawnInvocation(platform, cmd, args, { cwd, envPatch }) {
     stdio: ['pipe', 'pipe', 'pipe'],
     ...(useShell ? { shell: true } : {}),
   };
-  if (envPatch && Object.keys(envPatch).length) options.env = { ...process.env, ...envPatch };
+  // 环境始终显式给出（不靠继承）：worker 不该看到的编排器控制面变量在这里剔掉
+  options.env = workerEnv(envPatch);
   // win32 整串化消 DEP0190（与 claudeSpawnInvocation 同款）；unix 原样数组
   const [c, spawnArgs] = shellCommandline(cmd, quoteArgsForShell(args, useShell), useShell);
   return { cmd: c, args: spawnArgs, options };
@@ -194,8 +196,12 @@ export const codexHeadlessBackend = {
         resolve({ exitCode: code ?? 1, output, stderrTail, usage: { tokensIn, tokensOut }, pid: child.pid });
       });
 
-      child.stdin.write(prompt);
-      child.stdin.end();
+      writePrompt(child, prompt, (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
     });
   },
 };

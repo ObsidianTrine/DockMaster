@@ -74,7 +74,7 @@
 | `autopilot.autoSubmitTypes` | string[] | 缺省 ["docs"]（未生效——enabled=false） | 自动提交白名单卡型（deps/feature/核心·发布路径永不自动） |
 | `autopilot.autoDrainPerCycle` | number | 0（缺省） | 每周期自动 drain 数 |
 | `autopilot.maxProposalsPerCycle` | number | 3（缺省） | 每周期提案上限（防连环烧钱） |
-| `autoApprove.{enabled,timeoutMinutes,maxAutoRetry}` | — | false（显式关）/ 3（缺省）/ 1（缺省） | 分层审核超时委托：本仓关闭（保守起步，L2/L3 全等人工拍板；缺省是开，关须显式写 false） |
+| `autoApprove.{enabled,timeoutMinutes,maxAutoRetry}` | — | false（缺省）/ 3（缺省）/ 1（缺省） | 分层审核超时委托：**缺省关**，启用须显式写 `enabled: true`（危险自动化只 opt-in；本仓关闭，L2/L3 全等人工拍板） |
 | `autoApprove.specBuild.enabled` | bool | 未配置（缺省关） | spec 审查超时自动拆卡（拆卡人工闸的 opt-in 委托） |
 | `upstream.specAutoBuild.enabled` / `upstream.autoPipeline.enabled` | bool | 未配置（缺省关） | 上游管线自动段（spec 自动 build / 调研→spec 流水线）；本仓未启用 |
 | `autoResume.enabled` | bool | true | 崩溃任务自动带恢复上下文续做 |

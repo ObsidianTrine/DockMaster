@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process';
 
 import { makePort, gitIn, gitOk, runFb, startAndCommit, commitOnBase, cleanupPort, portLines, portFlag, submitCard, readEventsOf } from './helpers/port.mjs';
 import { moveCard } from '../scripts/orchestrator/queue.mjs';
-import { appendEvent } from '../scripts/orchestrator/events.mjs';
+import { appendEvent, logDir } from '../scripts/orchestrator/events.mjs';
 import { leaveTrainResultToHuman, trainBudgetMs } from '../scripts/orchestrator/merge-train.mjs';
 import { INTEGRATE_CAS_ATTEMPTS, integrateWorstCaseMs, verifyCmdTimeoutMs } from '../scripts/orchestrator/integration.mjs';
 
@@ -124,6 +124,8 @@ test('合并列车免验证落钩：门禁结论仍有效的新鲜卡不重跑�
   try {
     startAndCommit(port, 'aa-fresh', 'a.txt');
     const freshHead = gitIn(path.join(port, '.dockmaster', 'worktrees', 'aa-fresh'), ['rev-parse', 'HEAD']);
+    // 编排器跑完门禁先落账，再把同一份 head 经 --gate 交给列车：免验证只认账上的记录（2026-12-19 审查后）
+    appendEvent(logDir(port, 'aa-fresh'), 'gate_result', { gate: 'npm_test', result: 'pass', head: freshHead });
     const f1 = resultFile(port, 'r1.json');
     const r1 = runFb(port, ['train', '--result', f1, '--fast-path-only', '--gate', `aa-fresh=${freshHead}`, 'aa-fresh']);
     assert.equal(r1.status, 0, r1.out);
@@ -132,6 +134,7 @@ test('合并列车免验证落钩：门禁结论仍有效的新鲜卡不重跑�
 
     startAndCommit(port, 'bb-stale', 'b.txt');
     const staleHead = gitIn(path.join(port, '.dockmaster', 'worktrees', 'bb-stale'), ['rev-parse', 'HEAD']);
+    appendEvent(logDir(port, 'bb-stale'), 'gate_result', { gate: 'npm_test', result: 'pass', head: staleHead });
     commitOnBase(port, 'up.txt', 'upstream\n');
     const f2 = resultFile(port, 'r2.json');
     const r2 = runFb(port, ['train', '--result', f2, '--fast-path-only', '--gate', `bb-stale=${staleHead}`, 'bb-stale']);

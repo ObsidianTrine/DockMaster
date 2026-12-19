@@ -342,6 +342,42 @@ test('interpreterScriptVerdict：已跟踪脚本放行、未跟踪脚本拦截�
   assert.equal(v.rule, 'interpreter-script-untracked');
 });
 
+test('interpreterScriptVerdict：基线是 HEAD 不是 index——只 git add 未 commit 照样拦，已提交后又改动也拦（P0 回归）', () => {
+  // 2026-12-19 审查 P0：此前查的是 ls-files（暂存区）。worker 白名单含 git add 与 node，
+  // Write(x.mjs) → git add → node x.mjs 三步即可执行一个从未被提交、不进任何 diff 的脚本。
+  const repo = gitRepo({ 'scripts/ok.mjs': 'console.log(1)\n' });
+  const g = (...args) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+  fs.mkdirSync(path.join(repo, 'scratch'), { recursive: true });
+
+  fs.writeFileSync(path.join(repo, 'scratch', 'staged.mjs'), 'console.log("staged")\n');
+  g('add', 'scratch/staged.mjs');
+  const staged = interpreterScriptVerdict('node scratch/staged.mjs', repo, CFG);
+  assert.equal(staged?.allowed, false, '仅暂存未提交：index 里有它，HEAD 里没有——必须拦');
+  assert.equal(staged.rule, 'interpreter-script-untracked');
+
+  g('commit', '-q', '-m', 'add staged.mjs');
+  assert.equal(interpreterScriptVerdict('node scratch/staged.mjs', repo, CFG), null, '提交后放行');
+
+  fs.appendFileSync(path.join(repo, 'scratch', 'staged.mjs'), 'console.log("patched after commit")\n');
+  const dirty = interpreterScriptVerdict('node scratch/staged.mjs', repo, CFG);
+  assert.equal(dirty?.allowed, false, '已提交后又改动：跑的不是受审查的那份——必须拦');
+  assert.equal(dirty.rule, 'interpreter-script-dirty');
+
+  // 仓库外 / 另一个仓库里的脚本：会话仓库的 HEAD 管不到
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'policy-outside-'));
+  try {
+    fs.writeFileSync(path.join(outside, 'x.mjs'), 'console.log(1)\n');
+    const v = interpreterScriptVerdict(`node ${path.join(outside, 'x.mjs')}`, repo, CFG);
+    assert.equal(v?.allowed, false);
+    assert.equal(v.rule, 'interpreter-script-outside');
+    const nested = gitRepo({ 'y.mjs': 'console.log(1)\n' });
+    const v2 = interpreterScriptVerdict(`node ${path.join(nested, 'y.mjs')}`, repo, CFG);
+    assert.equal(v2?.rule, 'interpreter-script-outside', '嵌套的另一个仓库同样算仓库外');
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test('interpreterScriptVerdict：裸解释器（REPL）拦截、版本查询与 -m 模块放行', () => {
   const repo = gitRepo({ 'a.txt': 'x' });
   const repl = interpreterScriptVerdict('node', repo, CFG);
@@ -395,6 +431,117 @@ test('isPublishCommand：任意裸词位出现 publish', () => {
   assert.equal(isPublishCommand('npm test'), false);
 });
 
+// ---------------------------------------------------------------------------
+// git 形态收口（2026-12-19 审查：以下形态此前都被判成「非 git 命令」或未加限制而放行）
+// ---------------------------------------------------------------------------
+
+test('git 形态：非字面量 git / 包装调用 / -c 临时配置 / 别名 / config 写入一律拦，带引号的子命令按本名论处', () => {
+  const deny = (cmd, rule) => {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, rule, cmd);
+  };
+  deny('/usr/bin/git push origin main', 'git-obfuscated');
+  deny('"git" push origin main', 'git-obfuscated');
+  deny('git.exe push origin main', 'git-obfuscated');
+  deny('command git push origin main', 'git-wrapped');
+  deny('sudo git push origin main', 'git-wrapped');
+  deny('nohup git push origin main', 'git-wrapped');
+  deny('find . -name x -exec git push origin main {} \\;', 'git-wrapped');
+  deny('then git push origin main', 'git-wrapped');
+  deny('! git push origin main', 'git-wrapped');
+  deny('git -c alias.x="!git push origin main" x', 'git-inline-config');
+  deny('git -c core.pager=evil --paginate log', 'git-inline-config');
+  deny('git p origin main', 'git-unknown-subcommand'); // git config alias.p push 之后的 p 就是 push
+  deny('git config alias.p push', 'git-config-write');
+  deny('git config --add alias.p push', 'git-config-write');
+  deny('git config core.hooksPath /tmp/evil-hooks', 'git-config-write');
+  deny('git config --unset user.email', 'git-config-write');
+  deny('git "push" origin main', 'publish'); // 此前 "push" 与 push 不等，按非发布命令放行
+
+  // 正常形态不受误伤
+  for (const cmd of [
+    'git add -A',
+    'git commit -m "fix: git usage in docs"',
+    'git status',
+    'git diff',
+    'git log --oneline',
+    'git rebase develop',
+    'git checkout -- file.ts',
+    'git stash',
+    'git config user.name',
+    'git config --get remote.origin.url',
+    'git config --list',
+    'git -C /repo status',
+    'command -v git', // 只是查 git 在不在，不执行它
+    'echo "sudo git push origin main"', // 引号里的是数据
+  ]) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+});
+
+test('gitCommandTokens：新增的两个标记位；既有返回形状不变', () => {
+  assert.equal(gitCommandTokens('/usr/bin/git push').obfuscated, true);
+  assert.equal(gitCommandTokens('command git push').wrapped, true);
+  assert.equal(gitCommandTokens('git -c a=b push').inlineConfig, true);
+  assert.equal(gitCommandTokens('git "push" origin main').sub, 'push');
+  assert.deepEqual(Object.keys(gitCommandTokens('git -C /r rebase develop')).sort(), ['args', 'foreignExec', 'sub', 'viaXargs']);
+});
+
+// ---------------------------------------------------------------------------
+// 引擎控制面：队列状态机与合并闸门不归 worker 自己执笔
+// ---------------------------------------------------------------------------
+
+test('引擎控制面：worker 会话不得直接调用 orchestrator / finish / init 接入类子命令 / 机器级宿主安装', () => {
+  const denied = [
+    'node .dockmaster/scripts/orchestrator.mjs approve t-1',
+    'node .dockmaster/scripts/orchestrator.mjs retry t-1 --note x',
+    'node .dockmaster/scripts/orchestrator.mjs reject t-1 --reason x',
+    'node .dockmaster/scripts/orchestrator.mjs run t-1',
+    'node .dockmaster/scripts/orchestrator.mjs status', // 只读子命令也不开口子：整条命令族统一拒
+    'cd /repo && node .dockmaster/scripts/orchestrator.mjs approve t-1',
+    'node --max-old-space-size 512 /abs/repo/.dockmaster/scripts/orchestrator.mjs drain', // 带值 flag 不许把取值当脚本名
+    'node .dockmaster\\scripts\\orchestrator.mjs approve t-1',
+    '/abs/repo/.dockmaster/scripts/orchestrator.mjs approve t-1', // 直接执行
+    'node .dockmaster/scripts/feature-branch.mjs finish t-1 --skip-test',
+    'ORCHESTRATOR_GATE_HEAD=deadbeef node .dockmaster/scripts/feature-branch.mjs finish t-1 --skip-test',
+    'node .dockmaster/scripts/feature-branch.mjs start t-2',
+    'node .dockmaster/scripts/feature-branch.mjs queue --limit 5',
+    'node .dockmaster/scripts/feature-branch.mjs train --result /tmp/r.json t-1',
+    'node .dockmaster/scripts/feature-branch.mjs backport t-1',
+    'node .dockmaster/scripts/init.mjs',
+    'node .dockmaster/scripts/init.mjs --dry-run',
+    'node .dockmaster/scripts/init.mjs new --defaults',
+    'node .dockmaster/scripts/init.mjs upgrade --from /x',
+    'node .dockmaster/scripts/init.mjs migrate',
+    'node .dockmaster/scripts/host-sync.mjs --install-machine',
+    'node .dockmaster/scripts/approval-listener.mjs',
+    'bash -c "node .dockmaster/scripts/orchestrator.mjs approve t-1"',
+  ];
+  for (const cmd of denied) {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, 'engine-control', cmd);
+  }
+  // 引擎的验证类脚本、只读入口，以及 worker 在本分支完成本职工作所需的落位动作
+  for (const cmd of [
+    'node .dockmaster/scripts/feature-branch.mjs list',
+    'node .dockmaster/scripts/init.mjs doctor',
+    'node .dockmaster/scripts/init.mjs profile --json',
+    'node .dockmaster/scripts/init.mjs refresh-lock', // 改了引擎文件要在本分支重签锁才过得了门禁；重签结果进 diff 受 L2 审查
+    'node .dockmaster/scripts/host-sync.mjs', // 项目级同步只写本检出（AGENTS.md 第 6 条的流程）
+    'node .dockmaster/scripts/host-sync.mjs --check',
+    'node .dockmaster/scripts/run-tests.mjs',
+    'node .dockmaster/scripts/portability-lint.mjs',
+    'node .dockmaster/scripts/skill-doctor.mjs',
+    'node .dockmaster/project/gate/test-gate.mjs',
+  ]) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+  // 引擎脚本路径出现在别的脚本参数位：不猜哪个词是脚本，保守按控制面拦（落安全侧）
+  assert.equal(evaluateCommand('node scripts/build.js --engine .dockmaster/scripts/orchestrator.mjs').rule, 'engine-control');
+});
+
 test('nestedCommandPayloads / shellWrapperPayload 提取载荷（保守超集：剥壳整串 + 内层载荷都返回）', () => {
   // nestedCommandPayloads 是保守超集：段首 '(' / 尾 ')' 的整串剥壳形态与内层载荷都返回，
   // 交回 evaluateSegments 递归评估（任一命中即拦）。
@@ -428,9 +575,39 @@ test('classifyChange：release=L3 / core 与守护器自身=L2 / 代码=L1 / 文
   assert.equal(classifyChange(['.dockmaster/workflow.json'], cfg).level, 'L2');
 });
 
-test('hitsCoreOrRelease：core 精确相等 / release 前缀', () => {
-  const cfg = { corePaths: ['a/b.ts'], releasePaths: ['rel/'] };
-  assert.deepEqual(hitsCoreOrRelease(['a/b.ts', 'rel/x', 'other'], cfg), ['a/b.ts', 'rel/x']);
+test('classifyChange：指令面与守卫另一半是 L2——此前按 .md / testRoots 落 L0（自动合并档）', () => {
+  const cfg = {
+    corePaths: ['src/core/', 'src/exact.ts'],
+    releasePaths: [],
+    layout: { codeRoots: ['src/'], docRoots: ['docs/'], testRoots: ['test/', '.dockmaster/tests/'] },
+    onboardingDocs: ['AGENTS.md', 'docs/CONTRIBUTING.md'],
+  };
+  const l2 = [
+    'AGENTS.md', 'CLAUDE.md', 'packages/x/AGENTS.md', 'docs/CONTRIBUTING.md', // 常驻指令：全文进 agent prompt
+    '.dockmaster/workflows/orchestrator.md', '.dockmaster/conventions/spec-review.md', '.dockmaster/project/memory/MEMORY.md', // 注入面
+    '.dockmaster/tests/policy.test.mjs', '.dockmaster/project/gate/test-gate.mjs', '.dockmaster/hosts/claude.json', // 守卫另一半
+    '.dockmaster/engine.lock.json', '.dockmaster/engine-manifest.json', '.dockmaster/workflow.schema.json',
+    'src/core/deep/x.ts', // corePaths 目录条目按前缀命中
+  ];
+  for (const f of l2) assert.equal(classifyChange([f], cfg).level, 'L2', f);
+  assert.match(classifyChange(['.dockmaster/tests/policy.test.mjs'], cfg).reasons[0], /守卫自持性/);
+  assert.match(classifyChange(['AGENTS.md'], cfg).reasons[0], /常驻指令文档/);
+
+  // 对照：这些不升格
+  assert.equal(classifyChange(['test/a.ts'], cfg).level, 'L0');
+  assert.equal(classifyChange(['docs/a.md'], cfg).level, 'L0');
+  assert.equal(classifyChange(['README.md'], cfg).level, 'L0');
+  assert.equal(classifyChange(['src/app.ts'], cfg).level, 'L1');
+  assert.equal(classifyChange(['src/core.ts'], cfg).level, 'L1', '目录条目 src/core/ 不罩住同名的兄弟文件 src/core.ts');
+  assert.equal(classifyChange(['src/exact.ts'], cfg).level, 'L2');
+  // 部分注入的 cfg（测试/调用方只给个别键）不崩，AGENTS.md 仍归 L2
+  assert.equal(classifyChange(['AGENTS.md'], { corePaths: [], releasePaths: [] }).level, 'L2');
+});
+
+test('hitsCoreOrRelease：core 与 release 都按路径段前缀命中', () => {
+  const cfg = { corePaths: ['a/b.ts', '.dockmaster/hooks/'], releasePaths: ['rel/'] };
+  assert.deepEqual(hitsCoreOrRelease(['a/b.ts', 'rel/x', 'other', '.dockmaster/hooks/push-gate.mjs'], cfg), ['a/b.ts', 'rel/x', '.dockmaster/hooks/push-gate.mjs']);
+  assert.deepEqual(hitsCoreOrRelease(['a/b.tsx'], cfg), [], '前缀按段：a/b.ts 不罩住 a/b.tsx');
 });
 
 test('isDocFile：CMakeLists.txt 不算文档（有执行语义）', () => {

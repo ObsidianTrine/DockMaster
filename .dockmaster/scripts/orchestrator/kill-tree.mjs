@@ -32,11 +32,13 @@ export function killTree(pid) {
       const deadline = Date.now() + 2000;
       const tick = () => {
         if (!isAlive(pid) || Date.now() > deadline) {
-          if (isAlive(pid)) {
-            try {
-              process.kill(-pid, 'SIGKILL');
-            } catch {}
-          }
+          // 到期对整组无条件补 SIGKILL：组长先退不代表组空——忽略 SIGTERM 的孙进程还在组里，
+          // 此前只在「组长仍存活」时才升级，于是组长一死孙进程就成了没人回收的孤儿
+          // （2026-12-19 审查复现）。组已空时 kill 报 ESRCH，吞掉即可。组长死后 2s 内 pgid 被
+          // 新进程组复用需要绕完整个 pid 空间，现实里不会发生。
+          try {
+            process.kill(-pid, 'SIGKILL');
+          } catch {}
           return;
         }
         setTimeout(tick, 100);

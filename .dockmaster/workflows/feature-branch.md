@@ -57,6 +57,13 @@ node .dockmaster/scripts/feature-branch.mjs finish <task-id>
 **禁止手工 `git merge`**：policy 会拦截（绕过 rebase/testCmd/`.finish.lock`/清理）；确需例外用
 `AGENTS_ALLOW_MANUAL_MERGE=1` 前缀单条执行并说明理由。
 
+**headless worker 会话不跑 start / finish**：编排器拉起的自治会话里，policy 直接拒绝
+`feature-branch.mjs` 的 `start` / `finish` / `queue` / `train` / `backport` 与 `orchestrator.mjs` 的任何
+子命令（以及 `init.mjs` 的接入类子命令 init / new / upgrade / migrate、写用户级配置的
+`host-sync.mjs --install-machine`）——合并与批准归编排器闭环或人工，worker 给自家改动盖章的路径不存在。
+`doctor`、`refresh-lock`、项目级 `host-sync` 照常可用（只写本检出，结果进 diff 受审）。交互式会话
+（有人在环）不受影响。
+
 finish 自动完成（**三段式**，2026-12-12）：① rebase 到最新基准分支 → ② 在 worktree 内跑配置的验证命令 `testCmd`（`.dockmaster/workflow.json`）——这两步**不持整合锁** → ③ 持锁只做落钩：先复查基准分支 tip 与本分支 tip 在验证期间都没被推进（合入的必须是验证过的那棵树；被推进过就放锁重新同步验证，连续 3 次失效则回落持锁全量），再 `git merge --no-ff` 合入基准分支（保留完整合并信息）→ 删除 feature 分支和 worktree。**认领的卡随之归位**：finish 成功后若队列里该任务的卡在 `running/`，自动落 `merged/`（写 `manual_merged` 事件）——工作已合并进主干，与编排器闭环的同一终态；卡在其他状态（如 `awaiting-human/`）则不动，归编排器状态机处理。orchestrator 自己的 approve 路径（带 `ORCHESTRATOR_GATE_HEAD` 标记）不受影响，卡仍由闭环状态机落位。分支相对基准分支**零提交**时 finish 显式失败（非零退出、worktree 与分支原样保留供核对补提交）——多为 worker 漏提交，回 worktree 补提交后重跑即可。唯一的例外是分支已被别的整合合入、只是分支与 worktree 没清干净（基准分支上有一笔合并提交的第二父提交正是它的 tip）：这时没有可合入的东西，补完清理即成功收尾。
 
 - **配置来源是主检出**：finish 读取主仓库检出（而非 worktree）的 `.dockmaster/workflow.json` 来解析 `baseBranch` / `testCmd`——在 worktree 内改这两个键不会影响本次 finish；需要换基准分支或验证命令时，先改主检出并提交。
@@ -68,7 +75,7 @@ finish 自动完成（**三段式**，2026-12-12）：① rebase 到最新基准
 - rebase 冲突：finish 以**退出码 3** 结束，冲突文件清单落 `.dockmaster/state/merge-conflicts/<task-id>.json`（运行态不入库），worktree 停在 rebase 冲突态。在 worktree 内逐个解决 → `git add <文件>` → `git rebase --continue` → 重新跑 finish。`start` 已为仓库打开 `rerere`（同一处冲突再次出现时自动套用上次解法并续跑 rebase）与 `merge.conflictStyle zdiff3`（冲突标记带共同祖先；需 Git ≥ 2.35）——任何作用域显式设过则不覆盖。编排器路径（`--abort-on-conflict`）不保留冲突态：分支还原后把冲突打回 worker 解决（见 [orch-loop.md](orch-loop.md)「合并冲突自愈」）。
 - finish 里的验证失败：**退出码 4**（失败输出尾部随 stderr 返回），分支与 worktree 保留——回 worktree 修复 → 提交 → 重跑 finish。编排器路径（approve / 自动合并）不直接留人：把它打回 worker 回炉（见 [orch-loop.md](orch-loop.md)「合并冲突自愈」）。
 - 运行 finish 前先把终端/会话的工作目录退回主仓库（不要停在 worktree 里）：Windows 下被进程占用的目录删不掉，会让清理留下空壳。脚本启动时会自动把自身 cwd 退回主仓库、清理时也会重试扫尾，但提前退出最稳妥。
-- 纯文档等不影响行为的改动可用 `--skip-test` 跳过验证步骤。orchestrator 自动合并（approve）会带 `--skip-test` + `ORCHESTRATOR_GATE_HEAD` 走**门禁快捷路径**：仅当基准分支未前进且 worktree HEAD 与 gate 记录一致时才真的跳过（gate 验证的就是当前树），否则 finish 内部自动回落全量验证——门禁强度不降。`--abort-on-conflict`（冲突时还原分支）、`--capture-output`（验证输出随失败返回）是编排器调 finish 时用的参数；`--message "…"` 自定义合并提交标题。
+- 纯文档等不影响行为的改动可用 `--skip-test` 跳过验证步骤。orchestrator 自动合并（approve）会带 `--skip-test` + `ORCHESTRATOR_GATE_HEAD` 走**门禁快捷路径**：仅当**本任务事件账里有对应的门禁记录**（`gate_result`：npm_test 通过且 head 一致）、基准分支未前进、worktree HEAD 与门禁记录一致时才真的跳过（gate 验证的就是当前树），否则 finish 内部自动回落全量验证——门禁强度不降。环境变量与 `--gate` 参数谁都能报一个 sha，账上没有记录就不算验证过。`--abort-on-conflict`（冲突时还原分支）、`--capture-output`（验证输出随失败返回）是编排器调 finish 时用的参数；`--message "…"` 自定义合并提交标题。
 
 ### 5. 查看在跑任务
 
@@ -159,7 +166,7 @@ node .dockmaster/scripts/feature-branch.mjs backport <task-id>             # 实
 2. **基准分支上代码必走 worktree，非源代码类文档可直接改**：`.md` / `.markdown` / `.txt` / `.rst` / `.adoc` 等文档扩展名在基准分支直改放行（hook 按扩展名判定，白名单见 `policy.mjs` 的 `DOC_FILE_RE`）；代码与带执行语义的配置（hook/清单 json、bat 等）仍然拦截。
 3. **多机同步用 `git pull --rebase`**（或 fetch + rebase）：默认 merge 式 pull 会留下双向合并节点——提交图谱变乱的主要来源。
 4. **NOTES.md 永不入库**：`.dockmaster/worktrees/` 整目录已列入 .gitignore，worktree 里 `git add -A` 不会带上它。
-5. **hook 注册**：期望片段钉在 `.dockmaster/hosts/claude.json`（ZCode 为 `zcode.json`），`.claude/settings.json` 是**可再生产物**——改注册先改 `.dockmaster/hosts/`，再跑 `node .dockmaster/scripts/host-sync.mjs` 同步。本仓 Claude Code 已注册（PreToolUse Edit/Write matcher → guard-base；ZCode 通道未启用）。合并式同步：目标文件里其他键（env/model/permissions/自定义 hook）一个都不会丢；`node .dockmaster/scripts/host-sync.mjs --check` 由机器门禁兜底，宿主文件漂移会直接判红。
+5. **hook 注册**：期望片段钉在 `.dockmaster/hosts/claude.json`（ZCode 为 `zcode.json`），`.claude/settings.json` 是**可再生产物**——改注册先改 `.dockmaster/hosts/`，再跑 `node .dockmaster/scripts/host-sync.mjs` 同步。本仓 Claude Code 已注册（PreToolUse Edit/Write matcher → guard-base；ZCode 通道未启用）。合并式同步：目标文件里其他键（env/model/permissions/自定义 hook）一个都不会丢；**引擎遗留的失效条目会被回收**——命令指向 `.dockmaster/hooks/` 下的脚本却不在当前描述里，或者是引擎 hook 的调用形态（`node <路径>/hooks/<名字>.mjs`）而脚本已不存在的条目，同步时移除，宿主自己的 hook 不受影响；`node .dockmaster/scripts/host-sync.mjs --check` 由机器门禁兜底，宿主文件漂移会直接判红。
 
 ## 移植到其他项目（Porting）
 
@@ -181,6 +188,8 @@ node .dockmaster/scripts/run-tests.mjs   # 引擎自测（node:test，零依赖�
 ```
 
 已有 `.dockmaster/` 的宿主改用 `init upgrade --from <Dockmaster 母仓>`：只覆盖 `engine.*`，项目面永不删除。`.claude/` 不需要单独拷贝，由 `host-sync` 从 `.dockmaster/hosts/claude.json` 生成。
+
+引擎锁的基线规则：`init` / `new` / `upgrade` **只补缺、不重签**——锁文件缺失时才生成，已存在时只校验；漂移会被点名并留给 `doctor` 判红，重签只属于显式的 `refresh-lock`（人工确认引擎面改动之后）。`upgrade` 的基线取自引擎源自己的锁：引擎源改过未重签则拒绝升级，而不是把拷贝结果盖成新基线。
 
 只补 hook、连 `AGENTS.md` 都不想要时：`node .dockmaster/scripts/init.mjs --hooks-only`。
 

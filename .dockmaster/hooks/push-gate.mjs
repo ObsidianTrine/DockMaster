@@ -241,8 +241,12 @@ export function parsePushSegment(seg, policy) {
       if (!t.includes('=')) k += 1; // 空格形态吞值（= 附着形态值在 token 内）
       continue;
     }
-    if (t === '-c') {
-      k += 1; // 带值全局 flag：跳过参数
+    if (t === '-c' || t === '--config-env' || t.startsWith('--config-env=')) {
+      // 临时配置能改写 push 的目标与行为（push.default、remote.*.mirror、url.<x>.insteadOf…），
+      // 而裸 push 的目标判定另起 `git config push.default` 看不到它——带 -c 一律 defer
+      // （2026-12-19 审查：`git -c push.default=matching push` 曾被判「只推当前分支」放行）
+      deferReason = deferReason ?? 'git -c / --config-env 临时配置可改写 push 的目标与行为（push.default、remote.*.mirror、url.insteadOf…），工件核验看不到——保守走既有裁决';
+      if (!t.includes('=')) k += 1; // 带值全局 flag：跳过参数
       continue;
     }
     if (t === 'push') break;

@@ -44,7 +44,7 @@ reviewer 的回归评测集语料**已清空**（原 `.dockmaster/project/evals/
 
 ## 分层审核超时委托（autoapprove）
 
-L2/L3 卡落 awaiting-human 后人工有拍板窗口（workflow.json `autoApprove.timeoutMinutes`，**缺省 3 分钟**；`enabled: true` 缺省开、`maxAutoRetry` 缺省 1；**本仓 `autoApprove.enabled=false`——本节为启用时的行为参考**）。窗口已过仍未批示的卡由 **autoapprove sweep** 按该卡最后一条 `review_verdict` 的推荐自动执行——agent 结论是推荐层，人只是没来得及拍板：
+L2/L3 卡落 awaiting-human 后人工有拍板窗口（workflow.json `autoApprove.timeoutMinutes`，**缺省 3 分钟**；`enabled` **缺省关**——「超时即替人批准合并」只允许显式 opt-in、`maxAutoRetry` 缺省 1；**本仓 `autoApprove.enabled=false`——本节为启用时的行为参考**）。窗口已过仍未批示的卡由 **autoapprove sweep** 按该卡最后一条 `review_verdict` 的推荐自动执行——agent 结论是推荐层，人只是没来得及拍板：
 
 - `blockers=0` 或 `verdict=skipped`（fastlane）→ 自动合并（`doApprove source='auto'`，merged 事件带 auto 标记，计入 drift 回溯统计）；
 - `blockers>0` → 自动返工（retry，note「超时自动按审查结论返工（分层审核）」），**每卡限 maxAutoRetry 次**，超限留人；

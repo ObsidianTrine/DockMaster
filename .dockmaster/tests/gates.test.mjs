@@ -158,10 +158,12 @@ test('gateScopePurity：files_hint 用 **/ 前缀时根级改动不再被误判�
   assert.deepEqual(gateScopePurity(repo, ['**/*.py'], 'develop').outside, []);
 });
 
-test('gateCliEntry：返回被触及的 corePaths（精确相等），未触及返回空', () => {
+test('gateCliEntry：返回被触及的 corePaths 条目（文件条目与目录条目都按路径段前缀），未触及返回空', () => {
   const repo = gitRepoWithDiff({ 'src/core.ts': 'x' });
   assert.deepEqual(gateCliEntry(repo, 'develop', ['src/core.ts', 'src/other.ts']), ['src/core.ts']);
   assert.deepEqual(gateCliEntry(repo, 'develop', []), []);
+  // 目录条目罩住其下文件（与 classifyChange / hitsCoreOrRelease 同口径；此前精确相等，目录条目永不命中）
+  assert.deepEqual(gateCliEntry(repo, 'develop', ['src/', 'docs/']), ['src/']);
 });
 
 // ---------------------------------------------------------------------------

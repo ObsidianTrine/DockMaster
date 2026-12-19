@@ -37,6 +37,7 @@ import { billableTokens } from '../budget.mjs';
 // workerHookCommand：claude 船同一份 policy-worker.mjs 锚定（主仓绝对路径，防 worktree
 // 副本篡改）——dsh hook 桥的 hooks.json 直接复用同一裁决来源。
 import { workerHookCommand } from './claude-headless.mjs';
+import { workerEnv, writePrompt } from './spawn-support.mjs';
 
 /** dsh hook 桥的 PreToolUse matcher：dsh 工具名是全小写 `bash` / `pwsh`（tool-bash/
  *  tool-pwsh 注册名），claude 字面量集内精确匹配；`Bash|PowerShell` 在 dsh 上永不命中。 */
@@ -135,8 +136,9 @@ export function dshSpawnInvocation(platform, cmd, args, { cwd, envPatch }) {
     stdio: ['pipe', 'pipe', 'pipe'],
     ...(useShell ? { shell: true } : {}),
   };
-  // DSH_PERMISSION_MODE 在 envPatch 之后合并：红线选档以本后端决定为准，不受外部覆盖
-  options.env = { ...process.env, ...(envPatch && Object.keys(envPatch).length ? envPatch : {}) };
+  // DSH_PERMISSION_MODE 在 envPatch 之后合并：红线选档以本后端决定为准，不受外部覆盖；
+  // 控制面变量（审批 token / webhook / 管理 token / 调度锁豁免）不下传
+  options.env = workerEnv(envPatch);
   const [c, spawnArgs] = shellCommandline(cmd, quoteArgsForShell(args, useShell), useShell);
   return { cmd: c, args: spawnArgs, options };
 }
@@ -292,8 +294,10 @@ export const dshHeadlessBackend = {
         resolve({ exitCode, output, stderrTail: stderrOut, usage: { tokensIn, tokensOut }, pid: child.pid });
       });
 
-      child.stdin.write(prompt);
-      child.stdin.end();
+      // 管道先断只记进 stderrTail：结局仍由 close 给出（退出码 + stderr 驱动瞬态识别与重试）
+      writePrompt(child, prompt, (err) => {
+        stderrTail = `${stderrTail}\n${err.message}`.trim();
+      });
     });
   },
 };

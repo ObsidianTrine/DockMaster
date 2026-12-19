@@ -24,6 +24,13 @@ import {
 const worktreeOf = (port, id) => path.join(port, '.dockmaster', 'worktrees', id);
 const conflictRecordOf = (port, id) => path.join(port, '.dockmaster', 'state', 'merge-conflicts', `${id}.json`);
 
+/** 在临时港的事件账里落一条「npm_test 门禁通过」记录——编排器跑完门禁后的落盘动作。 */
+const recordGate = (port, id, head) => {
+  const dir = path.join(port, '.dockmaster', 'state', 'logs', id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(path.join(dir, 'events.jsonl'), `${JSON.stringify({ type: 'gate_result', gate: 'npm_test', result: 'pass', head, ts: new Date().toISOString() })}\n`);
+};
+
 test('finish：基准未前进时锁外验证后落钩，验证期间不持整合锁', () => {
   const port = makePort();
   try {
@@ -68,11 +75,12 @@ test('finish：基准已前进时先 rebase 再验证，合入的是针对新基
   }
 });
 
-test('finish 门禁快捷路径：基准未前进且 HEAD 与门禁一致才免验证；基准前进即回落全量', () => {
+test('finish 门禁快捷路径：事件账有对应门禁记录、基准未前进且 HEAD 与门禁一致才免验证；任一不成立即回落全量', () => {
   const port = makePort();
   try {
     startAndCommit(port, 'task-fast', 'c.txt');
     const head = gitIn(worktreeOf(port, 'task-fast'), ['rev-parse', 'HEAD']);
+    recordGate(port, 'task-fast', head);
     const fast = runFb(port, ['finish', 'task-fast', '--skip-test'], { ORCHESTRATOR_GATE_HEAD: head });
     assert.equal(fast.status, 0, fast.out);
     assert.match(fast.out, /Gate already verified this exact tree/);
@@ -82,6 +90,7 @@ test('finish 门禁快捷路径：基准未前进且 HEAD 与门禁一致才免�
     startAndCommit(port, 'task-stale', 'd.txt');
     commitOnBase(port, 'up2.txt', 'upstream 2\n');
     const staleHead = gitIn(worktreeOf(port, 'task-stale'), ['rev-parse', 'HEAD']);
+    recordGate(port, 'task-stale', staleHead);
     const stale = runFb(port, ['finish', 'task-stale', '--skip-test'], { ORCHESTRATOR_GATE_HEAD: staleHead });
     assert.equal(stale.status, 0, stale.out);
     assert.match(stale.out, /--skip-test declined \(develop advanced by 1 commit/);
@@ -89,6 +98,18 @@ test('finish 门禁快捷路径：基准未前进且 HEAD 与门禁一致才免�
     const ev = readEventsOf(port, 'task-stale').find((e) => e.type === 'integration_verify');
     assert.equal(ev?.mode, 'full');
     assert.equal(ev?.reason, 'base_advanced');
+
+    // 2026-12-19 审查回归：ORCHESTRATOR_GATE_HEAD 是环境变量，谁都能报一个 sha——事件账里没有
+    // 对应的门禁记录时不得免验证（此前只信环境变量，agent 自设即走快捷路径）。
+    startAndCommit(port, 'task-envonly', 'e.txt');
+    const envOnlyHead = gitIn(worktreeOf(port, 'task-envonly'), ['rev-parse', 'HEAD']);
+    const envOnly = runFb(port, ['finish', 'task-envonly', '--skip-test'], { ORCHESTRATOR_GATE_HEAD: envOnlyHead });
+    assert.equal(envOnly.status, 0, envOnly.out);
+    assert.match(envOnly.out, /--skip-test declined \(no passing npm_test gate_result/);
+    assert.equal(portLines(port, 'gate-runs.txt'), 2, '只有环境变量、账上没有记录：照常全量验证');
+    const envEv = readEventsOf(port, 'task-envonly').find((e) => e.type === 'integration_verify');
+    assert.equal(envEv?.mode, 'full');
+    assert.equal(envEv?.reason, 'no_gate_record');
   } finally {
     cleanupPort(port);
   }

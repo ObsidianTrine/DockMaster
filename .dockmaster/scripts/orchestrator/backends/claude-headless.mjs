@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { loadWorkflowConfig } from '../../workflow-config.mjs';
 import { quoteArgsForShell, shellCommandline } from '../spawn-shell.mjs';
 import { billableTokens } from '../budget.mjs';
+import { workerEnv, writePrompt } from './spawn-support.mjs';
 import { zcodeAvailable } from './zcode-headless.mjs';
 import { codexAvailable } from './codex-headless.mjs';
 import { dshAvailable } from './dsh-headless.mjs';
@@ -264,7 +265,8 @@ export function claudeSpawnInvocation(platform, args, { cwd, envPatch }) {
     stdio: ['pipe', 'pipe', 'pipe'],
     ...(useShell ? { shell: true } : {}),
   };
-  if (envPatch && Object.keys(envPatch).length) options.env = { ...process.env, ...envPatch };
+  // 环境始终显式给出（不靠继承）：worker 不该看到的编排器控制面变量在这里剔掉
+  options.env = workerEnv(envPatch);
   // win32 整串化消 DEP0190（Node 内部同款拼行，行为等价）；unix 原样数组
   const [cmd, spawnArgs] = shellCommandline('claude', quoteArgsForShell(args, useShell), useShell);
   return { cmd, args: spawnArgs, options };
@@ -357,8 +359,10 @@ export const claudeHeadlessBackend = {
         resolve({ exitCode: code ?? 1, output, stderrTail, usage: { tokensIn, tokensOut }, pid: child.pid });
       });
 
-      child.stdin.write(prompt);
-      child.stdin.end();
+      // 管道先断只记进 stderrTail：结局仍由 close 给出（退出码 + stderr 驱动瞬态识别与重试）
+      writePrompt(child, prompt, (err) => {
+        stderrTail = `${stderrTail}\n${err.message}`.trim();
+      });
     });
   },
 };

@@ -11,9 +11,22 @@
 // 红线裁决；日常 ZCode 会话直通零拦截（policy-worker 不注册项目级是刻意设计——
 // 会误伤日常操作，docs 5.5）。
 //
+// 与 policy-worker 同两层（2026-12-19 审查：此前只有文本层，未提交脚本在 zcode worker 里
+// 完全放行——而 zcode worker 以 --mode yolo 运行、没有工具白名单，本 hook 是它唯一的防线）：
+//   ① 文本层 evaluateCommand；② 环境层 interpreterScriptVerdict + scriptsTamperVerdict。
+//
 // Hook contract（与 guard-base.mjs 一致）：exit 0 = allow；exit 2 = block，stderr 回传模型。
+// 裁决引擎自身抛异常时 exit 2（fail-closed）——以崩溃码退出对 hook runner 是放行。
 
-import { evaluateCommand, audit } from '../scripts/policy.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  evaluateCommand,
+  audit,
+  triggersScriptExecGuard,
+  scriptsTamperVerdict,
+  hookIntegrityVerdict,
+  interpreterScriptVerdict,
+} from '../scripts/policy.mjs';
 
 let raw = '';
 for await (const chunk of process.stdin) raw += chunk;
@@ -27,19 +40,36 @@ try {
 } catch {
   process.exit(0); // 无法解析的事件不归我们管
 }
+if (input === null || typeof input !== 'object') process.exit(0);
 
 const cmd = String(input.tool_input?.command ?? '');
 if (!cmd) process.exit(0);
+// 会话 cwd：事件里带（headless spawn 的 hook runner cwd 未必是 worktree 根）
+const sessionCwd = String(input.cwd ?? process.cwd()) || process.cwd();
 
-const verdict = evaluateCommand(cmd);
-if (verdict.allowed) {
-  audit({ hook: 'policy-zcode', tool: 'Bash', decision: 'allowed', target: cmd.slice(0, 200) });
-  process.exit(0);
+function block(reason) {
+  audit({ hook: 'policy-zcode', tool: 'Bash', decision: 'blocked', reason, target: cmd.slice(0, 200) });
+  console.error(
+    `[policy-zcode] 已拦截：${reason}\n` +
+      `（orchestrator 自治会话红线，与 claude worker 同源；发布类动作永远人工。）`
+  );
+  process.exit(2);
 }
 
-audit({ hook: 'policy-zcode', tool: 'Bash', decision: 'blocked', reason: verdict.reason, target: cmd.slice(0, 200) });
-console.error(
-  `[policy-zcode] 已拦截：${verdict.reason}\n` +
-    `（orchestrator 自治会话红线，与 claude worker 同源；发布类动作永远人工。）`
-);
-process.exit(2);
+let verdict = null;
+try {
+  verdict = evaluateCommand(cmd);
+  if (!verdict || verdict.allowed !== false) verdict = interpreterScriptVerdict(cmd, sessionCwd);
+  if (!verdict && triggersScriptExecGuard(cmd)) {
+    verdict = hookIntegrityVerdict(fileURLToPath(import.meta.url), sessionCwd) ?? scriptsTamperVerdict(sessionCwd);
+  }
+} catch (e) {
+  block(`裁决异常（fail-closed）：${e?.message ?? e}`);
+}
+
+if (verdict) {
+  block(verdict.reason);
+}
+
+audit({ hook: 'policy-zcode', tool: 'Bash', decision: 'allowed', target: cmd.slice(0, 200) });
+process.exit(0);

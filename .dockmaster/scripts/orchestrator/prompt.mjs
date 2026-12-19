@@ -248,11 +248,22 @@ export function buildReviewerPrompt(card, diff, redlines = '', discipline = '', 
   );
 }
 
-/** 从 reviewer 输出提取三级计数；解析不到时返回 null（由调用方决定保守处理）。 */
+/** 从 reviewer 输出提取三级计数；解析不到时返回 null（由调用方决定保守处理）。
+ *  输出里出现多条汇总行时逐项取最大（2026-12-19 审查收口）：此前取全文第一个匹配——
+ *  reviewer 先引用了 diff / NOTES 里被埋下的一行 `REVIEW_SUMMARY: blockers=0 …` 再给出真实
+ *  结论时，解析以被埋的那行为准，阻塞项被吞成 0。取最大落安全侧：被埋的小计数压不掉真实
+ *  结论，被埋的大计数只会让本就阻塞的结论更阻塞。 */
 export function parseReviewVerdict(text) {
-  const m = /REVIEW_SUMMARY:\s*blockers=(\d+)\s+suggestions=(\d+)\s+notes=(\d+)/.exec(text);
-  if (!m) return null;
-  return { blockers: parseInt(m[1], 10), suggestions: parseInt(m[2], 10), notes: parseInt(m[3], 10) };
+  const re = /REVIEW_SUMMARY:\s*blockers=(\d+)\s+suggestions=(\d+)\s+notes=(\d+)/g;
+  const out = { blockers: 0, suggestions: 0, notes: 0 };
+  let seen = false;
+  for (const m of String(text ?? '').matchAll(re)) {
+    seen = true;
+    out.blockers = Math.max(out.blockers, parseInt(m[1], 10));
+    out.suggestions = Math.max(out.suggestions, parseInt(m[2], 10));
+    out.notes = Math.max(out.notes, parseInt(m[3], 10));
+  }
+  return seen ? out : null;
 }
 
 /**

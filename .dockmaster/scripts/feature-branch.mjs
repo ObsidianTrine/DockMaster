@@ -1089,6 +1089,19 @@ function recordIntegrationVerify(taskId, fields) {
  *   deferred             仅 requireFastPath：门禁结论已失效（需重测）而调用方不许此刻测试
  * 调用方前置条件：本任务的任务锁已由调用方持有或确认无人在驱动该 worktree。
  */
+/**
+ * 本任务事件账里最近一次通过的 npm_test 门禁记录的分支 head（没有返回 null）——与
+ * orchestrator/gate.mjs 的 gateVerifiedHead 同口径。门禁快捷路径只认这份落盘记录。
+ */
+function gateRecordedHead(taskId) {
+  const evts = readEvents(logDir(REPO_ROOT, taskId));
+  for (let i = evts.length - 1; i >= 0; i--) {
+    const e = evts[i];
+    if (e.type === 'gate_result' && e.gate === 'npm_test' && e.result === 'pass' && typeof e.head === 'string' && e.head) return e.head;
+  }
+  return null;
+}
+
 async function integrateTask(taskId, { skipTest = false, gateHead = null, abortOnConflict = false, capture = false, requireFastPath = false, mergeMsg } = {}) {
   const prep = prepareTaskForIntegration(taskId);
   if (prep.status === 'gone') return prep;
@@ -1127,9 +1140,12 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
 
       // Gate 快捷路径（merge-verify-once）：orchestrator 的 npm_test 门禁已对当前树全量
       // 跑过一遍时，approve 调 finish 带 --skip-test + ORCHESTRATOR_GATE_HEAD，不再重跑。
-      // 跳过必须两条同时成立，任一不满足打印原因并回落全量（门禁强度不降）：
-      //   a) 基准分支未前进（behind == 0）——合入的树就是 gate 验证过的那棵；
-      //   b) worktree HEAD 与 gate 记录一致——gate 到 approve 之间分支上没有新提交。
+      // 跳过必须三条同时成立，任一不满足打印原因并回落全量（门禁强度不降）：
+      //   a) 本任务的事件账里有对应的门禁记录（gate_result：npm_test 通过且 head 一致）——
+      //      gateHead 的来源是环境变量 / --gate 参数，谁都能报一个 sha，账上没有就不算验证过
+      //      （2026-12-19 审查：此前只信环境变量，agent 自设即走快捷路径）；
+      //   b) 基准分支未前进（behind == 0）——合入的树就是 gate 验证过的那棵；
+      //   c) worktree HEAD 与 gate 记录一致——gate 到 approve 之间分支上没有新提交。
       // 人工 --skip-test（纯文档改动等既有用途）不带该环境变量，保持原语义原样跳过。
       let skip = skipTest;
       let mode = skipTest ? 'skipped' : 'full';
@@ -1139,7 +1155,13 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
         // HEAD 直接相等是常见情形；不等时排除 NOTES.md 再比一次树——worker 常用 git add -A
         // 把 NOTES.md 一起提交进分支，prepare 又在 gate 之后把它移除（上方专用提交）。
         const sameTree = wtHead === gateHead || treeSameExceptNotes(gateHead, wtHead);
-        if (behind === 0 && sameTree) {
+        const recorded = gateRecordedHead(taskId);
+        if (recorded !== gateHead) {
+          skip = false;
+          mode = 'full';
+          reason = 'no_gate_record';
+          console.log(`--skip-test declined (no passing npm_test gate_result with head ${gateHead.slice(0, 7)} in this task's event ledger — a gate head passed in via environment is not evidence) — running the full verification instead.`);
+        } else if (behind === 0 && sameTree) {
           mode = 'fastpath';
           console.log(`Gate already verified this exact tree (head ${gateHead.slice(0, 7)}, ${base} not advanced) — skipping the duplicate full test run.`);
         } else {

@@ -6,10 +6,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node .agents/hooks/guard-base.mjs"
-          },
-          {
-            "type": "command",
             "command": "node .dockmaster/hooks/guard-base.mjs"
           }
         ]
@@ -17,10 +13,6 @@
       {
         "matcher": "Bash",
         "hooks": [
-          {
-            "type": "command",
-            "command": "node .agents/hooks/policy-audit.mjs"
-          },
           {
             "type": "command",
             "command": "node .dockmaster/hooks/policy-audit.mjs"

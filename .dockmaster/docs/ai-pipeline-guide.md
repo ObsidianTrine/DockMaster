@@ -95,8 +95,8 @@ budget:                           # 可整体省略（回落默认 50轮/500k to
 |---|---|
 | `L3`（缺省） | 永远人工 approve，最保守；不确定就用它 |
 | `L1` | 实际改动为纯文档/测试或普通 `src/` 时可自动合并 |
-| `L0` | 实际改动必须是纯文档/测试（`.md`、`docs/`、`test/`、`.dockmaster/` 等）才自动合并 |
-| 核心路径 | 实际改动触及 `workflow.json` corePaths（本仓：`engine-manifest.json`、`workflow.schema.json`、`hosts/`、`hooks/`、`policy.mjs`——边界声明、宿主注册与红线本体）一律按 L2 永人工——声明 L0/L1 也会被分级拦下回人工。未识别路径保守归高等级（偏人工） |
+| `L0` | 实际改动必须是纯文档/测试（`.md`、`docs/`、`test/` 等）才自动合并。**指令面与守卫自身恒为 L2**（声明 L0/L1 也会被拦下回人工）：`AGENTS.md` / `CLAUDE.md`、`.dockmaster/` 下的 `workflows/`、`conventions/`、`project/memory/`（全文注入 agent prompt）、`scripts/`、`hooks/`、`tests/`、`hosts/`、`project/gate/`（改弱它们等于改弱门禁）以及 `engine.lock.json`、`engine-manifest.json`、`workflow.schema.json` |
+| 核心路径 | 实际改动触及 `workflow.json` corePaths（本仓：`engine-manifest.json`、`workflow.schema.json`、`hosts/`、`hooks/`、`policy.mjs`——边界声明、宿主注册与红线本体）一律按 L2 永人工——声明 L0/L1 也会被分级拦下回人工。条目可为文件或目录，目录条目罩住其下全部文件。未识别路径保守归高等级（偏人工） |
 
 ```bash
 node .dockmaster/scripts/orchestrator.mjs submit my-task.md     # 校验 schema 并进 pending/
@@ -229,7 +229,7 @@ node .dockmaster/scripts/host-sync.mjs --check   # 校验漂移（已接入机�
 ```
 
 - **项目级、非全局**：写的是 `<仓库>/.claude/settings.json`，跟随仓库提交，团队成员 clone 后开箱生效；不动 `~/.claude/`。
-- **合并式**：目标文件已存在时只补缺失条目——`env` / `model` / `permissions` / 其他 hook / 同一 matcher 下你自己的命令全部原样保留（按 matcher 找条目、按 type+command 去重，重复执行无副作用）。
+- **合并式**：目标文件已存在时只补缺失条目——`env` / `model` / `permissions` / 其他 hook / 同一 matcher 下你自己的命令全部原样保留（按 matcher 找条目、按 type+command 去重，重复执行无副作用）。**回收引擎遗留**：命令指向引擎命名空间下的 hook 脚本（`.dockmaster/hooks/`）却不在本轮期望集合里的条目会被移除——引擎 hook 改名或搬家后不会留下每次工具调用都必败的旧命令；宿主自己的 hook 不受影响。「悬空的引擎形态 hook」（命令是 `node <相对路径>/hooks/<名字>.mjs` 而脚本已不在盘上）默认不动，要清用 `host-sync.mjs --prune`。
 - **拒绝覆盖**：目标文件不是合法 JSON、或 `hooks.PreToolUse` 不是数组时直接报错退出，绝不清空用户配置。
 - 改注册的姿势：改 `.dockmaster/hosts/claude.json` → `node .dockmaster/scripts/host-sync.mjs` → 提交两者。只手改 `.claude/settings.json` 会让 `--check` 判红。
 - 可选的用户级兜底（`host-sync.mjs --install-machine`）：本机装一次后，连 `.claude/` 都没拷的项目也受保护。它写 `~/.claude/settings.json`，**不是必需项**，不装不影响项目级守卫。

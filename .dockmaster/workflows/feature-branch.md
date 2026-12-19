@@ -62,7 +62,8 @@ node .dockmaster/scripts/feature-branch.mjs finish <task-id>
 子命令（以及 `init.mjs` 的接入类子命令 init / new / upgrade / migrate、写用户级配置的
 `host-sync.mjs --install-machine`）——合并与批准归编排器闭环或人工，worker 给自家改动盖章的路径不存在。
 `doctor`、`refresh-lock`、项目级 `host-sync` 照常可用（只写本检出，结果进 diff 受审）。交互式会话
-（有人在环）不受影响。
+（有人在环）不受影响。自治会话里的 git 子命令是白名单、包装头 / 危险赋值前缀 / 写到检出外的重定向
+一律拒，解释器执行的脚本必须先提交——完整口径见 [orch-loop.md](orch-loop.md)『权限红线』。
 
 finish 自动完成（**三段式**，2026-12-12）：① rebase 到最新基准分支 → ② 在 worktree 内跑配置的验证命令 `testCmd`（`.dockmaster/workflow.json`）——这两步**不持整合锁** → ③ 持锁只做落钩：先复查基准分支 tip 与本分支 tip 在验证期间都没被推进（合入的必须是验证过的那棵树；被推进过就放锁重新同步验证，连续 3 次失效则回落持锁全量），再 `git merge --no-ff` 合入基准分支（保留完整合并信息）→ 删除 feature 分支和 worktree。**认领的卡随之归位**：finish 成功后若队列里该任务的卡在 `running/`，自动落 `merged/`（写 `manual_merged` 事件）——工作已合并进主干，与编排器闭环的同一终态；卡在其他状态（如 `awaiting-human/`）则不动，归编排器状态机处理。orchestrator 自己的 approve 路径（带 `ORCHESTRATOR_GATE_HEAD` 标记）不受影响，卡仍由闭环状态机落位。分支相对基准分支**零提交**时 finish 显式失败（非零退出、worktree 与分支原样保留供核对补提交）——多为 worker 漏提交，回 worktree 补提交后重跑即可。唯一的例外是分支已被别的整合合入、只是分支与 worktree 没清干净（基准分支上有一笔合并提交的第二父提交正是它的 tip）：这时没有可合入的东西，补完清理即成功收尾。
 
@@ -166,7 +167,7 @@ node .dockmaster/scripts/feature-branch.mjs backport <task-id>             # 实
 2. **基准分支上代码必走 worktree，非源代码类文档可直接改**：`.md` / `.markdown` / `.txt` / `.rst` / `.adoc` 等文档扩展名在基准分支直改放行（hook 按扩展名判定，白名单见 `policy.mjs` 的 `DOC_FILE_RE`）；代码与带执行语义的配置（hook/清单 json、bat 等）仍然拦截。
 3. **多机同步用 `git pull --rebase`**（或 fetch + rebase）：默认 merge 式 pull 会留下双向合并节点——提交图谱变乱的主要来源。
 4. **NOTES.md 永不入库**：`.dockmaster/worktrees/` 整目录已列入 .gitignore，worktree 里 `git add -A` 不会带上它。
-5. **hook 注册**：期望片段钉在 `.dockmaster/hosts/claude.json`（ZCode 为 `zcode.json`），`.claude/settings.json` 是**可再生产物**——改注册先改 `.dockmaster/hosts/`，再跑 `node .dockmaster/scripts/host-sync.mjs` 同步。本仓 Claude Code 已注册（PreToolUse Edit/Write matcher → guard-base；ZCode 通道未启用）。合并式同步：目标文件里其他键（env/model/permissions/自定义 hook）一个都不会丢；**引擎遗留的失效条目会被回收**——命令指向 `.dockmaster/hooks/` 下的脚本却不在当前描述里，或者是引擎 hook 的调用形态（`node <路径>/hooks/<名字>.mjs`）而脚本已不存在的条目，同步时移除，宿主自己的 hook 不受影响；`node .dockmaster/scripts/host-sync.mjs --check` 由机器门禁兜底，宿主文件漂移会直接判红。
+5. **hook 注册**：期望片段钉在 `.dockmaster/hosts/claude.json`（ZCode 为 `zcode.json`），`.claude/settings.json` 是**可再生产物**——改注册先改 `.dockmaster/hosts/`，再跑 `node .dockmaster/scripts/host-sync.mjs` 同步。本仓 Claude Code 已注册（PreToolUse Edit/Write matcher → guard-base；ZCode 通道未启用）。合并式同步：目标文件里其他键（env/model/permissions/自定义 hook）一个都不会丢；**引擎遗留的失效条目会被回收**——命令指向 `.dockmaster/hooks/` 下的脚本却不在当前描述里的条目，同步时移除，宿主自己的 hook 不受影响；「悬空的引擎形态 hook」（命令是 `node <相对路径>/hooks/<名字>.mjs` 而脚本已不在盘上，多为引擎 hook 改名 / 搬家后的遗骸）默认不动，要清用 `node .dockmaster/scripts/host-sync.mjs --prune`（只用于写入模式，逐条打印回收了什么；已有仓库升级后跑一次即可）——它的脚本路径可能要到运行时才解析得出，同步时「找不到」不等于「是遗骸」；`node .dockmaster/scripts/host-sync.mjs --check` 由机器门禁兜底，宿主文件漂移会直接判红。
 
 ## 移植到其他项目（Porting）
 

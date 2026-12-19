@@ -294,11 +294,9 @@ export const dshHeadlessBackend = {
         resolve({ exitCode, output, stderrTail: stderrOut, usage: { tokensIn, tokensOut }, pid: child.pid });
       });
 
+      // 管道先断只记进 stderrTail：结局仍由 close 给出（退出码 + stderr 驱动瞬态识别与重试）
       writePrompt(child, prompt, (err) => {
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
+        stderrTail = `${stderrTail}\n${err.message}`.trim();
       });
     });
   },

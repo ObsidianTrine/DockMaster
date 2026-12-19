@@ -10,6 +10,8 @@
 //   node .dockmaster/scripts/host-sync.mjs --check       # 只校验：缺条目/缺文件即退 1（门禁用）
 //   node .dockmaster/scripts/host-sync.mjs --print       # 打印合并后的期望内容，不落盘
 //   node .dockmaster/scripts/host-sync.mjs --host zcode  # 只同步指定宿主（all / auto / 逗号分隔）
+//   node .dockmaster/scripts/host-sync.mjs --prune       # 写入模式额外回收「悬空的引擎形态 hook」
+//                                                    # （命令是 node <相对路径>/hooks/x.mjs 而脚本已不在盘上）
 //   node .dockmaster/scripts/host-sync.mjs --install-machine
 //                                                    # 机器级：拷 claude-dispatch.mjs 到 ~/.dockmaster/hooks/
 //                                                    # 并合并进 ~/.claude/settings.json
@@ -21,7 +23,10 @@
 //     去重），找不到才新增条目——重复执行不产生重复项；
 //   - `defaults` 里的键只在缺失时补（如 ZCode 的 `hooks.enabled`），已存在的不改；
 //   - 目标文件存在但不是合法 JSON、或路径中间不是对象 / 事件不是数组时**拒绝写入**并报错，
-//     绝不用「覆盖」把无法解析的用户配置清掉。
+//     绝不用「覆盖」把无法解析的用户配置清掉；
+//   - 回收引擎名下的失效条目：命令指向 .dockmaster/hooks/ 下的脚本却不在描述文件期望集合里的，同步时
+//     移除（引擎 hook 改名/搬家后不会留下每次工具调用都必败的旧命令）。宿主自己的 hook 不碰；
+//     「悬空的引擎形态 hook」只在显式 --prune 时回收——它的脚本路径可能要到运行时才解析得出。
 //
 // 零第三方依赖（.dockmaster/ 工具链红线）；纯 Node 标准库，跨三平台。
 
@@ -193,7 +198,7 @@ function applyDefaults(doc, defaults, file) {
  * @param doc 已解析的目标文档
  * @param descriptor {file, eventPath, defaults?, entries}
  */
-export function mergeHostDoc(doc, descriptor, targetLabel, { baseDir = null } = {}) {
+export function mergeHostDoc(doc, descriptor, targetLabel, { baseDir = null, prune = false, removed = null } = {}) {
   const label = targetLabel ?? descriptor.file
   const eventPath = descriptor.eventPath
   if (!Array.isArray(eventPath) || eventPath.length === 0) {
@@ -228,53 +233,59 @@ export function mergeHostDoc(doc, descriptor, targetLabel, { baseDir = null } = 
       changed = true
     }
     for (const h of Array.isArray(entry.hooks) ? entry.hooks : []) {
-      const key = hookKey(h);
-      if (target.hooks.some((x) => hookKey(x) === key)) continue;
-      target.hooks.push(JSON.parse(JSON.stringify(h)));
-      changed = true;
+      const key = hookKey(h)
+      if (target.hooks.some((x) => hookKey(x) === key)) continue
+      target.hooks.push(JSON.parse(JSON.stringify(h)))
+      changed = true
     }
   }
 
-  // 回收引擎名下的失效条目（2026-12-19 审查）：引擎 hook 改名/搬家后，目标文件里会留下指向旧
-  // 脚本的命令——而「只增不删」的合并让它们永远清不掉，每次工具调用都先跑一条必败的 hook。
-  // 只动归引擎的 hook 条目，宿主自己的 hook 一个不碰：
+  // 回收引擎名下的失效条目（2026-12-19 审查）：引擎 hook 改名/搬家后，目标文件里会留下指向旧脚本
+  // 的命令——而「只增不删」的合并让它们永远清不掉，每次工具调用都先跑一条必败的 hook。
+  // 自动回收的只有一种：命令指向引擎命名空间下的脚本（.dockmaster/hooks/）却不在本轮期望集合里
+  // ——那是引擎自己的东西。宿主自己的 hook 一个不碰。两档：
   //   - 组的 matcher 是描述文件声明的：组内不在该组期望集合里的引擎 hook 删掉；
   //   - 组的 matcher 描述文件已不再声明：组里的引擎 hook 一律视为失效，摘干净后组若为空则整组移除。
-  // 「归引擎」的判据见 isEngineHook——只看脚本在不在引擎命名空间、在不在盘上，不记得任何
-  // 历史路径。baseDir 是项目级目标的仓库根，用来判脚本是否还在；不传则不做悬空判定。
-  const expectedByMatcher = new Map();
+  // 悬空判定（命令是引擎 hook 的调用形态、脚本却已不在盘上）只在显式 prune 时做：脚本路径可能要到
+  // 运行时才解析得出（$CLAUDE_PROJECT_DIR/…、~/…、还没构建的 dist/hooks/…），同步时「找不到」不等于
+  // 「是遗骸」——自动删会丢宿主自己的 hook（2026-12-19 审查阻塞项）。
+  const expectedByMatcher = new Map()
   for (const entry of Array.isArray(descriptor.entries) ? descriptor.entries : []) {
-    const set = expectedByMatcher.get(matcherOf(entry)) ?? new Set();
-    for (const h of Array.isArray(entry.hooks) ? entry.hooks : []) set.add(hookKey(h));
-    expectedByMatcher.set(matcherOf(entry), set);
+    const set = expectedByMatcher.get(matcherOf(entry)) ?? new Set()
+    for (const h of Array.isArray(entry.hooks) ? entry.hooks : []) set.add(hookKey(h))
+    expectedByMatcher.set(matcherOf(entry), set)
   }
+  const pruneDangling = prune === true && typeof baseDir === 'string'
   for (let i = list.length - 1; i >= 0; i--) {
-    const group = list[i];
-    if (!group || typeof group !== 'object' || !Array.isArray(group.hooks)) continue;
-    const expected = expectedByMatcher.get(matcherOf(group)) ?? new Set();
-    const kept = group.hooks.filter((h) => !(isEngineHook(h, baseDir) && !expected.has(hookKey(h))));
-    if (kept.length === group.hooks.length) continue;
-    if (kept.length === 0) list.splice(i, 1); // 因回收而清空的引擎遗留组：没有存在意义
-    else group.hooks = kept;
-    changed = true;
+    const group = list[i]
+    if (!group || typeof group !== 'object' || !Array.isArray(group.hooks)) continue
+    const expected = expectedByMatcher.get(matcherOf(group)) ?? new Set()
+    const stale = (h) => (isEngineHook(h) || (pruneDangling && isDanglingEngineHook(h, baseDir))) && !expected.has(hookKey(h))
+    const staleHooks = group.hooks.filter(stale)
+    if (!staleHooks.length) continue
+    for (const h of staleHooks) if (removed) removed.push({ matcher: matcherOf(group), command: String(h?.command ?? '') })
+    const kept = group.hooks.filter((h) => !stale(h))
+    if (kept.length === 0) list.splice(i, 1) // 因回收而清空的引擎遗留组：没有存在意义
+    else group.hooks = kept
+    changed = true
   }
-  return changed;
+  return changed
 }
 
 /** 引擎命名空间下的 hook 脚本（.dockmaster/hooks/<名字>.mjs）：命令指向它就归引擎。 */
-const ENGINE_HOOK_RE = /\.dockmaster[\\/]hooks[\\/][^\s'"]+\.mjs/;
-/** 引擎 hook 的调用形态：`node <路径>/hooks/<名字>.mjs`（引擎的 hook 命令全是这个形态）。 */
-const HOOK_INVOCATION_RE = /^node\s+(\S*[\\/]hooks[\\/][^\s'"]+\.mjs)\s*$/;
+const ENGINE_HOOK_RE = /\.dockmaster[\\/]hooks[\\/]([^\s'"]+)\.mjs/
+const isEngineHook = (h) => ENGINE_HOOK_RE.test(String(h?.command ?? ''))
+/** 引擎 hook 的调用形态：`node <相对路径>/hooks/<名字>.mjs`。路径限定纯相对路径——不含变量、家目录、
+ *  环境变量、盘符这些要到运行时才展开的字符，同步时才判得出脚本在不在盘上。 */
+const HOOK_INVOCATION_RE = /^node\s+((?!\S*[$%~:%{}^`])\S*[\\/]hooks[\\/][^\s'"]+\.mjs)\s*$/
 
-/** hook 条目是否归引擎：指向引擎命名空间下的脚本，或者是引擎 hook 的调用形态而脚本已不存在
- *  ——后者正是改名/搬家留下的遗骸（悬空条目每跑必败，回收它不丢任何有效行为）。 */
-function isEngineHook(h, baseDir) {
-  const command = String(h?.command ?? '').trim();
-  if (ENGINE_HOOK_RE.test(command)) return true;
-  const m = HOOK_INVOCATION_RE.exec(command);
-  if (!m || !baseDir) return false;
-  const script = m[1].replace(/\\/g, '/');
-  return !script.startsWith('/') && !fs.existsSync(path.join(baseDir, script));
+/** 悬空的引擎形态 hook：命令是引擎 hook 的调用形态，脚本却已不在盘上（改名 / 搬家后的遗骸）。
+ *  只在显式 prune 时使用；机器级目标不传 baseDir，不做判定。 */
+function isDanglingEngineHook(h, baseDir) {
+  const m = HOOK_INVOCATION_RE.exec(String(h?.command ?? '').trim())
+  if (!m) return false
+  const script = m[1].replace(/\\/g, '/')
+  return !script.startsWith('/') && !fs.existsSync(path.join(baseDir, script))
 }
 
 /** 序列化：沿用目标文件既有的缩进风格（缺省 2 空格）+ 末尾换行。 */
@@ -413,7 +424,7 @@ export function loadDescriptor(repoRoot, name) {
  *     只校验源目录存在并返回 manual 标记，安装动作由宿主插件管理器完成。
  * @returns {{target: string, existed: boolean, changed: boolean, manual?: boolean, hint?: string}}
  */
-export function syncTarget({ repoRoot, descriptor, mode, vars }) {
+export function syncTarget({ repoRoot, descriptor, mode, vars, prune = false }) {
   if (descriptor.type === 'plugin-bundle' || descriptor.install === 'manual') {
     const src = path.resolve(repoRoot, String(descriptor.source ?? ''));
     const existed = fs.existsSync(src);
@@ -432,11 +443,12 @@ export function syncTarget({ repoRoot, descriptor, mode, vars }) {
       die(String(e.message))
     }
   }
+  const removed = []
   let changed
   try {
-    // 项目级目标的相对路径以仓库根解析，可判脚本是否还在；机器级目标（绝对路径）的相对路径
-    // 要到宿主运行时才解析，不做悬空判定
-    changed = mergeHostDoc(doc, spec, target, { baseDir: path.isAbsolute(expandHome(descriptor.file)) ? null : repoRoot })
+    // 项目级目标的相对路径以仓库根解析；机器级目标（绝对路径）的相对路径要到宿主运行时才解析。
+    // 悬空回收只在写入模式且显式 --prune 时做（--check 不把悬空条目算作漂移）
+    changed = mergeHostDoc(doc, spec, target, { baseDir: path.isAbsolute(expandHome(descriptor.file)) ? null : repoRoot, prune: prune && mode === 'write', removed })
   } catch (e) {
     die(`${String(e.message)}\n  目标：${target}\n  处理办法：手工把该结构改成对象/数组后重跑；本脚本不会覆盖它。`)
   }
@@ -444,12 +456,14 @@ export function syncTarget({ repoRoot, descriptor, mode, vars }) {
   const indent = existed ? detectIndent(target) : 2
   if (mode === 'print') process.stdout.write(stringify(doc, indent))
   else if (mode === 'write' && changed) writeAtomic(target, stringify(doc, indent))
-  return { target, existed, changed }
+  return { target, existed, changed, removed }
 }
 
 function main() {
   const flags = parseArgs(process.argv.slice(2))
   const mode = flags.get('print') === true ? 'print' : flags.get('check') === true ? 'check' : 'write'
+  const prune = flags.get('prune') === true
+  if (prune && mode !== 'write') die('--prune 只用于写入模式（不带 --check / --print）：它会把悬空的引擎形态 hook 从宿主文件里移除')
   const repoRoot = findRepoRoot()
 
   if (flags.get('install-machine') === true) {
@@ -466,7 +480,7 @@ function main() {
     const copyStale = !fs.existsSync(dest) || fs.readFileSync(src).compare(fs.readFileSync(dest)) !== 0
     if (mode === 'print') return
     if (mode === 'check') {
-      console.log(`[check] 机器级 → ${r.target}：${!r.existed ? '缺失（需新建）' : r.changed ? '缺条目（需补齐）' : '已是最新'}`)
+      console.log(`[check] 机器级 → ${r.target}：${!r.existed ? '缺失（需新建）' : r.changed ? '与真源不一致（需同步）' : '已是最新'}`)
       console.log(`[check] 机器级 dispatcher → ${dest}：${copyStale ? '缺失或过期' : '已是最新'}`)
       if (r.changed || copyStale) process.exit(1)
       return
@@ -500,9 +514,12 @@ function main() {
 
   const results = []
   for (const n of names) {
-    results.push({ host: n, ...syncTarget({ repoRoot, descriptor: loadDescriptor(repoRoot, HOSTS[n]), mode }) })
+    results.push({ host: n, ...syncTarget({ repoRoot, descriptor: loadDescriptor(repoRoot, HOSTS[n]), mode, prune }) })
   }
   if (mode === 'print') return
+  for (const r of results) {
+    for (const x of r.removed ?? []) console.log(`  · 已回收失效 hook [${r.host} / ${x.matcher}]：${x.command}`)
+  }
 
   let drift = false
   for (const r of results) {
@@ -513,7 +530,7 @@ function main() {
       : !r.existed
         ? '缺失（需新建）'
         : r.changed
-          ? '缺条目（需补齐）'
+          ? '与真源不一致（需同步）'
           : '已是最新'
     if (mode === 'check') {
       if (r.changed) drift = true

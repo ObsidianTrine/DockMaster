@@ -8,6 +8,7 @@ import { workerEnv, writePrompt, controlPlaneEnvNames } from '../scripts/orchest
 import { claudeSpawnInvocation, buildClaudeArgs, RESEARCH_TOOLS } from '../scripts/orchestrator/backends/claude-headless.mjs';
 import { codexSpawnInvocation, buildCodexArgs } from '../scripts/orchestrator/backends/codex-headless.mjs';
 import { dshSpawnInvocation } from '../scripts/orchestrator/backends/dsh-headless.mjs';
+import { zcodeWorkerEnv } from '../scripts/orchestrator/backends/zcode-headless.mjs';
 
 const CONTROL_PLANE = [
   'AGENTS_LARK_VERIFICATION_TOKEN', 'AGENTS_LARK_SIGN_SECRET', 'AGENTS_NIGHTLY_WEBHOOK', 'AGENTS_ORCH_WEBHOOK',
@@ -73,16 +74,49 @@ test('联网只读会话显式带 readonly：不认 web 的后端也落只读档
   assert.ok(codex.includes('tools.web_search=true'));
 });
 
-test('writePrompt：CLI 未读完 stdin 就退出（EPIPE）不再崩进程，错误转给 reject', async () => {
+test('writePrompt：CLI 未读完 stdin 就退出（EPIPE）不再崩进程；只记录、由 close 给出结局', async () => {
   // 2026-12-19 审查实测：prompt 超过管道缓冲且 CLI 未读完就退出时，裸 write 的 EPIPE 是未捕获异常。
-  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: ['pipe', 'ignore', 'ignore'] });
-  const rejected = await new Promise((resolve) => {
-    let err = null;
-    writePrompt(child, 'x'.repeat(200_000), (e) => { err = e; });
-    child.on('close', () => setTimeout(() => resolve(err), 50));
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const { noted, status, stderr } = await new Promise((resolve) => {
+    let noted = null;
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += c; });
+    writePrompt(child, 'x'.repeat(200_000), (e) => { noted = e; });
+    child.on('close', (code) => setTimeout(() => resolve({ noted, status: code, stderr }), 50));
   });
-  assert.ok(rejected, 'EPIPE 必须转给 reject，而不是外抛');
-  assert.match(rejected.message, /stdin/);
+  assert.ok(noted, 'EPIPE 必须被记录，而不是外抛');
+  assert.match(noted.message, /stdin/);
+  assert.equal(status, 0, '结局仍由 close 给出（退出码原样）——不能被 stdin 的错误抢跑成启动失败');
+});
+
+test('writePrompt：stdin 出错不丢 CLI 的诊断——退出码与 stderr 照常交给 close（审查：抢跑 reject 会让 429 等 stderr 丢失、卡直接落 blocked）', async () => {
+  const child = spawn(process.execPath, ['-e', 'console.error("rate limited 429"); process.exit(7)'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const seen = await new Promise((resolve) => {
+    let stderrTail = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (c) => { stderrTail = (stderrTail + c).slice(-4000); });
+    writePrompt(child, 'x'.repeat(200_000), (err) => { stderrTail = `${stderrTail}\n${err.message}`.trim(); });
+    child.on('close', (code) => setTimeout(() => resolve({ code, stderrTail }), 50));
+  });
+  assert.equal(seen.code, 7, '退出码由 close 给出');
+  assert.match(seen.stderrTail, /rate limited 429/, 'CLI 的 stderr 诊断保留');
+  assert.match(seen.stderrTail, /stdin/, 'stdin 的错误也记在同一处');
+});
+
+test('zcodeWorkerEnv：zcode worker 的环境——剔控制面变量、强制红线开关、再叠加 envPatch', () => {
+  const saved = process.env.ORCH_SCHED_LOCK_HELD;
+  process.env.ORCH_SCHED_LOCK_HELD = '1';
+  try {
+    const env = zcodeWorkerEnv({ TIER_TOKEN: 'k' }, { env: { ...process.env, AGENTS_LARK_VERIFICATION_TOKEN: 't' }, envPrefix: 'AGENTS' });
+    assert.equal(env.ORCH_POLICY_ENFORCE, '1', '红线开关必须注入——zcode worker 是 yolo，hook 是它唯一的防线');
+    assert.equal('ORCH_SCHED_LOCK_HELD' in env, false);
+    assert.equal('AGENTS_LARK_VERIFICATION_TOKEN' in env, false);
+    assert.equal(env.TIER_TOKEN, 'k');
+    // envPatch 不得覆盖红线开关（以本后端决定为准）
+    assert.equal(zcodeWorkerEnv({ ORCH_POLICY_ENFORCE: '0' }, { env: {} }).ORCH_POLICY_ENFORCE, '1');
+  } finally {
+    if (saved === undefined) delete process.env.ORCH_SCHED_LOCK_HELD; else process.env.ORCH_SCHED_LOCK_HELD = saved;
+  }
 });
 
 test('writePrompt：正常管道不报错；没有 stdin 的子进程不抛', async () => {

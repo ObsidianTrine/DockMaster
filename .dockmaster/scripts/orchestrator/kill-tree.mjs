@@ -28,14 +28,23 @@ export function killTree(pid) {
     } else {
       // spawn 时 detached:true 建立了独立进程组，负 pid 杀整组
       process.kill(-pid, 'SIGTERM');
-      // 给 2s 宽限，仍活着再 SIGKILL
+      // 给整组 2s 宽限，仍活着再 SIGKILL。看的是「组里还有没有活口」而不是「组长还活着」：
+      // 组长先退不代表组空——忽略 SIGTERM 的孙进程还在组里，此前只在组长仍存活时才升级，
+      // 于是组长一死孙进程就成了没人回收的孤儿（2026-12-19 审查复现）；反过来，组长虽死、
+      // 组员还在优雅收尾时也不该 100ms 就 SIGKILL（审查提示）。组长死后 2s 内 pgid 被新进程组
+      // 复用需要绕完整个 pid 空间，现实里不会发生。
       const deadline = Date.now() + 2000;
+      const groupAlive = () => {
+        try {
+          process.kill(-pid, 0);
+          return true;
+        } catch (e) {
+          return e.code === 'EPERM'; // 组还在但无权发信号：仍算活着
+        }
+      };
       const tick = () => {
-        if (!isAlive(pid) || Date.now() > deadline) {
-          // 到期对整组无条件补 SIGKILL：组长先退不代表组空——忽略 SIGTERM 的孙进程还在组里，
-          // 此前只在「组长仍存活」时才升级，于是组长一死孙进程就成了没人回收的孤儿
-          // （2026-12-19 审查复现）。组已空时 kill 报 ESRCH，吞掉即可。组长死后 2s 内 pgid 被
-          // 新进程组复用需要绕完整个 pid 空间，现实里不会发生。
+        if (!groupAlive()) return; // 组已空：SIGTERM 已收干净
+        if (Date.now() > deadline) {
           try {
             process.kill(-pid, 'SIGKILL');
           } catch {}

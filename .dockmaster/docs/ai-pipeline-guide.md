@@ -229,7 +229,7 @@ node .dockmaster/scripts/host-sync.mjs --check   # 校验漂移（已接入机�
 ```
 
 - **项目级、非全局**：写的是 `<仓库>/.claude/settings.json`，跟随仓库提交，团队成员 clone 后开箱生效；不动 `~/.claude/`。
-- **合并式**：目标文件已存在时只补缺失条目——`env` / `model` / `permissions` / 其他 hook / 同一 matcher 下你自己的命令全部原样保留（按 matcher 找条目、按 type+command 去重，重复执行无副作用）。**回收引擎遗留**：命令指向引擎命名空间下的 hook 脚本（`.dockmaster/hooks/`）却不在本轮期望集合里，或者命令是引擎 hook 的调用形态（`node <路径>/hooks/<名字>.mjs`）而脚本已不存在（改名或搬家后的遗骸）的条目会被移除——不会留下每次工具调用都必败的旧命令；宿主自己的 hook 不受影响。
+- **合并式**：目标文件已存在时只补缺失条目——`env` / `model` / `permissions` / 其他 hook / 同一 matcher 下你自己的命令全部原样保留（按 matcher 找条目、按 type+command 去重，重复执行无副作用）。**回收引擎遗留**：命令指向引擎命名空间下的 hook 脚本（`.dockmaster/hooks/`）却不在本轮期望集合里的条目会被移除——引擎 hook 改名或搬家后不会留下每次工具调用都必败的旧命令；宿主自己的 hook 不受影响。「悬空的引擎形态 hook」（命令是 `node <相对路径>/hooks/<名字>.mjs` 而脚本已不在盘上）默认不动，要清用 `host-sync.mjs --prune`。
 - **拒绝覆盖**：目标文件不是合法 JSON、或 `hooks.PreToolUse` 不是数组时直接报错退出，绝不清空用户配置。
 - 改注册的姿势：改 `.dockmaster/hosts/claude.json` → `node .dockmaster/scripts/host-sync.mjs` → 提交两者。只手改 `.claude/settings.json` 会让 `--check` 判红。
 - 可选的用户级兜底（`host-sync.mjs --install-machine`）：本机装一次后，连 `.claude/` 都没拷的项目也受保护。它写 `~/.claude/settings.json`，**不是必需项**，不装不影响项目级守卫。

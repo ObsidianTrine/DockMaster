@@ -667,3 +667,28 @@ test('外层超时预算罩得住整合的全部合法重试：逐张回退的�
     assert.equal(budget, (INTEGRATE_CAS_ATTEMPTS + n) * worst + (INTEGRATE_CAS_ATTEMPTS + 1) * verifyCmdTimeoutMs() + 5 * 60_000);
   }
 });
+
+test('合并列车：--gate 报的 head 在事件账里没有对应门禁记录 → fast-path-only 下 deferred、不落钩；不带 fast-path-only 则回落全量验证', () => {
+  // 2026-12-19 审查：--gate 与环境变量一样谁都能报一个 sha，免验证只认事件账里的记录
+  const port = makePort();
+  try {
+    startAndCommit(port, 'cc-nogate', 'c.txt');
+    const head = gitIn(path.join(port, '.dockmaster', 'worktrees', 'cc-nogate'), ['rev-parse', 'HEAD']);
+    const f = resultFile(port, 'rn.json');
+    const r = runFb(port, ['train', '--result', f, '--fast-path-only', '--gate', `cc-nogate=${head}`, 'cc-nogate']);
+    assert.equal(r.status, 0, r.out);
+    assert.equal(readResult(f).results[0].status, 'deferred', r.out);
+    assert.equal(readResult(f).results[0].reason, 'no_gate_record');
+    assert.equal(portLines(port, 'gate-runs.txt'), 0, 'deferred 不跑门禁');
+    assert.equal(exists(port, 'c.txt'), false, '没有门禁记录不得落钩');
+
+    const f2 = resultFile(port, 'r2.json');
+    const r2 = runFb(port, ['train', '--result', f2, '--gate', `cc-nogate=${head}`, 'cc-nogate']);
+    assert.equal(r2.status, 0, r2.out);
+    assert.equal(readResult(f2).results[0].status, 'merged', '静默点回落全量验证后照常合并');
+    assert.equal(portLines(port, 'gate-runs.txt'), 1, '回落全量验证恰好一次');
+    assert.equal(exists(port, 'c.txt'), true);
+  } finally {
+    cleanupPort(port);
+  }
+});

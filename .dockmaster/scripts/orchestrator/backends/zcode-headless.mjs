@@ -22,6 +22,13 @@ import fs from 'node:fs';
 import { billableTokens } from '../budget.mjs';
 import { workerEnv } from './spawn-support.mjs';
 
+/** zcode worker 子进程的环境：剔掉编排器的控制面变量（见 spawn-support.mjs），再注入红线强制开关——
+ *  zcode worker 以 --mode yolo 运行、没有工具白名单，policy-zcode hook 是它唯一的防线。 */
+export function zcodeWorkerEnv(envPatch, opts) {
+  // 红线开关放在 envPatch 之后：以本后端的决定为准，不受外部覆盖
+  return workerEnv({ ...(envPatch && Object.keys(envPatch).length ? envPatch : {}), ORCH_POLICY_ENFORCE: '1' }, opts);
+}
+
 /** zcode headless prompt 的 argv 长度上限（字符数）：Windows 命令行 ~32KB 防线，
  *  escalation 升档判定与 buildZcodeArgs 校验共用同一口径。 */
 export const ZCODE_PROMPT_LIMIT = 30_000;
@@ -156,7 +163,7 @@ export const zcodeHeadlessBackend = {
         cwd,
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: workerEnv({ ORCH_POLICY_ENFORCE: '1', ...(envPatch && Object.keys(envPatch).length ? envPatch : {}) }),
+        env: zcodeWorkerEnv(envPatch),
       });
       // role 区分 worker/reviewer：resolveBackendName 只认 worker 侧（防异构互审后 retry 静默换船）
       onEvent({ type: 'worker_spawned', role: readonly ? 'reviewer' : 'worker', backend: 'zcode-headless', pid: child.pid });

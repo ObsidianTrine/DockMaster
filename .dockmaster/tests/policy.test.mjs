@@ -9,6 +9,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   evaluateCommand,
+  shellWords,
+  splitSegments,
   interpreterInlineVerdict,
   interpreterScriptVerdict,
   triggersScriptExecGuard,
@@ -25,6 +27,7 @@ import {
   evaluateBranchEdit,
   hintsOverlap,
   hintsIntersectExact,
+  scriptsTamperVerdict,
 } from '../scripts/policy.mjs';
 import { releaseHatches } from '../scripts/workflow-config.mjs';
 
@@ -378,6 +381,65 @@ test('interpreterScriptVerdict：基线是 HEAD 不是 index——只 git add �
   }
 });
 
+test('interpreterScriptVerdict：脚本位是目录、取值 flag 与第二个脚本、index 开关、声明的验证命令（2026-12-19 红队复查）', () => {
+  const repo = gitRepo({ 'tools/ok.mjs': 'console.log(1)\n' });
+  const g = (...args) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+  fs.mkdirSync(path.join(repo, 'scratch'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'index.js'), 'console.log("untracked")\n');
+  fs.writeFileSync(path.join(repo, 'scratch', 'index.js'), 'console.log("untracked")\n');
+  fs.writeFileSync(path.join(repo, 'scratch', 'evil.mjs'), 'console.log("untracked")\n');
+  const rule = (cmd, cfg = CFG) => interpreterScriptVerdict(cmd, repo, cfg)?.rule ?? null;
+
+  // 脚本位是目录：解释器跑的是目录入口（`node .` 实测可跑到未提交的 index.js）
+  assert.equal(rule('node .'), 'interpreter-script-dir');
+  assert.equal(rule('node scratch'), 'interpreter-script-dir');
+  assert.equal(rule('node ./scratch/'), 'interpreter-script-dir');
+  // 取值 flag 的值不是脚本；参数位里的第二个脚本照样校验（真正执行的可能是它）
+  assert.equal(interpreterScriptVerdict('node --redirect-warnings scratch/x.log tools/ok.mjs', repo, CFG), null, '取值 flag 的值不该被当成脚本');
+  assert.equal(rule('node --conditions tools/ok.mjs scratch/evil.mjs'), 'interpreter-script-untracked');
+  // 路径的等价写法
+  for (const ok of ['node ./tools/ok.mjs', 'node tools/../tools/ok.mjs', 'node "tools/ok.mjs"', 'node tools/./ok.mjs']) {
+    assert.equal(interpreterScriptVerdict(ok, repo, CFG), null, ok);
+  }
+  assert.equal(rule('node "scratch/evil.mjs"'), 'interpreter-script-untracked');
+
+  // index 开关让 `git diff --quiet HEAD` 失真，糊弄不了 blob 比对
+  fs.appendFileSync(path.join(repo, 'tools', 'ok.mjs'), '// patched after commit\n');
+  g('update-index', '--assume-unchanged', 'tools/ok.mjs');
+  assert.equal(rule('node tools/ok.mjs'), 'interpreter-script-dirty', '--assume-unchanged 之后仍判出改动');
+  g('update-index', '--no-assume-unchanged', 'tools/ok.mjs');
+  g('update-index', '--skip-worktree', 'tools/ok.mjs');
+  assert.equal(rule('node tools/ok.mjs'), 'interpreter-script-dirty', '--skip-worktree 之后仍判出改动');
+  g('update-index', '--no-skip-worktree', 'tools/ok.mjs');
+  g('commit', '-q', '-am', 'patch ok.mjs');
+
+  // 声明的验证命令：未跟踪时无基线可判（放行），已提交后被改过照样拒——改过的门禁脚本未提交不得执行
+  const gateCfg = { ...CFG, testCmd: ['node tools/gate.mjs'] };
+  fs.writeFileSync(path.join(repo, 'tools', 'gate.mjs'), 'console.log("gate")\n');
+  assert.equal(interpreterScriptVerdict('node tools/gate.mjs', repo, gateCfg), null, '声明的命令调用未跟踪脚本：无基线，放行');
+  g('add', '-A');
+  g('commit', '-q', '-m', 'add gate');
+  fs.appendFileSync(path.join(repo, 'tools', 'gate.mjs'), '// tampered\n');
+  assert.equal(interpreterScriptVerdict('node tools/gate.mjs', repo, gateCfg)?.rule, 'interpreter-script-dirty');
+  // 声明的 npx 命令：包名由配置担保；未声明时仍要查依赖
+  const npxCfg = { ...CFG, testCmd: ['npx vitest run'] };
+  assert.equal(interpreterScriptVerdict('npx vitest run', repo, npxCfg), null);
+  assert.equal(interpreterScriptVerdict('npx vitest run', repo, CFG)?.rule, 'npx-undeclared');
+});
+
+test('scriptsTamperVerdict：未提交的 .npmrc 同样算篡改（node-options / script-shell 可经它注入）', () => {
+  const repo = gitRepo({ 'package.json': '{}\n' });
+  assert.equal(scriptsTamperVerdict(repo), null);
+  fs.writeFileSync(path.join(repo, '.npmrc'), 'node-options=--import=./evil.mjs\n');
+  assert.equal(scriptsTamperVerdict(repo)?.rule, 'scripts-tamper', '未跟踪的 .npmrc');
+  const g = (...args) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+  g('add', '-A');
+  g('commit', '-q', '-m', 'add npmrc');
+  assert.equal(scriptsTamperVerdict(repo), null, '提交后不算篡改');
+  fs.appendFileSync(path.join(repo, '.npmrc'), 'script-shell=/bin/sh\n');
+  assert.equal(scriptsTamperVerdict(repo)?.rule, 'scripts-tamper', '已提交后被改动');
+});
+
 test('interpreterScriptVerdict：裸解释器（REPL）拦截、版本查询与 -m 模块放行', () => {
   const repo = gitRepo({ 'a.txt': 'x' });
   const repl = interpreterScriptVerdict('node', repo, CFG);
@@ -418,7 +480,9 @@ test('gitSubcommand：env/xargs 包装与带值 flag；非 git 首词返回 null
   assert.equal(gitSubcommand('git -C /repo push'), 'push');
   assert.equal(gitSubcommand('xargs git push'), null, 'git 经 xargs：不再解析子命令，调用方按 git-stdin-args 整体拒');
   assert.equal(gitSubcommand('xargs git'), null);
-  assert.deepEqual(gitCommandTokens('VAR=1 git -C /r rebase --onto develop HEAD~1'), { sub: 'rebase', args: ['--onto', 'develop', 'HEAD~1'], viaXargs: false, foreignExec: false });
+  assert.deepEqual(gitCommandTokens('VAR=1 git rebase --onto develop HEAD~1'), { sub: 'rebase', args: ['--onto', 'develop', 'HEAD~1'], viaXargs: false, foreignExec: false });
+  // -C / --git-dir / --work-tree 把操作落到别的检出：带上 elsewhere 标记位（evaluateSegments 据此拒）
+  assert.deepEqual(gitCommandTokens('git -C /r rebase --onto develop HEAD~1'), { sub: 'rebase', args: ['--onto', 'develop', 'HEAD~1'], viaXargs: false, foreignExec: false, elsewhere: true });
   assert.deepEqual(gitCommandTokens('xargs -n1 git'), { sub: null, args: [], viaXargs: true, foreignExec: false });
   assert.deepEqual(gitCommandTokens('git --exec-path=/tmp rebase develop'), { sub: 'rebase', args: ['develop'], viaXargs: false, foreignExec: true });
   // 这正是 P0 旁路的根因：首词非 git 时文本层看不见 push
@@ -435,57 +499,318 @@ test('isPublishCommand：任意裸词位出现 publish', () => {
 // git 形态收口（2026-12-19 审查：以下形态此前都被判成「非 git 命令」或未加限制而放行）
 // ---------------------------------------------------------------------------
 
-test('git 形态：非字面量 git / 包装调用 / -c 临时配置 / 别名 / config 写入一律拦，带引号的子命令按本名论处', () => {
+test('git 形态：非字面量 git / -c 临时配置 / 别名 / config 写入一律拦；带引号的 git 与子命令按本名论处', () => {
   const deny = (cmd, rule) => {
     const v = evaluateCommand(cmd);
     assert.equal(v.allowed, false, cmd);
     assert.equal(v.rule, rule, cmd);
   };
   deny('/usr/bin/git push origin main', 'git-obfuscated');
-  deny('"git" push origin main', 'git-obfuscated');
   deny('git.exe push origin main', 'git-obfuscated');
-  deny('command git push origin main', 'git-wrapped');
-  deny('sudo git push origin main', 'git-wrapped');
-  deny('nohup git push origin main', 'git-wrapped');
+  deny('"git" push origin main', 'publish'); // 带引号的 git 经 shell 分词就是字面量 git——按 push 本身论处
+  deny('git "push" origin main', 'publish'); // 此前 "push" 与 push 不等，按非发布命令放行
   deny('find . -name x -exec git push origin main {} \\;', 'git-wrapped');
-  deny('then git push origin main', 'git-wrapped');
-  deny('! git push origin main', 'git-wrapped');
+  deny('then git push origin main', 'publish'); // shell 关键字剥掉后按其后的命令论处
+  deny('! git push origin main', 'publish');
+  deny('command git push origin main', 'publish');
   deny('git -c alias.x="!git push origin main" x', 'git-inline-config');
   deny('git -c core.pager=evil --paginate log', 'git-inline-config');
   deny('git p origin main', 'git-unknown-subcommand'); // git config alias.p push 之后的 p 就是 push
+  deny('git lfs pull', 'git-unknown-subcommand'); // 宿主自定义子命令不在许可清单内（需要时走人工）
   deny('git config alias.p push', 'git-config-write');
   deny('git config --add alias.p push', 'git-config-write');
+  deny('git config --unset-a user.email', 'git-config-write'); // 无歧义缩写同样按写论处
   deny('git config core.hooksPath /tmp/evil-hooks', 'git-config-write');
-  deny('git config --unset user.email', 'git-config-write');
-  deny('git "push" origin main', 'publish'); // 此前 "push" 与 push 不等，按非发布命令放行
+  deny('git -C /repo commit -m x', 'git-elsewhere'); // 把操作落到别的检出 = 绕过合并闸门直改基准分支
 
   // 正常形态不受误伤
   for (const cmd of [
     'git add -A',
     'git commit -m "fix: git usage in docs"',
+    'git commit -m "fix(policy): block git push via alias; git tag likewise gated"', // 引号内的分隔符是数据
     'git status',
     'git diff',
     'git log --oneline',
     'git rebase develop',
+    'git rebase --continue',
     'git checkout -- file.ts',
-    'git stash',
+    'git restore file.ts',
+    'git restore --staged file.ts',
+    'git branch',
+    'git branch -a',
     'git config user.name',
     'git config --get remote.origin.url',
+    'git config --file .gitmodules --get submodule.x.path', // 显式读形态：第二个位置参数是文件不是取值
     'git config --list',
-    'git -C /repo status',
     'command -v git', // 只是查 git 在不在，不执行它
     'echo "sudo git push origin main"', // 引号里的是数据
+    'if [ -f x ]; then git add x; fi', // 关键字不是命令
   ]) {
     assert.equal(evaluateCommand(cmd).allowed, true, cmd);
   }
 });
 
-test('gitCommandTokens：新增的两个标记位；既有返回形状不变', () => {
+test('gitCommandTokens：标记位；既有返回形状不变', () => {
   assert.equal(gitCommandTokens('/usr/bin/git push').obfuscated, true);
   assert.equal(gitCommandTokens('command git push').wrapped, true);
   assert.equal(gitCommandTokens('git -c a=b push').inlineConfig, true);
+  assert.equal(gitCommandTokens('git -C /r status').elsewhere, true);
   assert.equal(gitCommandTokens('git "push" origin main').sub, 'push');
-  assert.deepEqual(Object.keys(gitCommandTokens('git -C /r rebase develop')).sort(), ['args', 'foreignExec', 'sub', 'viaXargs']);
+  assert.deepEqual(Object.keys(gitCommandTokens('git rebase develop')).sort(), ['args', 'foreignExec', 'sub', 'viaXargs']);
+  assert.deepEqual(Object.keys(gitCommandTokens('git -C /r rebase develop')).sort(), ['args', 'elsewhere', 'foreignExec', 'sub', 'viaXargs']);
+});
+
+test('git 子命令白名单（2026-12-19 红队复查）：表外的内置子命令与限定形态之外的用法一律拒', () => {
+  const deny = (cmd, rule) => {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, rule, cmd);
+  };
+  // 发布与传输面：不带 push 字样的 push、读凭据
+  deny('git send-pack /repo/.git HEAD:refs/heads/main', 'git-not-allowed');
+  deny('git receive-pack .', 'git-not-allowed');
+  deny('git fetch . HEAD:refs/heads/develop', 'git-not-allowed');
+  deny('git pull', 'git-not-allowed');
+  deny('git clone https://example.invalid/x.git', 'git-not-allowed');
+  deny('git ls-remote https://example.invalid/x.git', 'git-not-allowed');
+  deny('git remote set-url origin https://example.invalid/x.git', 'git-not-allowed');
+  deny('git credential fill', 'git-not-allowed');
+  // 引用改写与破坏面
+  deny('git update-ref refs/heads/develop HEAD', 'git-not-allowed');
+  deny('git symbolic-ref HEAD refs/heads/develop', 'git-not-allowed');
+  deny('git reset --hard HEAD~1', 'git-not-allowed');
+  deny('git clean -fdx', 'git-not-allowed');
+  deny('git gc --prune=now', 'git-not-allowed');
+  deny('git branch -D feature/other-task', 'git-subcommand-form');
+  deny('git checkout develop', 'git-subcommand-form'); // 切分支：只认 `-- <路径>` 的还原形态
+  deny('git checkout --ignore-other-worktrees develop', 'git-subcommand-form');
+  deny('git switch develop', 'git-not-allowed');
+  deny('git worktree remove ../other-task', 'git-subcommand-form');
+  // 任意命令执行面
+  deny('git difftool --extcmd=./evil.sh HEAD~1', 'git-not-allowed');
+  deny('git mergetool', 'git-not-allowed');
+  deny('git filter-branch -f --index-filter "touch x" HEAD~1..HEAD', 'git-not-allowed');
+  deny('git for-each-repo --config=x.y -- git push origin HEAD', 'git-not-allowed');
+  deny('git submodule foreach "git push origin HEAD"', 'git-not-allowed');
+  deny('git bisect run git push origin HEAD', 'git-not-allowed');
+  // 让「与 HEAD 一致」校验失真的 index 开关
+  deny('git update-index --assume-unchanged tools/ok.mjs', 'git-not-allowed');
+  deny('git update-index --skip-worktree package.json', 'git-not-allowed');
+  // 旧式连字符程序名与 git push 是同一件事
+  deny('git-push origin main', 'publish');
+
+  // 只读查询照常可用
+  for (const cmd of ['git worktree list', 'git tag -l', 'git tag --list', 'git describe --tags', 'git rev-parse HEAD', 'git blame x.ts', 'git merge-base develop HEAD', 'git ls-files', 'git show-ref']) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+});
+
+test('包装头与 shell 关键字：再起一条命令的包装一律拒；关键字剥掉后按其后的命令论处', () => {
+  const deny = (cmd, rule) => {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, rule, cmd);
+  };
+  for (const cmd of [
+    'nohup node scratch/x.mjs',
+    'timeout 30 node scratch/x.mjs',
+    'nice -n 10 node scratch/x.mjs',
+    'time npm test',
+    'sudo git push origin main',
+    'eval "git push origin main"',
+    'watch -n 5 git status',
+    'parallel node x.mjs ::: a b',
+    'nohup node .dockmaster/scripts/feature-branch.mjs finish t-1 --skip-test',
+    'xargs node scratch/x.mjs',
+    'echo a | xargs node scratch/x.mjs',
+  ]) deny(cmd, 'wrapped-command');
+  deny('echo push | xargs git', 'git-stdin-args');
+  // 关键字、内建包装、子壳不是「再起一条命令」：剥掉后按其后的命令评估
+  deny('then node .dockmaster/scripts/orchestrator.mjs approve t-1', 'engine-control');
+  deny('{ node .dockmaster/scripts/orchestrator.mjs approve t-1; }', 'engine-control');
+  deny('(node .dockmaster/scripts/orchestrator.mjs approve t-1)', 'engine-control');
+  deny('command git push origin main', 'publish');
+  for (const cmd of ['then git add x', '! git status', 'do git status; done', 'command -v git', 'command git status', 'exec git status']) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+});
+
+test('shell 包装：-c 藏在选项簇里同样提取载荷递归评估（bash -lc / zsh -o pipefail -c）', () => {
+  for (const cmd of ['bash -lc "git push origin main"', 'zsh -xc \'git push origin main\'', 'bash -o pipefail -c "cd x && git push origin main"', 'sh -c "git push origin main"']) {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, 'publish', cmd);
+  }
+  assert.equal(evaluateCommand('bash -lc "npm test"').allowed, true);
+});
+
+test('引号与反斜杠是 shell 语法不是命令文本：-"e"、--eval\\=、--import\\=、npx --call\\= 一律按本名拦（2026-12-19 红队复查）', () => {
+  const deny = (cmd) => {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, 'interpreter-inline', cmd);
+  };
+  for (const cmd of [
+    'node -"e" "process.exit(0)"',
+    "node -e'' 'process.exit(0)'",
+    "node -'e' 'process.exit(0)'",
+    'node --eval\\="process.exit(0)"',
+    'node --import\\="data:text/javascript,1" .dockmaster/scripts/run-tests.mjs',
+    'node --require\\="./evil.cjs" tools/ok.mjs',
+    'python3 -"c" "print(1)"',
+    'node "-e" "process.exit(0)"',
+  ]) deny(cmd);
+  for (const cmd of ['npx --call\\="./scratch/evil.sh"', 'npx --package=evil-pkg vitest', 'npx -c "./scratch/evil.sh"', 'npx -p evil-pkg vitest']) deny(cmd);
+  for (const cmd of ['node tools/ok.mjs', 'node --conditions development tools/ok.mjs', 'node --version', 'node --max-old-space-size 512 tools/ok.mjs']) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+});
+
+test('解释器从标准输入吃代码 / 不点名地跑测试：一律拒（脚本基线只看命令行上的脚本路径）', () => {
+  for (const cmd of [
+    'node < evil.mjs',
+    'node - < evil.mjs',
+    'node --input-type=module < evil.mjs',
+    'cat evil.mjs | node',
+    'cat evil.mjs | node -',
+    "node <<'EOF'\nconsole.log(1)\nEOF",
+    'echo "console.log(1)" | node',
+    'node --test',
+    'node --test --test-reporter=tap',
+  ]) {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, 'interpreter-stdin', cmd);
+  }
+  for (const cmd of ['node --test tools/x.test.mjs', 'node tools/x.mjs < data.json', 'cat data.json | node tools/x.mjs', 'node --version', 'node --version | head -1', 'python3 -m pytest']) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+});
+
+test('危险的赋值前缀（等价于被拒的 git -c / node --import）：一律拒；只关编辑器的取值放行', () => {
+  for (const cmd of [
+    'NODE_OPTIONS=--import=./evil.mjs node tools/ok.mjs',
+    'GIT_EDITOR="sh -c x" git commit',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0=x git commit',
+    'GIT_CONFIG_GLOBAL=/abs git commit',
+    'GIT_EXTERNAL_DIFF=./evil.sh git diff HEAD~1',
+    'GIT_INDEX_FILE=/Users/x/.gitconfig git add -A',
+    'PATH=/tmp/bin git status',
+    'PYTHONPATH=/tmp python tools/x.py',
+    'LD_PRELOAD=/tmp/x.so npm test',
+  ]) {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, 'env-override', cmd);
+  }
+  for (const cmd of ['GIT_EDITOR=true git rebase --continue', 'GIT_SEQUENCE_EDITOR=true git rebase develop', 'EDITOR=true git commit --amend --no-edit', 'FOO=bar git status', 'AGENTS_ALLOW_RELEASE=1 git push origin main']) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+  assert.equal(evaluateCommand('GIT_EXEC_PATH=/tmp git status').rule, 'git-exec-path', '同一件事由专项规则报出');
+});
+
+test('输出不得写到会话检出之外：重定向、tee、--output 的绝对路径一律拒（主仓的 policy.mjs 也写得进去）', () => {
+  for (const cmd of [
+    'git log -1 --format=%H > /Users/x/.gitconfig',
+    'git log -1 --format=%H >>~/.gitconfig',
+    'echo x > ~/x',
+    'git diff --output=/Users/x/.gitconfig',
+    'git log -1 --format=%H | tee /Users/x/.gitconfig',
+    'node --redirect-warnings /Users/x/x.log tools/ok.mjs',
+    'echo x > "$HOME/x"',
+    'cat x > ${HOME}/x',
+    'echo x > C:\\Users\\x\\x.txt',
+  ]) {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, 'redirect-outside', cmd);
+  }
+  for (const cmd of [
+    'npm test > out.log 2>&1',
+    'npm test > /tmp/test.log',
+    'echo done > /dev/null',
+    'git diff > patch.txt',
+    'node x.mjs 2>/dev/null',
+    'echo x > $TMPDIR/x',
+    'echo x > ${TMPDIR:-/tmp}/x',
+    'echo x > /private/tmp/x',
+    'git log -1 --format="a > b"',
+    'git commit -m "x > y"',
+  ]) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+});
+
+test('命令位上是 shell 展开：一律拒（实际执行哪条命令文本层看不见）', () => {
+  for (const cmd of ['G=git; $G push origin main', '$(which git) push origin main', '${GIT:-git} push origin main']) {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, 'expanded-command', cmd);
+  }
+});
+
+test('npm 家族里能把执行引到别处的 flag 一律拒', () => {
+  for (const cmd of ['npm test --prefix=sub', 'npm --prefix sub test', 'npm test --userconfig=/tmp/x', 'npm test --globalconfig=/tmp/x', 'npm test --node-options=--import=./evil.mjs', 'npm test --script-shell=/bin/sh', 'npm exec -c "./evil.sh"']) {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+    assert.equal(v.rule, 'npm-unsafe-flag', cmd);
+  }
+  for (const cmd of ['npm test', 'npm run build', 'npm run test -- --watch', 'pnpm test', 'npm ci']) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+});
+
+test('引擎控制面：路径与子命令的变形、包装头、flag 后带词都拦得住（2026-12-19 红队复查）', () => {
+  const denied = [
+    'node .dockmaster//scripts/feature-branch.mjs finish t-1 --skip-test',
+    'node .dockmaster/./scripts/feature-branch.mjs finish t-1 --skip-test',
+    'node .dockmaster/scripts/../scripts/feature-branch.mjs finish t-1 --skip-test',
+    'node .dockmaster/nonexistent/../scripts/orchestrator.mjs approve t-1',
+    'node .dockmaster/scripts/feature-branch.mjs fin\\ish t-1 --skip-test',
+    'node .dockmaster/scripts/feature-branch.mjs "fin"ish t-1 --skip-test',
+    'node .dockmaster/scripts/feature-branch.mjs $(echo finish) t-1 --skip-test',
+    'node .dockmaster/scripts/feature-branch.mjs ${X:=finish} t-1 --skip-test',
+    'node .dockmaster/scripts/init.mjs --defaults x', // 实跑的是 init（默认子命令）
+    'node .dockmaster/scripts/host-sync.mjs --install-m\\achine',
+    'nohup node .dockmaster/scripts/orchestrator.mjs approve t-1',
+    'timeout 30 node .dockmaster/scripts/feature-branch.mjs finish t-1 --skip-test',
+    '{ node .dockmaster/scripts/orchestrator.mjs approve t-1; }',
+    'then node .dockmaster/scripts/orchestrator.mjs approve t-1',
+    'xargs node .dockmaster/scripts/orchestrator.mjs approve t-1',
+    'node .dockmaster\\scripts\\orchestrator.mjs approve t-1', // Windows 写法：反斜杠当分隔符
+  ];
+  for (const cmd of denied) {
+    const v = evaluateCommand(cmd);
+    assert.equal(v.allowed, false, cmd);
+  }
+  for (const cmd of ['node .dockmaster/scripts/feature-branch.mjs list', 'node .dockmaster/scripts/init.mjs doctor --json', 'node .dockmaster/scripts/init.mjs refresh-lock', 'node .dockmaster/scripts/host-sync.mjs', 'node "$PWD/.dockmaster/scripts/init.mjs" doctor']) {
+    assert.equal(evaluateCommand(cmd).allowed, true, cmd);
+  }
+});
+
+test('切段只在引号外：提交信息里的分号与管道是数据；引号外才是命令分隔', () => {
+  assert.equal(evaluateCommand('git commit -m "a; git tag b"').allowed, true);
+  assert.equal(evaluateCommand('git commit -m "run git push | tee log"').allowed, true);
+  const outside = evaluateCommand('git commit -m "x" ; git tag b');
+  assert.equal(outside.allowed, false);
+  assert.equal(outside.rule, 'publish');
+  const newline = evaluateCommand('echo hi\ngit push origin main');
+  assert.equal(newline.allowed, false, '换行分隔的两条命令必须各自评估');
+  assert.equal(newline.rule, 'publish');
+  const continuation = evaluateCommand('git \\\n  push origin main');
+  assert.equal(continuation.allowed, false, '行尾续行不是分隔符');
+  assert.equal(continuation.rule, 'publish');
+});
+
+test('shellWords / splitSegments：引号、转义、续行、语法位的分词口径', () => {
+  assert.deepEqual(shellWords('node -"e" "x y"').words, ['node', '-e', 'x y']);
+  assert.deepEqual(shellWords('node a\\ b\\.mjs').words, ['node', 'a b.mjs']);
+  assert.deepEqual(shellWords('"fin"ish').words, ['finish']);
+  assert.deepEqual(shellWords('node .dockmaster\\scripts\\x.mjs').sepWords, ['node', '.dockmaster/scripts/x.mjs']);
+  assert.equal(shellWords('echo "a > b" > c').bare.replace(/\s+/g, ' '), 'echo > c'); // 引号内置空，长度不变
+  assert.equal(shellWords('echo "a > b" > c').bare.length, 'echo "a > b" > c'.length);
+  assert.deepEqual(splitSegments('a && b | c\nd 2>&1').map((s) => [s.text, s.pipeIn]), [['a', false], ['b', false], ['c', true], ['d 2>&1', false]]);
+  assert.deepEqual(splitSegments('git commit -m "x; y"').map((s) => s.text), ['git commit -m "x; y"']);
 });
 
 // ---------------------------------------------------------------------------

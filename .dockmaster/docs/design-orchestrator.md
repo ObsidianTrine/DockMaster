@@ -409,6 +409,8 @@ worker 报告 done
 
 ```
 .dockmaster/scripts/policy.mjs        ← 单一事实来源（零依赖，规则硬编码不可配置关闭）
+│   判定地基（2026-12-19 安全加固）：按 shell 分词取词（引号与反斜杠是语法不是文本——
+│   `node -"e"` 就是 -e、`fin\ish` 就是 finish），按引号状态切段（引号内的 ; | 是数据）
 ├─ evaluateCommand(cmd)              Bash 红线：发布动作（git push/tag、npm publish）、
 │                                    受保护端口（kill/启动监听/listen 绑定）；
 │                                    rebase-args：git rebase 只放行「同步当前检出的分支」的形态
@@ -417,8 +419,19 @@ worker 报告 done
 │                                    缩写 / 引号 / 环境变量前缀 / --opt=value 等变形同样识别）；
 │                                    git-stdin-args：git 经 xargs 调用的形态一律拒；
 │                                    git-exec-path：--exec-path / GIT_EXEC_PATH 指定别处 git 可执行目录的拒；
-│                                    git-obfuscated：git 本体不是字面量 git（绝对路径 / 带引号 / git.exe）的拒；
-│                                    git-wrapped：git 经 command / sudo / find -exec / then … 间接调用的拒；
+│                                    git-obfuscated：git 本体不是字面量 git（绝对路径 / git.exe）的拒；
+│                                    git-not-allowed：白名单之外的内置子命令的拒（白名单 = add / commit / diff /
+│                                    status / log / show / rebase 与只读查询；send-pack / fetch / update-ref / reset /
+│                                    clean / difftool / filter-branch / update-index … 都在表外）；
+│                                    git-subcommand-form：checkout / branch / worktree 限定形态之外的拒；
+│                                    git-elsewhere：-C / --git-dir / --work-tree 把操作落到别的检出的拒；
+│                                    wrapped-command：经 sudo / nohup / time / timeout / nice / eval / xargs 等包装头
+│                                    再起命令的拒（shell 关键字与 command / exec 剥掉后按其后的命令判定）；
+│                                    expanded-command：命令位是变量 / 命令展开的拒；
+│                                    env-override：危险赋值前缀的拒（GIT_EDITOR / GIT_CONFIG_* / NODE_OPTIONS /
+│                                    PATH …，只关编辑器的 GIT_EDITOR=true 放行）；
+│                                    redirect-outside：输出重定向 / tee / --output 写到会话检出之外的拒；
+│                                    npm-unsafe-flag：npm 的 --prefix / --userconfig / --node-options / --script-shell 的拒；
 │                                    git-inline-config：带 -c / --config-env 临时配置的拒（可改写别名 / 编辑器 / 分页器）；
 │                                    git-unknown-subcommand：别名与自定义子命令的拒（`git config alias.p push` 后的 `git p`）；
 │                                    git-config-write：git config 写入的拒（可植入别名、把 core.hooksPath 指向自己写的 hook）；
@@ -426,8 +439,10 @@ worker 报告 done
 │                                    train·backport / init 接入类子命令（init·new·upgrade·migrate）/
 │                                    host-sync --install-machine 的拒——状态机与合并闸门不归 worker 自己执笔
 │                                    （doctor / refresh-lock / 项目级 host-sync 放行：只写本检出、进 diff 受审）；
-│                                    interpreter-script-*：解释器执行的脚本必须已提交进 HEAD 且未被再改动
-│                                    （基线是 HEAD 不是 index——worker 白名单含 git add）
+│                                    interpreter-script-*：解释器执行的脚本必须已提交进 HEAD 且与 HEAD 是同一个
+│                                    blob（基线是 HEAD 不是 index——worker 白名单含 git add；比 blob 而不走
+│                                    git diff，index 的 assume-unchanged 开关糊弄不了它）；
+│                                    interpreter-stdin：解释器从标准输入吃代码 / 不点名 --test 的拒
 ├─ evaluateBranchEdit(...)           分支保护：受保护分支直改拒绝（.md 在合并目标分支放行）；
 │                                    worktree 内编辑与仓库外文件放行（路径归一化比对）
 ├─ classifyChange(files) → L0–L3    改动分级（自动合并的裁决原语）：
@@ -445,6 +460,8 @@ worker 报告 done
 ```
 
 - **reviewer 会话权限层强制只读**（不只靠 prompt 自觉）：`backend.spawn` 的 `readonly` 选项——见 §6.7。
+- **三个入口同两层**：policy-worker（claude worker）、policy-zcode、policy-dispatch（机器级）都是「文本层 evaluateCommand + 环境层 interpreterScriptVerdict / scriptsTamperVerdict」——2026-12-19 审查前只有 policy-worker 接了环境层，未提交脚本在 zcode / dsh worker 里完全放行。裁决引擎抛异常时 policy-worker / policy-zcode exit 2（fail-closed：以崩溃码退出对 hook runner 是放行）；policy-dispatch 沿用 fail-open 并留痕（机器级共享 hook，不让红线引擎的故障卡死整台机器的会话）。
+- **文本策略的边界（如实记）**：它判定的是命令文本，追不上完整 shell 语义，也管不到 worker 用 Write 工具写出来、自己 `git commit` 进去的脚本（执行发生在审查之前）与「已提交的测试运行器把未跟踪测试文件跑一遍」。发布红线的硬防线仍应是进程之外的：worker 不持有 push 凭据、远端分支保护、主仓 `core.hooksPath` 下的 pre-push、无网络出口的沙箱。
 - **matcher 双形态**：Windows 下 Bash+PowerShell 白名单/红线/hook matcher 一律双形态（§6.4）。
 - **注册方式**：orchestrator 启动 worker 时生成临时 settings 文件（`hooks: { PreToolUse: [{ matcher: "Bash", hooks: [...] }] }`），经 `claude --settings <file>` **只注入 worker 会话**；绝不写进项目级 `.claude/settings.json`。现有 guard-base hook（Edit/Write matcher）与 policy-worker（Bash matcher）覆盖面互补、互不替代。
 - 测试防线（工具链自测在位时）：guard-base 行为锁定测试（真实 git 仓库拓扑：受保护分支直改拦 / feature 放行 / worktree 放行 / escape hatch）、policy-worker 端到端（拦截+审计落盘）、policy 引擎单测。重构护栏行为逐字不变——它是所有会话（含人工）的分支保护，回归代价最高。

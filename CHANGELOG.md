@@ -9,23 +9,26 @@
 
 ### 安全
 
-- **worker 现写现跑的脚本不再能绕过发布红线**（此前脚本只要 `git add` 进暂存区就能执行，未提交的脚本可以夹带 push/tag；现在必须已提交且未被再改动）。
-- **worker 会话拦截更多 git 伪装形态**（绝对路径或带引号的 git、经 `command`/`sudo`/`find -exec` 包装的 git、`git -c` 临时配置、别名、`git config` 写入；此前这些都被当作「非 git 命令」放行）。
-- **worker 不得直接调用引擎控制面**（`orchestrator.mjs`、`feature-branch.mjs` 的合并类子命令、`init.mjs` 的接入类子命令、`host-sync --install-machine` 在自治会话里被拒——批准与合并只属于编排器闭环与人工）。
-- **指令面与守卫自身不再自动合并**（`AGENTS.md`/`CLAUDE.md`、`.dockmaster/` 下的 workflows、conventions、project/memory、tests、hosts、project/gate 与引擎锁文件改为需人工批准；`corePaths` 的目录条目按前缀生效）。
+- **worker 现写现跑的脚本不再能绕过发布红线**（此前脚本只要 `git add` 进暂存区就能执行，未提交的脚本可以夹带 push/tag；现在必须已提交且与 HEAD 是同一个 blob，脚本位是目录、经标准输入传代码、不点名的 `node --test` 同样拒，且对 zcode / dsh 的 worker 同样生效）。
+- **自治会话的 git 子命令改为白名单**（许可 `add / commit / diff / status / log / show / rebase` 与只读查询；此前只拒 push / tag 两个名字，`git send-pack` 就能把发布分支挪走，`git difftool --extcmd` 是任意命令执行；自定义子命令如 `git lfs` 需要时走人工）。
+- **自治会话拦住一批间接执行与写出的形态**（引号与反斜杠变形如 `node -"e"`、`sudo / nohup / timeout` 等包装头、命令位上的变量展开、`git -c`、危险的赋值前缀如 `GIT_EDITOR` / `NODE_OPTIONS`、输出重定向到会话检出之外、npx 的 `--call / --package`、npm 的 `--prefix / --node-options` 等）。
+- **worker 不得直接调用引擎控制面**（`orchestrator.mjs`、`feature-branch.mjs` 的合并类子命令、`init.mjs` 的接入类子命令、`host-sync --install-machine` 在自治会话里被拒，路径与子命令的变形同样拦——批准与合并只属于编排器闭环与人工）。
+- **指令面与守卫自身不再自动合并**（`AGENTS.md` / `CLAUDE.md`、`.dockmaster/` 下的 workflows、conventions、project/memory、tests、hosts、project/gate 与引擎锁文件改为需人工批准；`corePaths` 的目录条目按前缀生效）。
 - **门禁快捷路径核对事件账**（`finish --skip-test` 只在事件账里有对应门禁记录时才免验证；此前报一个 sha 就能跳过验证）。
-- **`autoApprove` 缺省关闭**（「超时即替人批准合并」改为显式启用；此前缺省开，`init new` 生成的宿主配置漏配即生效）。
+- **autoApprove 缺省关闭**（「超时即替人批准合并」改为显式启用；此前缺省开，`init new` 生成的宿主配置漏配即生效）。
 - **审查裁决不被埋入的汇总行压低**（输出里多条 `REVIEW_SUMMARY` 并存时逐项取最大；此前取第一处匹配，diff 里埋一行 `blockers=0` 就能吞掉阻塞项）。
 - **worker 子进程不再继承编排器的审批凭据与外发通道**（飞书审批 token、webhook、管理 token、调度锁豁免标记不下传；调研与仲裁会话在所有后端上都显式只读）。
-- **引擎锁不再被 `init` 洗白**（`init`/`new`/`upgrade` 只补缺不重签，重签只属于 `refresh-lock`；`upgrade` 以引擎源的锁为基线，源改过未重签则拒绝升级）。
+- **引擎锁不再被 `init` 洗白**（`init` / `new` 只补缺不重签，重签只属于 `refresh-lock`；`upgrade` 以引擎源的锁为基线，源改过未重签或没有锁则在写入任何文件之前拒绝）。
 - **push 审查门禁对 `git -c` 保守处理**（带临时配置的 push 不再按「只推当前分支」放行）。
+- **策略 hook 在裁决引擎出错时不再放行**（此前畸形输入会让 hook 以崩溃码退出，对宿主等于放行；现在按拦截处理）。
 
 ### 修复
 
-- **worker 进程树的孙进程不再成为孤儿**（组长先退出时也补发 SIGKILL；此前只有组长还活着才升级，忽略 SIGTERM 的孙进程会一直留着）。
-- **装依赖期间任务锁心跳不再停更**（依赖安装改为异步；此前同步执行会冻结心跳，超过 60 秒即被别的进程判为陈锁接管，出现两个 worker 写同一个 worktree）。
-- **向 CLI 写入大 prompt 不再崩溃整个 run 进程**（stdin 管道先断时的 EPIPE 转为启动失败走重试）。
-- **宿主配置里的失效 hook 被自动回收**（引擎 hook 改名或搬家后，`host-sync` 会移除指向旧脚本的旧命令；此前只增不删，旧命令每次工具调用都先失败一次）。
+- **worker 进程树的孙进程不再成为孤儿**（Unix：组长先退出时也等到宽限期后对整组补 SIGKILL；此前只有组长还活着才升级，忽略 SIGTERM 的孙进程会一直留着）。
+- **装依赖期间任务锁心跳不再停更，挂死会超时终止**（依赖安装改为异步并设 30 分钟超时；此前同步执行会冻结心跳，超过 60 秒即被别的进程判为陈锁接管，出现两个 worker 写同一个 worktree）。
+- **向 CLI 写入大 prompt 不再崩溃整个 run 进程**（stdin 管道先断只记录，结局仍由 CLI 的退出码与输出给出，重试逻辑照常）。
+- **宿主配置里引擎遗留的失效 hook 被回收**（指向 `.dockmaster/hooks/` 却不在当前描述里的旧命令在同步时移除；「悬空的引擎形态 hook」要清用新增的 `host-sync --prune`，已有仓库升级后跑一次即可）。
+- **提交信息里的 `; git tag …` 不再被误拦**（命令按引号状态切段，引号内的分隔符是数据）。
 
 ## [1.0.0] - 2026-12-17
 

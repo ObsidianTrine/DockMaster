@@ -116,7 +116,7 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
   const root = queueRoot(repoRoot);
   ensureQueue(root);
   const cfg = loadWorkflowConfig(repoRoot);
-  const aa = cfg.autoApprove ?? { enabled: true, timeoutMinutes: 3, maxAutoRetry: 1, specBuild: { enabled: false } };
+  const aa = cfg.autoApprove ?? { enabled: false, timeoutMinutes: 3, maxAutoRetry: 1, specBuild: { enabled: false } };
   let timeoutMinutes = aa.timeoutMinutes;
   if (opts.timeout !== undefined) {
     if (!Number.isInteger(opts.timeout) || opts.timeout <= 0) {

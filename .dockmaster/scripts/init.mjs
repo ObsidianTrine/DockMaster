@@ -822,6 +822,22 @@ function cmdUpgrade(repoRoot, flags) {
   if (!fs.existsSync(path.join(srcAgents, 'engine-manifest.json'))) die(`${srcAgents} 不是引擎模板（缺 engine-manifest.json）`);
 
   const srcManifest = readJson(path.join(srcAgents, 'engine-manifest.json'));
+
+  // 引擎源的锁先过校验，再动目标的任何文件（2026-12-19 审查：此前「拒绝升级」发生在所有写入之后，
+  // 目标已被改成半完成状态）：
+  //   - 没有锁 = 不是完整的引擎发行面（完整的发行面自带锁），不能当基线；
+  //   - 锁与源自己的引擎文件不一致 = 源改过未重签，同样不能当基线——否则 upgrade 就成了
+  //     把任意改动盖成新基线的通道。
+  const srcRoot = path.dirname(srcAgents);
+  const srcLock = readLock(srcRoot);
+  if (!srcLock) {
+    die(`${srcAgents} 没有 engine.lock.json——不是完整的引擎发行面，拒绝升级。先在引擎源里生成锁（node .dockmaster/scripts/init.mjs refresh-lock）再试。`);
+  }
+  const sv = verifyLock(srcRoot, srcManifest);
+  if (!sv.ok) {
+    die(`引擎源自身的锁与引擎文件不一致（missing=${sv.missing.length} changed=${sv.changed.length} extra=${sv.extra.length}），拒绝以它为基线升级。先在引擎源里确认 diff 并重签（node .dockmaster/scripts/init.mjs refresh-lock），或换一个干净的引擎源。`);
+  }
+
   let dstManifest = null;
   try {
     dstManifest = readJson(path.join(repoRoot, '.dockmaster', 'engine-manifest.json'));
@@ -859,8 +875,9 @@ function cmdUpgrade(repoRoot, flags) {
       baseline: dstManifest?.portabilityLint?.baseline ?? srcManifest.portabilityLint?.baseline ?? '.dockmaster/portability-baseline.json',
     },
   };
-  if (!dryRun) atomicWriteText(path.join(repoRoot, '.dockmaster', 'engine-manifest.json'), `${JSON.stringify(mergedManifest, null, 2)}\n`);
-  copied.push('.dockmaster/engine-manifest.json');
+  const manifestRel = '.dockmaster/engine-manifest.json';
+  if (!dryRun) atomicWriteText(path.join(repoRoot, manifestRel), `${JSON.stringify(mergedManifest, null, 2)}\n`);
+  copied.push(manifestRel);
 
   console.log(`${dryRun ? '· [dry-run] 将更新' : '✓ 已更新'}引擎面 ${copied.length} 个文件（来自 ${srcAgents}）`);
   if (skipped.length) console.log(`· 跳过项目面 ${skipped.length} 项：${skipped.slice(0, 8).join(', ')}${skipped.length > 8 ? '…' : ''}`);
@@ -869,21 +886,13 @@ function cmdUpgrade(repoRoot, flags) {
   const m = migrateConfig(repoRoot, { dryRun });
   if (m.ok && m.added.length) console.log(`${dryRun ? '· [dry-run] 将补齐' : '✓ 已补齐'}配置键：${m.added.join(', ')}`);
   if (!dryRun) registerHooks(repoRoot);
-  // 引擎换完后的锁：基线取自引擎源，而不是对「刚拷进来的文件」现算——现算等于把拷贝结果
-  // 无论对错都盖成新基线（2026-12-19 审查）。源自身的锁必须先与源的引擎文件一致，否则
-  // 源处于「改过未重签」状态，不能当基线用。源没有锁（更早的引擎）时才对目标现算。
-  const srcRoot = path.dirname(srcAgents);
-  const srcLock = readLock(srcRoot);
-  if (srcLock) {
-    const sv = verifyLock(srcRoot, srcManifest);
-    if (!sv.ok) {
-      die(`引擎源自身的锁与引擎文件不一致（missing=${sv.missing.length} changed=${sv.changed.length} extra=${sv.extra.length}），拒绝以它为基线升级。先在引擎源里确认 diff 并重签（node .dockmaster/scripts/init.mjs refresh-lock），或换一个干净的引擎源。`);
-    }
-    if (!dryRun) writeLock(repoRoot, srcLock);
-    console.log(`${dryRun ? '· [dry-run] 将写' : '✓ 已写'}引擎锁（基线取自引擎源；${Object.keys(srcLock.files ?? {}).length} 个文件）`);
-  } else {
-    reportEngineLock(ensureEngineLock(repoRoot, { dryRun }), dryRun);
-  }
+  // 锁的基线取引擎源的 files，只把 manifest 这一项换成目标合并后 manifest 的哈希：目标的
+  // manifest = 源的引擎面 + 目标自己的 project 段与基线路径，与源的 manifest 不是同一份，而锁把
+  // manifest 自身也哈希了（2026-12-19 审查：原样照抄源的锁，升级后 doctor 必红）。其余条目保持
+  // 源的——拷贝不完整时 doctor 会报 missing，而不是被「对目标现算」盖成新基线。
+  const manifestHash = computeEngineLock(repoRoot, mergedManifest).files[manifestRel];
+  if (!dryRun) writeLock(repoRoot, { ...srcLock, generatedAt: new Date().toISOString(), files: { ...srcLock.files, [manifestRel]: manifestHash } });
+  console.log(`${dryRun ? '· [dry-run] 将写' : '✓ 已写'}引擎锁（基线取自引擎源；${Object.keys(srcLock.files ?? {}).length} 个文件）`);
   console.log('下一步：node .dockmaster/scripts/init.mjs doctor');
 }
 

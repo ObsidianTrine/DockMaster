@@ -176,6 +176,24 @@ try {
   process.exit(0);
 }
 if (verdict.allowed) {
+  // 环境层与 policy-worker 同口径（2026-12-19 审查：此前只有文本层，未提交脚本在经本 dispatcher
+  // 的 zcode / dsh worker 里完全放行）：被执行的脚本必须已提交进 HEAD 且未被再改动，
+  // 脚本执行类命令还要过 package.json / .npmrc 的篡改校验。异常沿用本文件的 fail-open 语义。
+  let env = null;
+  try {
+    env = policy.interpreterScriptVerdict(cmd, cwd)
+      ?? (policy.triggersScriptExecGuard(cmd) ? policy.scriptsTamperVerdict(cwd) : null);
+  } catch (e) {
+    console.error(`[policy-dispatch] 环境校验异常（已放行，检查 git 是否可用）：${e?.message ?? e}`);
+    process.exit(0);
+  }
+  if (env) {
+    policy.audit({ hook: 'policy-dispatch', tool: 'Bash', decision: 'blocked', reason: env.reason, target: cmd.slice(0, 200) });
+    console.error(
+      `[policy-dispatch] 已拦截（项目：${projectRoot}）：${env.reason}\n${env.advice ?? ''}`.trimEnd()
+    );
+    process.exit(2);
+  }
   policy.audit({ hook: 'policy-dispatch', tool: 'Bash', decision: 'allowed', target: cmd.slice(0, 200) });
   process.exit(0);
 }

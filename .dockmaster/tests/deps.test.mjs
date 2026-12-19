@@ -57,6 +57,16 @@ test('依赖已就绪（node_modules 在场）直接跳过', async () => {
   assert.equal(called, 0);
 });
 
+test('装依赖挂死不会永久持有任务锁：到点终止并 bail（异步化之后陈锁接管不再发生，超时是唯一的出口）', async () => {
+  const wt = worktree({ 'package.json': '{}' });
+  const dies = [];
+  const started = Date.now();
+  await installWorkspaceDeps(wt, 't-7', { setupCmd: 'node -e "setTimeout(() => {}, 60000)"', timeoutMs: 400, log: () => {}, die: (msg) => dies.push(msg) });
+  assert.equal(dies.length, 1);
+  assert.match(dies[0], /未结束，已终止/);
+  assert.ok(Date.now() - started < 15_000, '挂死的命令应被及时终止');
+});
+
 test('安装期间主线程事件循环不被冻结：任务锁的心跳定时器照常跳动（回归）', { skip: process.platform === 'win32' && 'Windows 上 shell 语义不同，心跳属性由同一实现保证' }, async () => {
   const wt = worktree({ 'package.json': '{}' });
   let beats = 0;

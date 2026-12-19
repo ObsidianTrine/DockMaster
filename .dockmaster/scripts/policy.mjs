@@ -165,6 +165,7 @@ export function shellWords(seg) {
   let cur = '';
   let sep = '';
   let quote = null;
+  let ansiC = false; // $'…'（bash / zsh / ksh）：引号里的反斜杠转义会被解释
   const push = () => {
     if (cur !== '') { words.push(cur); sepWords.push(sep); }
     cur = '';
@@ -173,8 +174,13 @@ export function shellWords(seg) {
   for (let k = 0; k < n; k++) {
     const c = s[k];
     if (quote === "'") {
-      if (c === "'") quote = null;
-      else { cur += c; sep += c; }
+      if (c === "'") { quote = null; ansiC = false; }
+      else if (ansiC && c === '\\' && k + 1 < n) {
+        const d = ansiEscape(s, k + 1);
+        cur += d.ch;
+        sep += d.ch;
+        k += d.len;
+      } else { cur += c; sep += c; }
       continue;
     }
     if (quote === '"') {
@@ -183,6 +189,8 @@ export function shellWords(seg) {
       else { cur += c; sep += c; }
       continue;
     }
+    // $'…' / $"…"：按对应的引号处理，$ 只是引用方式的前缀（`node $'-e'` 到 shell 那里就是 -e）
+    if (c === '$' && (s[k + 1] === "'" || s[k + 1] === '"')) { quote = s[k + 1]; ansiC = s[k + 1] === "'"; k += 1; continue; }
     if (c === "'" || c === '"') { quote = c; continue; }
     if (c === '\\' && k + 1 < n) {
       if (s[k + 1] === '\n') { k += 1; continue; } // 行尾续行：整体消失，不留分隔符
@@ -198,6 +206,21 @@ export function shellWords(seg) {
   }
   push();
   return { words, sepWords, bare: bareChars.join('') };
+}
+
+/** $'…' 里的反斜杠转义（\n \t \xHH \uHHHH …）：返回解码后的字符与消耗的长度。 */
+function ansiEscape(str, i) {
+  const c = str[i];
+  const simple = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', f: '\f', v: '\v', e: '\x1b', '\\': '\\', "'": "'", '"': '"' };
+  if (c in simple) return { ch: simple[c], len: 1 };
+  if (c === 'x' || c === 'u' || c === 'U') {
+    const hex = str.slice(i + 1, i + 1 + (c === 'x' ? 2 : c === 'u' ? 4 : 8));
+    if (/^[0-9a-fA-F]+$/.test(hex)) {
+      const code = parseInt(hex, 16);
+      return { ch: code <= 0x7f ? String.fromCharCode(code) : '\ufffd', len: 1 + hex.length };
+    }
+  }
+  return { ch: c, len: 1 };
 }
 
 /**
@@ -233,7 +256,15 @@ const SHELL_BUILTIN_RE = /^(?:command|builtin|exec)$/;
  * nice -n <值> <命令>……），文本层解析不可靠——自治会话里一律拒（2026-12-19 红队复查：
  * `nohup node x`、`timeout 30 node x` 让解释器规则与引擎控制面规则整体落空）。
  */
-const COMMAND_WRAPPER_RE = /^(?:sudo|doas|nohup|time|nice|eval|watch|timeout|parallel|script|strace|ltrace|su|pkexec|caffeinate|arch|setsid|stdbuf|ionice|taskset|chrt|prlimit|flock|unshare|nsenter|systemd-run|firejail|proxychains|proxychains4|torsocks|torify|open|start|Start-Process|Start-Job|Start-ThreadJob)$/i;
+const COMMAND_WRAPPER_RE = /^(?:sudo|doas|nohup|time|nice|eval|watch|timeout|parallel|script|strace|ltrace|su|pkexec|caffeinate|arch|setsid|stdbuf|ionice|taskset|chrt|prlimit|flock|unshare|nsenter|systemd-run|firejail|proxychains|proxychains4|torsocks|torify|open|start|Start-Process|Start-Job|Start-ThreadJob|iex|Invoke-Expression|icm|Invoke-Command)$/i;
+/** 「对其结果再执行一条命令」的谓词：find 家族的 -exec 系——被执行命令的语法依赖位置，文本层不解析。 */
+const EXEC_PREDICATE_RE = /^-(?:exec|execdir|ok|okdir)$/i;
+/** 词里的 shell 展开（$VAR、${…}、$(…)、反引号）。判定 flag / 子命令是否「由展开拼成」时先去掉它：
+ *  `-e$X`、`${X}-e`、`--import=$X` 在变量为空时就是 -e / --import=。 */
+const EXPANSION_RE = /\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_@#*?$!-][A-Za-z0-9_]*|`[^`]*`/g;
+const stripExpansions = (t) => String(t ?? '').replace(EXPANSION_RE, '');
+const hasExpansion = (t) => /[$`]/.test(String(t ?? ''));
+
 const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const isAssignment = (t) => ASSIGNMENT_RE.test(String(t ?? ''));
 
@@ -258,6 +289,9 @@ const DASHED_GIT_RE = /^git-([a-z][a-z-]*)(?:\.exe)?$/i;
 const GIT_WRAP_HEAD_RE = /^(?:command|exec|builtin|sudo|doas|nohup|time|nice|eval|watch|timeout|parallel|then|do|else|elif|!|\{)$/i;
 /** find 家族的执行谓词：`find . -exec git push {} \;`——git 紧跟在谓词之后。 */
 const GIT_EXEC_PREDICATE_RE = /^-(?:exec|execdir|ok|okdir)$/i;
+
+/** 段内是否出现 find 家族的执行谓词（-exec 及其变体）。 */
+const effHasExecPredicate = (ws) => ws.some((t) => EXEC_PREDICATE_RE.test(t));
 
 /** 能执行代码的目标词：解释器、npx、npm 家族、git、引擎脚本、脚本文件。xargs 之后出现即拒。 */
 function isCodeLauncher(word) {
@@ -655,10 +689,13 @@ export function interpreterInlineVerdict(seg) {
     if (sub && /^(?:eval|repl)$/i.test(sub)) return deny(sub, '携带内联代码子命令');
   }
   for (const t of rest) {
-    // 词已经过 shell 分词：-"e"、-e''、--eval\=… 到这里都是 -e / --eval=…（2026-12-19 红队复查的击穿形态）
-    if (INLINE_FLAG_RE.test(t) || INLINE_ATTACHED_RE.test(t)) return deny(t, '携带内联代码 flag');
-    // npx：-c/--call 执行一段命令串，-p/--package 改写包来源（绕开「必须是已声明依赖」的检查）
-    if (isNpx && /^--?(?:c|call|p|package)(?:=|$)/i.test(t)) return deny(t, '用');
+    // 词已经过 shell 分词：-"e"、-e''、--eval\=…、$'-e' 到这里都是 -e / --eval=…（2026-12-19 红队复查的击穿形态）。
+    // 再按「去掉展开后的词形」判一遍：-e$EMPTY、${X}-e、--import=$X 在变量为空时就是内联 flag
+    for (const form of new Set([t, stripExpansions(t)])) {
+      if (INLINE_FLAG_RE.test(form) || INLINE_ATTACHED_RE.test(form)) return deny(t, '携带内联代码 flag');
+      // npx：-c/--call 执行一段命令串，-p/--package 改写包来源（绕开「必须是已声明依赖」的检查）
+      if (isNpx && /^--?(?:c|call|p|package)(?:=|$)/i.test(form)) return deny(t, '用');
+    }
   }
   return null;
 }
@@ -680,9 +717,11 @@ export function interpreterScriptVerdict(cmd, sessionCwd, cfg = loadWorkflowConf
   const { i } = envPrefixSpan(words, 0);
   const head = basename(words[i] ?? '');
   const isNpx = NPX_RE.test(head);
-  if (!INTERPRETER_RE.test(head) && !isNpx) return null;
+  const shellLike = SHELL_HEAD_RE.test(head); // `bash <脚本>`、`source <脚本>`：执行的脚本文件同样过基线
+  if (!INTERPRETER_RE.test(head) && !isNpx && !shellLike) return null;
   const rest = words.slice(i + 1).filter(Boolean);
   if (!rest.length) {
+    if (shellLike) return null; // 裸 shell 无 stdin 来源：管道 / 重定向形态已由文本层拦下
     return {
       allowed: false,
       rule: 'interpreter-repl',
@@ -706,6 +745,13 @@ export function interpreterScriptVerdict(cmd, sessionCwd, cfg = loadWorkflowConf
   if (!sessionCwd) return null;
   const top = gitToplevel(sessionCwd);
   if (!top) return null; // 非仓库会话：无基线可校验，跳过（测试临时目录零回归）
+  if (shellLike) {
+    // shell：第一个位置参数就是要执行的脚本（-c <文本> 的载荷由文本层递归评估，这里不管）
+    if (rest[0] !== undefined && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(rest[0])) return null;
+    const script = rest.find((t) => t !== '-' && !t.startsWith('-') && !/^(?:[\d*]*&?)[<>]/.test(t));
+    if (!script) return null;
+    return scriptBaselineVerdict(head, script, { sessionCwd, top, declared: isDeclared });
+  }
   const positional = rest.filter((t) => t !== '-' && !t.startsWith('-'));
   // 脚本位上是目录（含 `.` / `..`）：解释器会跑它的入口文件，看不出跑的是哪份脚本（`node .` 实测可跑未提交的 index.js）
   const first = positional[0];
@@ -1043,8 +1089,41 @@ function portViolation(seg, ports, cfg) {
   return null;
 }
 
+/** shell 与「执行一段脚本文本」的内建：sh 家族、source、`.`。 */
+const SHELL_HEAD_RE = /^(?:sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|source|\.)(?:\.exe)?$/i;
+
+/** 重定向词（`<`、`2>`、`<<EOF`）与「后面跟写入目标」的重定向算子（`>`、`>>`、`2>`）。 */
+const REDIRECT_WORD_RE = /^(?:[\d*]*&?)[<>]/;
+const REDIRECT_TAKES_TARGET_RE = /^(?:[\d*]*&?)[<>]+\|?$/;
+
 /**
- * Bash 命令红线裁决。返回 { allowed, rule?, reason? }。
+ * 裸 shell 从标准输入吃代码：`curl … | sh`、`sh < x.sh`、`bash <<EOF`、`source <(…)`——文本策略只管
+ * git / 解释器 / npm 时，这是最直接的任意代码入口（2026-12-19 复查补入）。
+ *   - `-c <文本>`：不在这里拦，载荷由 shellWrapperPayload 递归评估；
+ *   - `bash <脚本>`、`source <脚本>`：脚本文件归环境层的基线校验（必须已提交且未被再改动）。
+ */
+function shellInputVerdict(words, bare, pipeIn) {
+  const head = basename(words[0] ?? '');
+  if (!SHELL_HEAD_RE.test(head)) return null;
+  const rest = words.slice(1);
+  const isSource = head === 'source' || head === '.';
+  if (!isSource && rest[0] !== undefined && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(rest[0])) return null;
+  const deny = (what) => ({
+    allowed: false,
+    rule: 'interpreter-stdin',
+    reason: `${head} ${what}——代码不经过脚本基线校验（未提交的脚本、网络下载的脚本由此执行），一律拦截`,
+    advice: '把要执行的内容写成已提交的脚本文件并写明路径。',
+  });
+  if (/<\(/.test(bare)) return deny('执行的脚本是进程替换'); // source <(…)、bash <(…)
+  const positional = rest.filter((t, k) => t !== '-' && !t.startsWith('-') && !REDIRECT_WORD_RE.test(t) && !(k > 0 && REDIRECT_TAKES_TARGET_RE.test(rest[k - 1])));
+  if (!positional.length) return pipeIn || /</.test(bare) ? deny('从标准输入吃代码') : null;
+  const script = positional[0];
+  if (script === '-' || /^\/dev\/(?:stdin|fd\/)/.test(script)) return deny('执行的脚本是标准输入设备');
+  return null;
+}
+
+/**
+ * Bash 命令红线裁决。返回 { allowed, rule?, reason? }.
  * 覆盖：发布动作（push/tag/publish，人工授权制）、受保护端口（workflow.json protectedPorts）。
  */
 /** npm 家族里能把执行引到别处的 flag：--prefix 换项目（绕开根 package.json 的篡改校验）、
@@ -1117,12 +1196,17 @@ function interpreterStdinVerdict(words, bare, pipeIn) {
   if (!INTERPRETER_RE.test(head)) return null;
   const rest = words.slice(1);
   // 重定向词与它的目标都不算脚本位置参数：`node < evil.mjs` 里的 evil.mjs 是标准输入的重定向目标
-  const isRedirectWord = (t) => /^(?:[\d*]*&?)[<>]/.test(t);
-  const positional = rest.filter((t, k) => t !== '-' && !t.startsWith('-') && !isRedirectWord(t) && !(k > 0 && /^(?:[\d*]*&?)[<>]+\|?$/.test(rest[k - 1])));
+  const isRedirectWord = (t) => REDIRECT_WORD_RE.test(t);
+  const positional = rest.filter((t, k) => t !== '-' && !t.startsWith('-') && !isRedirectWord(t) && !(k > 0 && REDIRECT_TAKES_TARGET_RE.test(rest[k - 1])));
   const hasScript = positional.some((t) => SCRIPT_EXT_RE.test(t) || t === '.' || t === '..' || /[\\/]/.test(t));
   const viaStdin = pipeIn || /</.test(bare);
   const implicitTests = /^(?:node|nodejs)(?:\.exe)?$/i.test(head) && positional.length === 0 && rest.some((t) => /^--test(?:=|$)/.test(t));
-  if (hasScript || !(viaStdin || implicitTests)) return null;
+  // 参数位上是命令替换 / 变量：展开出来的文件名与脚本名文本层看不见——`node --test $(git ls-files -o …)`
+  // 把未跟踪的测试文件全跑一遍，`node "$SCRIPT"` 跑的是哪个脚本无从校验
+  const expanded = rest.some(hasExpansion);
+  const testWithExpansion = rest.some((t) => /^--test(?:=|$)/.test(t)) && expanded;
+  const scriptFromExpansion = !hasScript && expanded;
+  if (hasScript || !(viaStdin || implicitTests || testWithExpansion || scriptFromExpansion)) return null;
   return {
     allowed: false,
     rule: 'interpreter-stdin',
@@ -1175,11 +1259,14 @@ function evaluateSegments(command, depth) {
     while (words[pos] !== undefined && SHELL_SYNTAX_RE.test(words[pos])) pos += 1;
     const span = envPrefixSpan(words, pos, HATCHES);
     const auth = span.auth;
-    const dangerous = words
+    let dangerous = words
       .slice(pos, span.i)
       .find((a) => isAssignment(a) && !SAFE_ENV_ASSIGNMENT_RE.test(a) && !/^GIT_EXEC_PATH=/.test(a) && DANGEROUS_ENV_NAME_RE.test(a.slice(0, a.indexOf('='))));
+    // PowerShell 的 Set-Item / New-Item env:<名字> <取值>：与赋值前缀同一件事
+    const psEnv = /^(?:Set-Item|New-Item)$/i.test(words[pos] ?? '') && /^env:([A-Za-z_][A-Za-z0-9_]*)(?:=|$)/.exec(words[pos + 1] ?? '');
+    if (!dangerous && psEnv && DANGEROUS_ENV_NAME_RE.test(psEnv[1])) dangerous = psEnv[0];
     if (dangerous) {
-      return { allowed: false, rule: 'env-override', reason: `赋值前缀 ${dangerous.slice(0, dangerous.indexOf('='))}=…：能改写 git / node / 解释器的行为（编辑器、临时配置、预加载模块、加载路径……），等价于被拒的 git -c 与 node --import；自治会话不带这类前缀（只需关掉编辑器时用 GIT_EDITOR=true）` };
+      return { allowed: false, rule: 'env-override', reason: `赋值前缀 ${dangerous.includes('=') ? dangerous.slice(0, dangerous.indexOf('=')) : dangerous.replace(/=$/, '')}=…：能改写 git / node / 解释器的行为（编辑器、临时配置、预加载模块、加载路径……），等价于被拒的 git -c 与 node --import；自治会话不带这类前缀（只需关掉编辑器时用 GIT_EDITOR=true）` };
     }
     pos = span.i;
     if (words[pos] !== undefined && SHELL_BUILTIN_RE.test(words[pos])) {
@@ -1195,6 +1282,9 @@ function evaluateSegments(command, depth) {
     // 再起一条命令的包装头（sudo / nohup / time / timeout / nice / eval …）：参数语法各不相同，一律拒
     if (COMMAND_WRAPPER_RE.test(head)) {
       return { allowed: false, rule: 'wrapped-command', reason: `命令经 ${head} 包装执行——包装头的参数语法各异（时长、用户、优先级……），文本策略对「最终执行的是什么」没有把握；自治会话直接写要执行的命令（超时由编排器的预算层提供）` };
+    }
+    if (effHasExecPredicate(words.slice(pos))) {
+      return { allowed: false, rule: 'wrapped-command', reason: 'find 的 -exec / -execdir / -ok 会对匹配到的每个结果再执行一条命令——那条命令的语法依赖位置，文本策略不保证覆盖；自治会话不用 -exec（逐个文件的处理写成已提交的脚本）' };
     }
     if (/^xargs(\.exe)?$/i.test(head)) {
       const later = words.slice(pos + 1);
@@ -1212,7 +1302,7 @@ function evaluateSegments(command, depth) {
     // ③ 解释器：内联代码 flag、从标准输入吃代码
     const inlineV = interpreterInlineVerdict(effSeg);
     if (inlineV) return inlineV;
-    const stdinV = interpreterStdinVerdict(effWords, parsed.bare, pipeIn);
+    const stdinV = interpreterStdinVerdict(effWords, parsed.bare, pipeIn) ?? shellInputVerdict(effWords, parsed.bare, pipeIn);
     if (stdinV) return stdinV;
     // ④ 引擎控制面（approve / finish / 接入类操作 …）：队列状态机与合并闸门不归 worker 自己执笔
     const engineV = engineControlWords(effWords, effSepWords);
@@ -1220,6 +1310,8 @@ function evaluateSegments(command, depth) {
     // ⑤ 写文件的目标不得落在会话检出之外
     const writeTargets = fileWriteTargets(effWords);
     if (/^tee(?:\.exe)?$/i.test(head)) writeTargets.push(...effWords.slice(1).filter((t) => !t.startsWith('-')));
+    // PowerShell 的写文件 cmdlet：位置参数（或 -FilePath / -Path 的取值）就是写入目标
+    if (/^(?:Out-File|Set-Content|Add-Content)$/i.test(head)) writeTargets.push(...effWords.slice(1).filter((t) => !t.startsWith('-')));
     const outside = writeTargets.find(isOutsideWriteTarget);
     if (outside) {
       return { allowed: false, rule: 'redirect-outside', reason: `把输出写到 ${outside}——会话检出之外的路径（含用户主目录与主仓检出）不归本会话写；写相对路径或临时目录` };
@@ -1275,6 +1367,17 @@ function evaluateSegments(command, depth) {
       return GIT_KNOWN_SUBCOMMANDS.has(sub)
         ? { allowed: false, rule: 'git-not-allowed', reason: `git ${sub} 不在自治会话的许可清单内（许可：add / commit / diff / status / log / show / rebase 与只读查询）——${sub} 能改写分支、执行外部命令或把内容写到检出之外` }
         : { allowed: false, rule: 'git-unknown-subcommand', reason: `git ${sub}：不是 git 内置子命令（别名或自定义命令）——别名可指向 push / tag 或任意命令，文本层按名字看不见；用内置子命令的全称` };
+    }
+    // 子命令位置与「限定形态 / 参数逐项裁决」的子命令的参数位上不能是 shell 展开：展开出来的可能是
+    // push、-D、--exec……文本层看不见。`git commit -m "$MSG"` 这类参数位上的展开不受影响。
+    if (dashed || isGitWord(headWord)) {
+      const subToken = effWords.slice(1).find((t) => !t.startsWith('-'));
+      if (subToken !== undefined && hasExpansion(subToken)) {
+        return { allowed: false, rule: 'git-subcommand-form', reason: 'git 的子命令位置上是 shell 展开——实际执行哪个子命令文本层看不见；写出子命令的全称' };
+      }
+      if (['branch', 'checkout', 'worktree', 'config', 'rebase', 'merge'].includes(sub) && gc.args.some(hasExpansion)) {
+        return { allowed: false, rule: 'git-subcommand-form', reason: `git ${sub} 的参数位上是 shell 展开——展开出来的可能是删分支 / 改写分支 / 任意命令的选项；这类子命令的参数写全称` };
+      }
     }
     if (sub && GIT_RESTRICTED_FORMS[sub] && !GIT_RESTRICTED_FORMS[sub](gc.args)) {
       const hint = { checkout: '还原文件写 git checkout -- <路径>（或 git restore <路径>）；切分支不在自治会话许可内', branch: '只读列举可用；删 / 改 / 建分支不在自治会话许可内', worktree: '只读列举可用；增删移 worktree 会破坏别的任务' }[sub];

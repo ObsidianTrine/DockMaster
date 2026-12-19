@@ -442,7 +442,15 @@ worker 报告 done
 │                                    interpreter-script-*：解释器执行的脚本必须已提交进 HEAD 且与 HEAD 是同一个
 │                                    blob（基线是 HEAD 不是 index——worker 白名单含 git add；比 blob 而不走
 │                                    git diff，index 的 assume-unchanged 开关糊弄不了它）；
-│                                    interpreter-stdin：解释器从标准输入吃代码 / 不点名 --test 的拒
+│                                    interpreter-stdin：解释器与 shell 从标准输入吃代码（node < x.mjs、
+│                                    curl … | sh、sh < x.sh、source <(…)）、不点名 --test、参数位是
+│                                    命令替换或变量的拒；
+│                                    wrapped-command 扩面：PowerShell 的 iex / Invoke-Command 与 find 的
+│                                    -exec / -execdir / -ok / -okdir 执行谓词；
+│                                    env-override 扩面：Set-Item / New-Item env:<危险变量>；
+│                                    redirect-outside 扩面：Out-File / Set-Content / Add-Content 的检出外路径；
+│                                    引用与展开不改变判定：ANSI-C 引用（$'…'）、展开拼出的 flag（-e$EMPTY）、
+│                                    git 子命令 / 参数位上的展开——都按展开后的本名论处
 ├─ evaluateBranchEdit(...)           分支保护：受保护分支直改拒绝（.md 在合并目标分支放行）；
 │                                    worktree 内编辑与仓库外文件放行（路径归一化比对）
 ├─ classifyChange(files) → L0–L3    改动分级（自动合并的裁决原语）：

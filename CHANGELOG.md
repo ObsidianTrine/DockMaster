@@ -9,9 +9,9 @@
 
 ### 安全
 
-- **worker 现写现跑的脚本不再能绕过发布红线**（此前脚本只要 `git add` 进暂存区就能执行，未提交的脚本可以夹带 push/tag；现在必须已提交且与 HEAD 是同一个 blob，脚本位是目录、经标准输入传代码、不点名的 `node --test` 同样拒，且对 zcode / dsh 的 worker 同样生效）。
+- **worker 现写现跑的脚本不再能绕过发布红线**（此前脚本只要 `git add` 进暂存区就能执行，未提交的脚本可以夹带 push/tag；现在必须已提交且与 HEAD 是同一个 blob，脚本位是目录、经标准输入传代码、不点名的 `node --test` 同样拒，shell 执行的脚本（`bash x.sh` / `source x.sh`）同样过基线，且对 zcode / dsh 的 worker 同样生效）。
 - **自治会话的 git 子命令改为白名单**（许可 `add / commit / diff / status / log / show / rebase` 与只读查询；此前只拒 push / tag 两个名字，`git send-pack` 就能把发布分支挪走，`git difftool --extcmd` 是任意命令执行；自定义子命令如 `git lfs` 需要时走人工）。
-- **自治会话拦住一批间接执行与写出的形态**（引号与反斜杠变形如 `node -"e"`、`sudo / nohup / timeout` 等包装头、命令位上的变量展开、`git -c`、危险的赋值前缀如 `GIT_EDITOR` / `NODE_OPTIONS`、输出重定向到会话检出之外、npx 的 `--call / --package`、npm 的 `--prefix / --node-options` 等）。
+- **自治会话拦住一批间接执行与写出的形态**（引号、ANSI-C 引用与反斜杠变形如 `node -"e"`、`node $'-e'`；`sudo / nohup / timeout / find -exec` 与 PowerShell `iex` 等包装头；命令位与 git 参数位上的变量展开；命令替换拼出的 flag 如 `-e$EMPTY`；裸 shell 从标准输入吃代码如 `curl … | sh`、`sh < x.sh`、`source <(…)`；`git -c`；危险的赋值前缀如 `GIT_EDITOR` / `NODE_OPTIONS` 与 PowerShell 的 `Set-Item env:`；输出重定向到会话检出之外；npx 的 `--call / --package`、npm 的 `--prefix / --node-options` 等）。
 - **worker 不得直接调用引擎控制面**（`orchestrator.mjs`、`feature-branch.mjs` 的合并类子命令、`init.mjs` 的接入类子命令、`host-sync --install-machine` 在自治会话里被拒，路径与子命令的变形同样拦——批准与合并只属于编排器闭环与人工）。
 - **指令面与守卫自身不再自动合并**（`AGENTS.md` / `CLAUDE.md`、`.dockmaster/` 下的 workflows、conventions、project/memory、tests、hosts、project/gate 与引擎锁文件改为需人工批准；`corePaths` 的目录条目按前缀生效）。
 - **门禁快捷路径核对事件账**（`finish --skip-test` 只在事件账里有对应门禁记录时才免验证；此前报一个 sha 就能跳过验证）。

@@ -33,7 +33,20 @@
 - 前置：无（阶段一有 parallel-drain 等既有锚）；阶段二触 corePaths 两项（engine-manifest.json / workflow.schema.json），保护思路见设计 §7。
 - 数据驱动义务：阶段三上线两周后按候选批示率裁决 M3 去留。
 
-### T-1. CI webhook 瞭望哨细化
+### T-9. 安全加固结构性收尾（P1，2026-12-19 审查新增）
+
+- 现状：2026-12-19 全面审查 + 两轮红队（探针 ~500 条）的**单点修复已合并 develop**（0624fd6 / c6ecb2f / d8a6ebd，395 GREEN；清单见 CHANGELOG 未发布段）。以下是审查确认、但不属于单点修复的**结构性**遗留，按危害排序。
+- 待做：
+  ① **文本策略之外的硬防线**：策略层判定的是命令文本，管不到 worker 用 Write 写出、自己 `git commit` 的脚本（执行先于审查，事后可 amend 抹掉）与「已提交的测试运行器把未跟踪测试文件跑一遍」。硬防线应在进程之外——worker 不持有 push 凭据、远端分支保护、主仓 `core.hooksPath` 下装 pre-push（拦 main/develop 直推与 force，覆盖所有客户端）、无网络出口的沙箱。
+  ② **凭据化人工闸门**：`approve` / `retry` / `finish --skip-test` 没有「人在环」凭据（事件账里的 `human_gate: approved` 只是标签；交互会话的 hook 只审计不拦）。
+  ③ **编排器拆分与循环依赖**（与 T-2 合流，补新证据）：`gate.mjs` / `autoapprove.mjs` 反向 import CLI 入口形成 6 节点循环；feature-branch 与编排器靠「子进程 + 退出码 + 环境变量」通信——`ORCHESTRATOR_GATE_HEAD` 旁路已堵（改核事件账），但通信方式应重构为可 import 的整合模块；`cmdRun` 单函数 ~1559 行。
+  ④ **后端 capabilities 声明**：`web` / `maxTurns` / `model` / `worker_turn` 在 codex / zcode / dsh 被静默忽略（「接受但忽略」让调用方误以为有只读保证）；后端注册表散在 claude 文件与 orchestrator 的 16 行字面量分支里；14 个 spawn 点只有 worker / reviewer 有超时与 pid 跟踪。
+  ⑤ **锁与进程生命周期统一**：四套锁实现、三种判活口径（装依赖已异步化，但判活口径未统一）；全引擎只有 `sail` 注册了信号处理（Ctrl-C 后 worker 成孤儿继续改 worktree）；`reviewing/` 状态无自动恢复路径（进程死在审查段只能人工 resume）。
+  ⑥ **测试面**：hooks/ 与四个真实后端 `spawn()` 的契约测试（假 CLI 测畸形 / 截断 / 挂起 / 信号四类）；覆盖率阈值（2026-12-19 实测引擎代码行覆盖 51%，`hooks/` 曾整目录零执行——本轮已补 hooks 端到端 5 用例，真实后端 spawn 仍零执行）。
+  ⑦ **一致性收口**（T-7 之外新增）：`release-check` 被 4 处注释当作「真正阻断点」引用但命令不存在；workflow.schema.json 无运行时消费者；`init upgrade` 无三方合并与宿主改动检测。
+  ⑧ **approval-listener 链路**（功能未启用，启用前必修）：静态 verification token（worker env 已剔除，但回调本身无签名/时间窗）；approve 超 30s 被杀后 finish 在独立进程组继续合并，卡滞留并拖垮 sweep（`reconcile --fix-states` 只有人工入口）。
+- 方法论（评审纪律）：**改 policy / 拦截规则必须先跑变形探针**——引号、ANSI-C 引用（$'…'）、展开拼 flag（`-e$EMPTY`）、包装头、命令替换——本轮红队两轮共 ~500 条探针，两轮都击穿过当时的文本规则（两字符级击穿见 CHANGELOG）。
+- 前置：①②⑤ 无前置；③ 以 T-4 回归锚为前提；④⑥ 随下一次后端相关改造；⑧ 在启用飞书卡片批示前。
 
 ### T-1. CI webhook 瞭望哨细化
 - 现状：`vts-hook.mjs event --kind ci --detail ... --meta ...` 通用事件通道已通（CI 侧跑脚本或落文件即可）；`.git/hooks/post-commit` 已可 `vts hook install`。

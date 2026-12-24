@@ -100,3 +100,72 @@ test('init：外来配置（projectName ≠ 目录名）提示改用 new，且�
     rmRf(dir);
   }
 });
+
+test('new --defaults：宿主只有 main 分支——配置缺省 develop 且集成分支自动创建', () => {
+  const dir = makeHostRepo();
+  try {
+    // 初始提交落在 main（symbolic-ref 定死，不赌各版 git 的 init 缺省名）——模拟「只有 main 的新项目」
+    spawnSync('git', ['config', 'user.email', 'host@local'], { cwd: dir });
+    spawnSync('git', ['config', 'user.name', 'host'], { cwd: dir });
+    spawnSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/main'], { cwd: dir });
+    fs.writeFileSync(path.join(dir, 'README.md'), '# host\n');
+    spawnSync('git', ['add', '-A'], { cwd: dir });
+    spawnSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+
+    const r = spawnSync(process.execPath, [INIT, 'new', '--defaults'], { cwd: dir, encoding: 'utf8' });
+    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+    assert.equal(r.status, 0, `new 应成功：${out.slice(-800)}`);
+
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.dockmaster', 'workflow.json'), 'utf8'));
+    assert.equal(cfg.baseBranch, 'develop', '新配置缺省基准应为 develop（不是当前分支 main）');
+    assert.equal(
+      spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/develop'], { cwd: dir, stdio: 'ignore' }).status,
+      0,
+      '集成分支 develop 应已自动创建',
+    );
+    assert.equal(
+      spawnSync('git', ['rev-parse', 'develop'], { cwd: dir, encoding: 'utf8' }).stdout.trim(),
+      spawnSync('git', ['rev-parse', 'main'], { cwd: dir, encoding: 'utf8' }).stdout.trim(),
+      'develop 应自 main 创建（同 tip）',
+    );
+    assert.equal(
+      spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dir, encoding: 'utf8' }).stdout.trim(),
+      'develop',
+      '主检出应切到 develop',
+    );
+  } finally {
+    rmRf(dir);
+  }
+});
+
+test('new --defaults：空宿主仓（无提交）——HEAD 指向 develop，首次提交即落集成分支', () => {
+  const dir = makeHostRepo();
+  try {
+    spawnSync('git', ['config', 'user.email', 'host@local'], { cwd: dir });
+    spawnSync('git', ['config', 'user.name', 'host'], { cwd: dir });
+    spawnSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/main'], { cwd: dir });
+
+    const r = spawnSync(process.execPath, [INIT, 'new', '--defaults'], { cwd: dir, encoding: 'utf8' });
+    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+    assert.equal(r.status, 0, `new 应成功：${out.slice(-800)}`);
+
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.dockmaster', 'workflow.json'), 'utf8'));
+    assert.equal(cfg.baseBranch, 'develop', '新配置缺省基准应为 develop');
+    assert.equal(
+      spawnSync('git', ['symbolic-ref', 'HEAD'], { cwd: dir, encoding: 'utf8' }).stdout.trim(),
+      'refs/heads/develop',
+      '空仓库应把 unborn HEAD 指到 develop',
+    );
+    // 首次提交直接落在集成分支上
+    fs.writeFileSync(path.join(dir, 'first.txt'), 'first\n');
+    spawnSync('git', ['add', '-A'], { cwd: dir });
+    spawnSync('git', ['commit', '-q', '-m', 'first'], { cwd: dir });
+    assert.equal(
+      spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dir, encoding: 'utf8' }).stdout.trim(),
+      'develop',
+      '首次提交应落在 develop',
+    );
+  } finally {
+    rmRf(dir);
+  }
+});

@@ -51,6 +51,47 @@ test('finish：基准未前进时锁外验证后落钩，验证期间不持整�
   }
 });
 
+test('finish：宿主只有 main 且未配置 baseBranch——自动创建集成分支 develop，产出落 develop', () => {
+  const port = makePort({ initialBranch: 'main', workflow: { baseBranch: undefined } });
+  try {
+    const wt = startAndCommit(port, 'task-main-only', 'a.txt');
+    assert.equal(gitOk(port, ['rev-parse', '--verify', '--quiet', 'refs/heads/develop']), true, 'develop 应被自动创建');
+    assert.equal(gitIn(port, ['rev-parse', 'develop']), gitIn(port, ['rev-parse', 'main']), 'develop 应自 main 创建（同 tip）');
+    assert.equal(gitIn(port, ['rev-parse', '--abbrev-ref', 'HEAD']), 'develop', '主检出应切到 develop（finish 的就位校验要求）');
+    const r = runFb(port, ['finish', 'task-main-only']);
+    assert.equal(r.status, 0, r.out);
+    assert.equal(fs.existsSync(path.join(port, 'a.txt')), true, '产出已落 develop');
+    assert.equal(gitIn(port, ['rev-parse', '--abbrev-ref', 'HEAD']), 'develop', 'finish 后主检出仍在 develop');
+    assert.equal(fs.existsSync(wt), false, 'worktree 已清理');
+  } finally {
+    cleanupPort(port);
+  }
+});
+
+test('finish：宿主只有 master（productionBranch=master）——develop 自 master 创建', () => {
+  const port = makePort({ initialBranch: 'master', workflow: { baseBranch: undefined, productionBranch: 'master' } });
+  try {
+    startAndCommit(port, 'task-master-only', 'm.txt');
+    assert.equal(gitOk(port, ['rev-parse', '--verify', '--quiet', 'refs/heads/develop']), true, 'develop 应被自动创建');
+    assert.equal(gitIn(port, ['rev-parse', 'develop']), gitIn(port, ['rev-parse', 'master']), '生产分支叫 master 时 develop 同样自它创建');
+  } finally {
+    cleanupPort(port);
+  }
+});
+
+test('start：显式配置 baseBranch 时尊重配置，不自动创建 develop', () => {
+  const port = makePort({ initialBranch: 'main', workflow: { baseBranch: 'main' } });
+  try {
+    const wt = startAndCommit(port, 'task-cfg-main', 'b.txt');
+    assert.equal(gitOk(port, ['rev-parse', '--verify', '--quiet', 'refs/heads/develop']), false, '显式配置优先，develop 不应被代建');
+    const r = runFb(port, ['finish', 'task-cfg-main']);
+    assert.equal(r.status, 0, r.out);
+    assert.equal(fs.existsSync(path.join(port, 'b.txt')), true, '产出落显式基准 main');
+  } finally {
+    cleanupPort(port);
+  }
+});
+
 test('finish：基准已前进时先 rebase 再验证，合入的是针对新基准验证过的树', () => {
   const port = makePort();
   try {

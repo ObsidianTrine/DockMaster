@@ -146,6 +146,13 @@ node .dockmaster/scripts/run-tests.mjs         # 引擎自测应全绿
 testCmd）与 `project/`，而 `init` 对已有配置原样保留——母仓红线就这样继承进新项目。
 `new` 的交互确认会列出全部将被替换的内容；被替换的母仓项目面以 git 历史为备份。
 
+分支模型：活跃开发/集成分支固定为 `develop`（引擎不变量），生产/发布分支名字不限
+（`main` 或 `master`，`workflow.json` 的 `productionBranch`，缺省 `main`）。宿主只有
+`main`/`master` 也能直接接入：`new` 重建配置时缺省基准写 `develop`，并自动从生产分支
+（`productionBranch` → `main` → `master` → 当前检出）创建它、把主检出切过去；空仓库则把
+unborn HEAD 指向 `develop`，首次提交即落集成分支。显式配置了其他 `baseBranch` 的仓库
+原样尊重、不代建（`doctor` 会对缺失的基准分支告警）。
+
 手工收尾：
 
 1. 检查 `workflow.json` 的 `testCmd`（探测不出来时为空——不臆造）；

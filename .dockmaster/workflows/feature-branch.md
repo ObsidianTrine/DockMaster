@@ -231,7 +231,7 @@ node .dockmaster/scripts/host-sync.mjs --install-machine
 
 （本仓实际取值：无 `setupCmd`；`testCmd = "node .dockmaster/project/gate/test-gate.mjs"`；`baseBranches: ["main"]`——以 `.dockmaster/workflow.json` 为准。）
 
-- `baseBranch`：feature 分支的合并目标，写项目实际的活跃开发分支名（本仓为 `develop`；`main` 只接受发布合入）。
+- `baseBranch`：feature 分支的合并目标，写项目实际的活跃开发分支名（本仓为 `develop`；`main` 只接受发布合入）。**未配置时缺省 `develop`（引擎不变量：集成分支固定叫 develop；生产分支 main/master 由 `productionBranch` 管）**——develop 不存在时自动从生产分支（`productionBranch` → `main` → `master`）创建并把主检出切过去；显式配置的其他分支名一律原样尊重、不代建。
 - `setupCmd`：start 建好 worktree 后自动执行的环境准备命令（装依赖等，shell 执行），写法与 `testCmd` 相同（字符串 / 数组 / 平台映射）。配置后每个新 worktree 产出即可直接自测，agent 不必自己发现并补装依赖；缺省 = 跳过 setup。setup 失败仅告警不阻断（worktree 已建好，命令可手动重跑）。
 - `testCmd`：finish 时在 worktree 内运行的验证命令（shell 执行），支持三种写法：
   - **字符串**——所有平台同一条命令：
@@ -250,7 +250,7 @@ node .dockmaster/scripts/host-sync.mjs --install-machine
     }
     ```
   - 其他语言单命令示例：Rust `cargo test --all`、Python `pytest`。
-- 文件缺失 = 无基准分支配置（回落 develop→当前分支）且 finish 跳过验证。**建议始终提交此文件**，团队成员行为才一致。
+- 文件缺失 = 无基准分支配置（缺省集成分支 `develop`，缺失时自动从 main/master 创建）且 finish 跳过验证。**建议始终提交此文件**，团队成员行为才一致。
 
 ### 可移植描述符 v2：项目形状写进 workflow.json
 

@@ -9,7 +9,7 @@
 |---|---|---|---|
 | `version` | number | 1 | 配置 schema 版本 |
 | `projectName` | string | `dockmaster` | 项目名（提案/报告/通知标题用） |
-| `baseBranch` | string | `develop` | 基准分支（feature-branch 起点=活跃开发分支；直改保护对象，合并目标分支的 .md 直改放行；显式值未配置时代码回落 `develop`） |
+| `baseBranch` | string | `develop` | 基准分支（feature-branch 起点=活跃开发分支；直改保护对象，合并目标分支的 .md 直改放行；未配置缺省 `develop`——集成分支不变量，缺失时自动自 main/master 创建并切换主检出；显式配置的其他名字一律尊重不代建） |
 | `baseBranches` | string[] | `["main"]` | guard 显式保护清单；实际保护集 = 显式清单 ∪ `baseBranch`（本仓 `main` 发布分支与 `develop` 集成分支都受保护） |
 | `productionBranch` | string | `main` | 生产/发布分支：hotfix 车道 `finish` 后由 `feature-branch.mjs backport` 拣选到这里（缺省 `main`；与 `baseBranch` 相同则视为无需回合并） |
 | `testCmd` | string | `node .dockmaster/project/gate/test-gate.mjs` | finish/门禁跑的验证命令（引擎自测 + host 自检，秒级） |

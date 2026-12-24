@@ -3,7 +3,8 @@
 //
 // Usage:
 //   node .dockmaster/scripts/feature-branch.mjs start <task-id>            create worktree + feature/<task-id> branch off the configured
-//                                                                      base branch (workflow.json baseBranch; default develop),
+//                                                                      base branch (workflow.json baseBranch; default develop,
+//                                                                      auto-created from main/master when missing),
 //                                                                      then run setupCmd from workflow.json inside it (deps install etc.)
 //   node .dockmaster/scripts/feature-branch.mjs finish <task-id> [--skip-test] [--message "msg"]
 //                                                              [--abort-on-conflict] [--capture-output]
@@ -80,6 +81,8 @@ import {
 } from './orchestrator/lanes.mjs';
 // 配置唯一事实来源（2026-12-07 架构审查：删除本文件自带的第二套 loader）
 import { loadWorkflowConfig as loadSharedWorkflowConfig } from './workflow-config.mjs';
+// 集成分支不变量（develop 缺失自动创建）：基准分支解析与守卫共用一份口径
+import { ensureDevelopBranch, INTEGRATION_BRANCH } from './lib/branches.mjs';
 
 // Repo root: ask git for the COMMON .git dir first — `git rev-parse --git-common-dir`
 // points at the main repo's .git even when this script is invoked from inside a linked
@@ -402,7 +405,8 @@ function lockLooksLive(info) {
 }
 
 // Per-project workflow config: .dockmaster/workflow.json (commit it into the repo).
-//   baseBranch — integration branch feature branches merge back into (default: develop if present)
+//   baseBranch — integration branch feature branches merge back into (default: develop;
+//                auto-created from the production branch, main/master, when missing)
 //   testCmd    — verification command(s) run by finish inside the worktree (default: none, tests skipped).
 //   setupCmd   — one-time environment setup command(s) run by start inside the fresh worktree
 //                (dependency install etc.; default: none). Accepted forms for both (all language-agnostic):
@@ -434,10 +438,27 @@ function currentBranch(dir = REPO_ROOT) {
   return b === 'HEAD' ? '(detached)' : b;
 }
 
+// 基准分支解析：显式配置一律尊重（escape hatch：特殊仓库自定集成线）；未配置 = 集成分支
+// 不变量 develop——不存在就从生产分支（productionBranch → main → master → 当前检出）自动
+// 创建并把主检出切过去（lib/branches.mjs）。旧版「回落当前分支」已删：新宿主只有 main 时
+// feature 分支会直接落在发布线上、直改生产分支——正是分支不变量要堵的洞。
 function baseBranch() {
+  const cfg = loadWorkflowConfig();
+  if (cfg.baseBranch) return cfg.baseBranch;
+  const r = ensureDevelopBranch(REPO_ROOT, { productionBranch: cfg.productionBranch });
+  if (!r.ok) {
+    console.warn(`WARNING: 集成分支 ${INTEGRATION_BRANCH} 未能自动创建（${r.reason}）——继续按 ${INTEGRATION_BRANCH} 解析，动基准的 git 操作会失败。`);
+  } else if (r.created) {
+    console.log(`集成分支 ${INTEGRATION_BRANCH} 不存在——已自 ${r.source} 创建${r.switched ? `，主检出已切到 ${INTEGRATION_BRANCH}` : `（主检出未切换，finish 前请 git checkout ${INTEGRATION_BRANCH}）`}。`);
+  }
+  return INTEGRATION_BRANCH;
+}
+
+/** 基准分支就位校验（start/finish/queue/train/backport 入口共用）：缺失即结构化报错，不留裸 git 堆栈。 */
+function dieIfBaseMissing(base) {
+  if (hasLocalBranch(base)) return;
   const cfgBase = loadWorkflowConfig().baseBranch;
-  if (cfgBase) return cfgBase;
-  return hasLocalBranch('develop') ? 'develop' : currentBranch();
+  die(`基准分支 ${base} 不存在${cfgBase ? `（workflow.json baseBranch = "${cfgBase}"）` : '（空仓库？先做首次提交）'}——修正 baseBranch 或先建分支再重跑。`);
 }
 
 function sanitizeTaskId(raw) {
@@ -729,6 +750,7 @@ function cmdStart(taskId) {
 
   const claimed = claimCardFor(taskId) === 'claimed';
   const base = baseBranch();
+  dieIfBaseMissing(base);
   tuneMergeConfig();
   try {
     git(['worktree', 'add', wtPath, '-b', branch, base]);
@@ -1107,6 +1129,7 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
   if (prep.status === 'gone') return prep;
   const { wtPath, branch, lane } = prep;
   const base = baseBranch();
+  dieIfBaseMissing(base);
   const ctx = { taskId, wtPath, branch, lane, base, abortOnConflict };
   const commitsAhead = () => Number(git(['rev-list', '--count', `${base}..${branch}`])) || 0;
   let lockWaitMs = 0;
@@ -1348,6 +1371,7 @@ async function cmdBackport(taskId, args) {
   const cfg = loadWorkflowConfig();
   const production = String(ob.production || cfg.productionBranch || 'main').trim();
   const base = String(ob.base || baseBranch()).trim();
+  dieIfBaseMissing(base);
   if (!production || production === base) die(`回合并目标无效：生产分支 "${production}" 与基准分支 "${base}" 相同——本项目不需要 backport（修 workflow.json 的 productionBranch）。`);
   if (!hasLocalBranch(production)) die(`生产分支 "${production}" 不存在（workflow.json 的 productionBranch）。`);
   const commits = Array.isArray(ob.commits) ? ob.commits.filter(Boolean) : [];
@@ -1464,6 +1488,7 @@ function dirtyExceptNotes(dir) {
  *  lockOwnerPid：整合方自己持有的任务锁不算「有 agent 在跑」（合并列车由 drain 父进程持各卡任务锁）。 */
 function collectQueueCandidates({ onlyIds = null, lockOwnerPid = null } = {}) {
   const base = baseBranch();
+  dieIfBaseMissing(base);
   const candidates = [];
   const skipped = [];
   for (const t of listWorktrees()) {
@@ -1872,6 +1897,7 @@ async function cmdTrain(args) {
   }
   if (!resultFile || !ids.length) die('用法：node .dockmaster/scripts/feature-branch.mjs train --result <file> [--gate <id>=<sha>]... [--fast-path-only] <task-id>...');
   const base = baseBranch();
+  dieIfBaseMissing(base);
   const out = { batch: `mq-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}`, base, fast_path_only: fastPathOnly, results: [] };
   const record = (r) => {
     const tail = String(r.output ?? '').split('\n').slice(-200).join('\n');

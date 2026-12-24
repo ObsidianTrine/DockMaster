@@ -46,6 +46,7 @@ import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { HOSTS, loadDescriptor, syncTarget, syncProjectSkills } from './host-sync.mjs';
 import { loadProfileDefs, detectProfiles, detectRepo } from './lib/detect.mjs';
+import { ensureDevelopBranch, INTEGRATION_BRANCH } from './lib/branches.mjs';
 import { mergeProfiles, suggestConfig } from './lib/profiles.mjs';
 import { atomicWriteText, backupFile, buildAgentsMd, ensureGitignore, gitignoreMissing, ensureTemplateFile } from './lib/scaffold.mjs';
 import { computeEngineLock, writeLock, verifyLock, readLock } from './lib/lock.mjs';
@@ -416,7 +417,9 @@ async function generateConfig(repoRoot, flags) {
 
   try {
     const projectName = await ask('project-name', '项目展示名（通知标题/调度任务名）', repo.pkgName ?? path.basename(repoRoot));
-    const baseBranch = await ask('base-branch', '合并目标分支（feature 分支的落点）', repo.branch && repo.branch !== 'HEAD' ? repo.branch : 'develop');
+    // 合并目标缺省 = 集成分支 develop（引擎不变量：活跃开发分支固定叫 develop；生产分支
+    // main/master 由 productionBranch 管）。旧宿主显式改过基准的照旧尊重，问答里可覆盖。
+    const baseBranch = await ask('base-branch', '合并目标分支（feature 分支的落点；缺省 develop，不存在会自动创建）', INTEGRATION_BRANCH);
     const testCmdRaw = await ask(
       'test-cmd',
       '验证命令（finish 与门禁都会跑；逗号分隔多条）',
@@ -541,6 +544,16 @@ function cmdInit(repoRoot, flags) {
     console.log(`${dryRun ? '· [dry-run] 将生成' : '✓ 已生成'} ${wfPath}`);
     if (!cfg.testCmd) console.log('⚠ testCmd 未配置（探测与问答均未给出验证命令）——请确认验证方式后补进 workflow.json。');
 
+    // 集成分支不变量：新配置的合并目标是 develop 时，develop 必须真实存在（生产分支可以叫
+    // main 或 master，由 productionBranch 管）。宿主只有 main 是常态——这里不建，迁移场景的
+    // 第一次 start/finish 就会被基准分支卡死。显式配置的非 develop 基准不代建（doctor 报）。
+    const baseName = cfg.baseBranch || INTEGRATION_BRANCH;
+    if (baseName === INTEGRATION_BRANCH) {
+      const r = ensureDevelopBranch(repoRoot, { productionBranch: cfg.productionBranch ?? 'main', dryRun });
+      if (!r.ok) console.warn(`⚠ 集成分支 ${INTEGRATION_BRANCH} 未能就位：${r.reason}——手工 git branch ${INTEGRATION_BRANCH} <main/master> 后重跑 doctor`);
+      else if (r.created) console.log(`${dryRun ? `· [dry-run] 将创建集成分支 ${INTEGRATION_BRANCH}（自 ${r.source}）` : `✓ 集成分支 ${INTEGRATION_BRANCH} 已自 ${r.source} 创建${r.switched ? `，主检出已切到 ${INTEGRATION_BRANCH}` : `（主检出未切换，请手工 git checkout ${INTEGRATION_BRANCH}）`}`}`);
+    }
+
     const gi = ensureGitignore(repoRoot, undefined, { dryRun });
     if (gi.changed) console.log(`${dryRun ? '· [dry-run] 将补 .gitignore：' : '✓ 已补 .gitignore：'}${gi.added.join(', ')}`);
     if (!skipTemplates) ensureFormatTemplates(repoRoot, { dryRun });
@@ -650,11 +663,21 @@ function cmdDoctor(repoRoot, flags) {
     if (!hasOwn(raw, 'engineGuard')) add('config.engineGuard', 'warn', 'engineGuard 未配置：可移植门禁没有项目字面量清单');
   }
 
-  // 5) baseBranch 是否存在
-  if (raw && typeof raw.baseBranch === 'string' && raw.baseBranch.trim()) {
+  // 5) baseBranch 是否存在（显式配置原样校验；未配置缺省 develop——集成分支不变量，
+  //    正常由 init/new/feature-branch 自动创建，缺失即提示补建）
+  if (raw) {
+    const cfgBase = typeof raw.baseBranch === 'string' && raw.baseBranch.trim() ? raw.baseBranch.trim() : null;
+    const effective = cfgBase ?? INTEGRATION_BRANCH;
     try {
-      const branches = execFileSync('git', ['branch', '--list', '--format=%(refname:short)'], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      add('git.baseBranch', branches.includes(raw.baseBranch.trim()) ? 'ok' : 'warn', branches.includes(raw.baseBranch.trim()) ? `baseBranch ${raw.baseBranch} 存在` : `baseBranch ${raw.baseBranch} 不存在（当前分支：${branches.join(', ') || '无'}）`);
+      const branches = execFileSync('git', ['branch', '--list', '--format=%(refname:short)'], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      if (branches.includes(effective)) {
+        add('git.baseBranch', 'ok', cfgBase ? `baseBranch ${effective} 存在` : `baseBranch 未配置，缺省 ${effective} 已存在`);
+      } else {
+        const hint = cfgBase
+          ? `baseBranch ${effective} 不存在（当前分支：${branches.join(', ') || '无'}）——修正 workflow.json 或先建分支`
+          : `baseBranch 未配置，缺省 ${effective} 不存在——init/new 会自动创建，或手工 git branch ${effective} main`;
+        add('git.baseBranch', 'warn', hint);
+      }
     } catch {
       add('git.baseBranch', 'skip', 'git 不可用，跳过分支检查');
     }

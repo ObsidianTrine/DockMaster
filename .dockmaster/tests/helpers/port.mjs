@@ -20,14 +20,16 @@ export function gitOk(dir, args) {
 /**
  * 建临时港。opts.workflow 合并进 .dockmaster/workflow.json；opts.files 是初始提交额外带的文件
  * （相对路径 → 内容）；opts.testCmd 缺省是门禁桩 `node ../../../gate.cjs`（见 writeGate）。
+ * opts.initialBranch 初始分支名（symbolic-ref 定死，不赌各版 git 的 init 缺省名；缺省 develop；
+ * 想模拟「只有 main 的新宿主」配 'main' + workflow.baseBranch: undefined 去掉配置键）。
  * autoApprove 缺省关：卡落 awaiting-human 时 run 子进程会拉起一个 detached 的超时 sweep
  * （先睡满拍板窗口再扫）——测试不关心它，而它会在港被删掉之后醒来重建 .dockmaster/state，
  * 在 TMPDIR 里留下空壳。要测 sweep 的用例自己开（workflow.autoApprove = { enabled: true }）。
  */
-export function makePort({ workflow = {}, files = {} } = {}) {
+export function makePort({ workflow = {}, files = {}, initialBranch = 'develop' } = {}) {
   const port = fs.mkdtempSync(path.join(os.tmpdir(), 'port-'));
   gitIn(port, ['init']);
-  gitIn(port, ['symbolic-ref', 'HEAD', 'refs/heads/develop']);
+  gitIn(port, ['symbolic-ref', 'HEAD', `refs/heads/${initialBranch}`]);
   gitIn(port, ['config', 'user.email', 'port@local']);
   gitIn(port, ['config', 'user.name', 'port-test']);
   fs.mkdirSync(path.join(port, '.dockmaster'), { recursive: true });

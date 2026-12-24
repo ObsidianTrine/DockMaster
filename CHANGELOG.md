@@ -22,6 +22,10 @@
 - **push 审查门禁对 `git -c` 保守处理**（带临时配置的 push 不再按「只推当前分支」放行）。
 - **策略 hook 在裁决引擎出错时不再放行**（此前畸形输入会让 hook 以崩溃码退出，对宿主等于放行；现在按拦截处理）。
 
+### 更改
+
+- **接入只有 `main`/`master` 分支的宿主时，集成分支 `develop` 自动创建**（引擎不变量：活跃开发/集成分支固定叫 `develop`，生产分支名字不限、由 `productionBranch` 管）。`init`/`new` 生成的配置缺省基准从「当前分支」改为 `develop`（此前只有 main 的新项目会把 feature 分支直接落在发布线上）；develop 缺失时 `feature-branch` 自动从生产分支（`productionBranch` → `main` → `master` → 当前检出）创建并把主检出切过去，空仓库把 unborn HEAD 指向 `develop`。显式配置的其他 `baseBranch` 原样尊重、不代建；`doctor` 对缺失的基准分支告警并给出补建命令。
+
 ### 修复
 
 - **worker 进程树的孙进程不再成为孤儿**（Unix：组长先退出时也等到宽限期后对整组补 SIGKILL；此前只有组长还活着才升级，忽略 SIGTERM 的孙进程会一直留着）。

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node .agents/hooks/guard-base.mjs"
+            "command": "node .dockmaster/hooks/guard-base.mjs"
           }
         ]
       },
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node .agents/hooks/policy-audit.mjs"
+            "command": "node .dockmaster/hooks/policy-audit.mjs"
           }
         ]
       }

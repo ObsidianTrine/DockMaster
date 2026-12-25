@@ -4,21 +4,21 @@
 
 ## 变更类型
 
-- [ ] 引擎面（`.agents/scripts/`、`.agents/hooks/`、`.agents/hosts/`、`.agents/docs/`、`.agents/reference/`、`.agents/workflows/`）
-- [ ] 项目面（`.agents/project/`、`.agents/workflow.json`）
-- [ ] 测试（`.agents/tests/`）
+- [ ] 引擎面（`.dockmaster/scripts/`、`.dockmaster/hooks/`、`.dockmaster/hosts/`、`.dockmaster/docs/`、`.dockmaster/reference/`、`.dockmaster/workflows/`）
+- [ ] 项目面（`.dockmaster/project/`、`.dockmaster/workflow.json`）
+- [ ] 测试（`.dockmaster/tests/`）
 - [ ] CI / 仓库治理
 
 ## 验证
 
-- [ ] `node .agents/project/gate/test-gate.mjs` 全绿
-- [ ] 引擎面改动已 `node .agents/scripts/agent-init.mjs refresh-lock` 并审阅 `engine.lock.json` diff
-- [ ] 宿主注册改动已跑 `node .agents/scripts/host-sync.mjs`，且 `--check` 绿
+- [ ] `node .dockmaster/project/gate/test-gate.mjs` 全绿
+- [ ] 引擎面改动已 `node .dockmaster/scripts/init.mjs refresh-lock` 并审阅 `engine.lock.json` diff
+- [ ] 宿主注册改动已跑 `node .dockmaster/scripts/host-sync.mjs`，且 `--check` 绿
 
 ## 红线自查
 
 - [ ] 未引入第三方依赖（Node 标准库 only，Node ≥ 22）
-- [ ] 未提交 `.agents/state/`、`.agents/worktrees/`、`NOTES.md` 或评测跑分产物
+- [ ] 未提交 `.dockmaster/state/`、`.dockmaster/worktrees/`、`NOTES.md` 或评测跑分产物
 - [ ] 引擎代码/文档未出现具体宿主项目名、端口、客户路径（示例已中性化）
 - [ ] 未新增旧布局/旧配置键/旧环境变量别名的兼容层
 - [ ] 用户可见行为变化已同步文档，命令/路径/键名/默认值与代码一致

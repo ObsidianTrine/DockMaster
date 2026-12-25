@@ -3,16 +3,16 @@
 * @ObsidianTrine
 
 # 契约面：engine / project 边界、锁、宿主注册、分支策略。
-/.agents/engine-manifest.json @ObsidianTrine
-/.agents/engine.lock.json @ObsidianTrine
-/.agents/workflow.schema.json @ObsidianTrine
-/.agents/workflow.json @ObsidianTrine
-/.agents/hooks/ @ObsidianTrine
-/.agents/hosts/ @ObsidianTrine
-/.agents/scripts/policy.mjs @ObsidianTrine
-/.agents/scripts/feature-branch.mjs @ObsidianTrine
-/.agents/scripts/orchestrator.mjs @ObsidianTrine
-/.agents/project/gate/ @ObsidianTrine
+/.dockmaster/engine-manifest.json @ObsidianTrine
+/.dockmaster/engine.lock.json @ObsidianTrine
+/.dockmaster/workflow.schema.json @ObsidianTrine
+/.dockmaster/workflow.json @ObsidianTrine
+/.dockmaster/hooks/ @ObsidianTrine
+/.dockmaster/hosts/ @ObsidianTrine
+/.dockmaster/scripts/policy.mjs @ObsidianTrine
+/.dockmaster/scripts/feature-branch.mjs @ObsidianTrine
+/.dockmaster/scripts/orchestrator.mjs @ObsidianTrine
+/.dockmaster/project/gate/ @ObsidianTrine
 
 # 发布与 CI 流水线。
 /.github/ @ObsidianTrine

@@ -1,0 +1,73 @@
+name: gate
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  schedule:
+    # 每周一 03:00 UTC 跑一次，捕获上游 Node/依赖环境的漂移（仓库零第三方依赖）。
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: gate (${{ matrix.os }}, node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Gate
+        run: node .dockmaster/project/gate/test-gate.mjs
+
+  gate-macos:
+    name: gate (macos-latest, node 24)
+    # macOS 只在 PR / 定时 / 手动触发时跑，避免每次 push 都付一次高价 runner。
+    if: github.event_name != 'push'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Gate
+        run: node .dockmaster/project/gate/test-gate.mjs
+
+  drill:
+    name: orchestrator drill (mock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Drill
+        run: node .dockmaster/scripts/orchestrator.mjs drill --backend mock
+
+  coverage:
+    name: coverage (informational)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Tests with coverage
+        run: node .dockmaster/scripts/run-tests.mjs --coverage

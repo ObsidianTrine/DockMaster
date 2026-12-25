@@ -3,19 +3,19 @@
   "version": "1.0.0",
   "private": true,
   "license": "MIT",
-  "description": "Dockmaster — local autonomous coding-agent orchestrator for the .agents/ toolchain",
+  "description": "Dockmaster — local autonomous coding-agent orchestrator for the .dockmaster/ toolchain",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "test": "node .agents/scripts/run-tests.mjs",
-    "gate": "node .agents/project/gate/test-gate.mjs",
-    "doctor": "node .agents/scripts/agent-init.mjs doctor",
-    "lint:portability": "node .agents/scripts/portability-lint.mjs",
-    "doctor:skills": "node .agents/scripts/skill-doctor.mjs",
-    "sync:hosts": "node .agents/scripts/host-sync.mjs",
-    "refresh-lock": "node .agents/scripts/agent-init.mjs refresh-lock",
-    "drill": "node .agents/scripts/orchestrator.mjs drill",
-    "coverage": "node .agents/scripts/run-tests.mjs --coverage"
+    "test": "node .dockmaster/scripts/run-tests.mjs",
+    "gate": "node .dockmaster/project/gate/test-gate.mjs",
+    "doctor": "node .dockmaster/scripts/init.mjs doctor",
+    "lint:portability": "node .dockmaster/scripts/portability-lint.mjs",
+    "doctor:skills": "node .dockmaster/scripts/skill-doctor.mjs",
+    "sync:hosts": "node .dockmaster/scripts/host-sync.mjs",
+    "refresh-lock": "node .dockmaster/scripts/init.mjs refresh-lock",
+    "drill": "node .dockmaster/scripts/orchestrator.mjs drill",
+    "coverage": "node .dockmaster/scripts/run-tests.mjs --coverage"
   }
 }

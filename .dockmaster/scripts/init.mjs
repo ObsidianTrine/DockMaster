@@ -691,10 +691,14 @@ function cmdDoctor(repoRoot, flags) {
     add('hosts', 'skip', `host-sync 不可用：${e.message}`);
   }
 
-  // 7) portability-lint
+  // 7) portability-lint（双向棘轮：超基线违规、低于基线棘轮已松，都判红）
   try {
     const r = checkAgainstBaseline(repoRoot);
-    add('portability', r.violations.length ? 'error' : 'ok', r.violations.length ? `${r.violations.length} 个模式超出基线（项目字面量只许住 workflow.json）` : `通过（${r.hits.length} 处存量在基线内）`);
+    const loose = r.loosened?.length ?? 0;
+    const bad = r.violations.length + loose;
+    add('portability', bad ? 'error' : 'ok', bad
+      ? `基线失守：${r.violations.length} 个模式超出基线、${loose} 个低于基线（项目字面量只许住 workflow.json；低于基线跑 portability-lint --update-baseline 下调）`
+      : `通过（${r.hits.length} 处存量在基线内）`);
   } catch (e) {
     add('portability', 'error', `portability-lint 失败：${e.message}`);
   }

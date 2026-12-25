@@ -8,8 +8,9 @@
 //   ② workflow.json 的 engineGuard.bannedLiterals / allowlist 声明项目专属字面量与
 //      永久兼容承诺；deriveFromConfig 列出的配置键（projectName/protectedPorts/
 //      obs.homeDir/knownIssuesDoc）自动派生成扫描模式，不需要手写重复条目；
-//   ③ 扫描计数与 .dockmaster/portability-baseline.json 基线核对（eslint-baseline 同款
-//      棘轮：多于基线 = 违规红；少于基线 = 通过并提示下调基线）。
+//   ③ 扫描计数与 .dockmaster/portability-baseline.json 基线核对（**双向**棘轮：多于基线
+//      = 违规红；少于基线 = 棘轮已松同样红——基线高于实况时 ≤ 基线的新增违规会静默
+//      通过，修复存量后必须 --update-baseline 下调，门禁才回绿）。
 //
 // 为什么 bannedLiterals 住在 workflow.json：它描述的是「本项目的旧名字/旧端口」，
 // 是项目数据。写进引擎清单会在拷到新项目时把别人的红线一起带过去。
@@ -217,7 +218,7 @@ function writeBaseline(repoRoot, totals) {
     p,
     `${JSON.stringify(
       {
-        _comment: 'portability-lint 棘轮基线：引擎代码项目字面量存量计数，只降不升——修复后顺手下调（node .dockmaster/scripts/portability-lint.mjs --update-baseline 重生成）。',
+        _comment: 'portability-lint 棘轮基线：引擎代码项目字面量存量计数，双向棘轮只降不升——修复后必须下调（node .dockmaster/scripts/portability-lint.mjs --update-baseline 重生成）；低于基线同样红（棘轮不许松）。',
         totals,
       },
       null,
@@ -226,12 +227,18 @@ function writeBaseline(repoRoot, totals) {
   );
 }
 
-/** 门禁核对：任一模式计数 > 基线 = 违规；全部 ≤ 基线通过。 */
+/**
+ * 门禁核对（双向棘轮）：计数 > 基线 = 违规；计数 < 显式基线 = 棘轮已松——存量降下去
+ * 而基线没跟着下调时，≤ 旧基线的新增违规会静默通过，棘轮名存实亡，同样判红。
+ * 返回 { violations, loosened, ... }：violations 超基线，loosened 低于基线（调用方
+ * 两边都要拦；硬模式只可能超不可能松）。
+ */
 export function checkAgainstBaseline(repoRoot = REPO_ROOT) {
   const manifest = loadManifest(repoRoot);
   const { totals, hits, patterns, hardTotals, hardHits } = lintEngine(repoRoot, manifest);
   const baseline = loadBaseline(repoRoot);
   const violations = [];
+  const loosened = [];
   for (const [id, count] of Object.entries(totals)) {
     const allowed = baseline[id] ?? 0;
     if (count > allowed) {
@@ -241,6 +248,8 @@ export function checkAgainstBaseline(repoRoot = REPO_ROOT) {
         allowed,
         detail: hits.filter((h) => h.pattern === id).map((h) => `${h.file}:${h.line} ${h.text}`),
       });
+    } else if (count < allowed) {
+      loosened.push({ pattern: id, count, allowed });
     }
   }
   for (const [id, count] of Object.entries(hardTotals)) {
@@ -253,29 +262,37 @@ export function checkAgainstBaseline(repoRoot = REPO_ROOT) {
       });
     }
   }
-  return { totals, hits, patterns, hardTotals, hardHits, violations };
+  return { totals, hits, patterns, hardTotals, hardHits, violations, loosened };
 }
 
 // ---- CLI ----
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const json = process.argv.includes('--json');
   const update = process.argv.includes('--update-baseline');
-  const { totals, hits, hardTotals, hardHits, violations } = checkAgainstBaseline();
+  const { totals, hits, hardTotals, hardHits, violations, loosened } = checkAgainstBaseline();
   if (update) {
     writeBaseline(REPO_ROOT, totals);
     console.log(`✓ 基线已更新：${JSON.stringify(totals)}`);
     process.exit(0);
   }
   if (json) {
-    console.log(JSON.stringify({ totals, hits, hardTotals, hardHits, violations }, null, 2));
-  } else if (violations.length) {
-    console.error(`✗ portability-lint：${violations.length} 个模式超出基线（项目字面量只许住 workflow.json，见 .dockmaster/engine-manifest.json）：`);
-    for (const v of violations) {
-      console.error(`  [${v.pattern}] ${v.count} > 基线 ${v.allowed}`);
-      for (const d of v.detail) console.error(`    ${d}`);
-    }
+    console.log(JSON.stringify({ totals, hits, hardTotals, hardHits, violations, loosened }, null, 2));
   } else {
-    console.log(`✓ portability-lint 通过：${hits.length} 处存量全部在基线内（修复后 --update-baseline 下调）`);
+    if (violations.length) {
+      console.error(`✗ portability-lint：${violations.length} 个模式超出基线（项目字面量只许住 workflow.json，见 .dockmaster/engine-manifest.json）：`);
+      for (const v of violations) {
+        console.error(`  [${v.pattern}] ${v.count} > 基线 ${v.allowed}`);
+        for (const d of v.detail) console.error(`    ${d}`);
+      }
+    }
+    if (loosened.length) {
+      console.error(`✗ portability-lint：${loosened.length} 个模式低于基线——棘轮已松（基线高于实况时，≤ 基线的新增违规会静默通过）：`);
+      for (const v of loosened) console.error(`  [${v.pattern}] ${v.count} < 基线 ${v.allowed}`);
+      console.error('  跑 node .dockmaster/scripts/portability-lint.mjs --update-baseline 下调基线后重跑。');
+    }
+    if (!violations.length && !loosened.length) {
+      console.log(`✓ portability-lint 通过：${hits.length} 处存量全部在基线内（修复后必须 --update-baseline 下调，否则低于基线判红）`);
+    }
   }
-  process.exit(violations.length ? 1 : 0);
+  process.exit(violations.length || loosened.length ? 1 : 0);
 }

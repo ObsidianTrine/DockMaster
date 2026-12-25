@@ -123,10 +123,18 @@ node .dockmaster/scripts/init.mjs doctor          # 上述 + 配置/分支/layou
 node .dockmaster/scripts/run-tests.mjs                  # 引擎自测（node:test，零依赖）
 ```
 
-`portability-lint` 的基线在 `.dockmaster/portability-baseline.json`，**只降不升**：
-新增违规即红；修复后 `--update-baseline` 下调。除棘轮模式外，manifest 的
+`portability-lint` 的基线在 `.dockmaster/portability-baseline.json`，**双向棘轮**：
+新增违规即红；存量降至基线以下同样红——基线高于实况时，≤ 基线的新增违规会静默
+通过（棘轮悄悄松掉），修复存量后必须 `--update-baseline` 下调。除棘轮模式外，manifest 的
 `portabilityLint.hardPatterns` 是**不可豁免的结构不变量**（如旧状态面路径回潮），
 命中即红、基线管不到；豁免只能写进 pattern 的 `except` 并附理由。
+
+**存量仓库接 `lintCmd` / `typecheckCmd`：基线棘轮配方。** 老仓库存量 lint/type 错误
+动辄上千，验证命令直接接门禁必然全红。做法是把门禁写成项目侧的**棘轮脚本**：跑真实
+工具 → 按规则名/错误码计数 → 与入库的 `*-baseline.json` 比对——超基线红（新增回归）、
+**低于基线也红**（修好了必须下调基线）、等于基线绿。基线文件随仓库提交、只降不升；
+脚本登记进 `workflow.json` 的 `lintCmd` / `typecheckCmd` 即接入门禁链（lint 失败走
+调试子循环）。本仓 portability-lint 的基线就是这个口径，可直接当样板读。
 
 `engine.lock.json` 漂移默认是 **error**（引擎面只读的机器门禁）：确认 diff 属有意改动后跑
 `node .dockmaster/scripts/init.mjs refresh-lock` 重签；开发期临时放行用

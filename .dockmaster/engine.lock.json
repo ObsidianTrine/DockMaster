@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-25T04:14:31.602Z",
+  "generatedAt": "2026-12-25T04:40:21.857Z",
   "files": {
     ".dockmaster/conventions/spec-review.md": "afd968432c5f8b433905c44f149f17812b1b361bcaea03e5c629490126d398cd",
     ".dockmaster/docs/ai-pipeline-guide.md": "493a8af611180420215a7b37023e6cab07151f9804955b0bcb235320e2b170e4",
@@ -160,7 +160,7 @@
     ".dockmaster/templates/README.md": "9ca369332bfa7ae2dc2cc2b7b1510c5a055c23094280cd34053a5f53d39a7fd4",
     ".dockmaster/templates/clang-format/README.md": "0bec235d986181f9d521fd265277d5e6a57f1bd5b239616b75dc3366689a7ade",
     ".dockmaster/templates/clang-format/clang-format": "4ebdab707ab4f0cce4d026277416f551e0b8a5455c6f6e9729d06b2b99cbc5ae",
-    ".dockmaster/templates/docs/CHANGELOG.md.tmpl": "8198b8366497269a9ebd31c4dcde39b64cf22025d900de9c02320f03ef94d939",
+    ".dockmaster/templates/docs/CHANGELOG.md.tmpl": "72ac722bbb4820b48c0b1c322e2af6812a42331d244d10b26f0cfa632ff1cdf4",
     ".dockmaster/templates/docs/README.md.tmpl": "43658bb032396e7b9f59d4cbbb9716716a10a9e214b088c2f3082e349784fce3",
     ".dockmaster/templates/docs/design-detail.tmpl": "034ab19f144052815ba10445c31102b104c95f820a8dad9fcd95628eaf65bfdb",
     ".dockmaster/templates/docs/design-outline.tmpl": "0d3eb152d01c4d297acdbe589ebc53c6237aaaa7dd2688386d8fa80580135fe2",

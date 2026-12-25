@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-25T03:39:21.134Z",
+  "generatedAt": "2026-12-25T04:14:31.602Z",
   "files": {
     ".dockmaster/conventions/spec-review.md": "afd968432c5f8b433905c44f149f17812b1b361bcaea03e5c629490126d398cd",
     ".dockmaster/docs/ai-pipeline-guide.md": "493a8af611180420215a7b37023e6cab07151f9804955b0bcb235320e2b170e4",
@@ -200,7 +200,7 @@
     ".dockmaster/tests/memory-snapshot.test.mjs": "408664e3ca0402a80de9bfa87a9485e4fb3cfe931654a70ace8abce25e5c4db0",
     ".dockmaster/tests/memory-store.test.mjs": "cf38817bb4b6ccbcd10ec8bb099226459cf25059cd04779ece71faef1e3a1d8d",
     ".dockmaster/tests/merge-lanes.test.mjs": "b942440695237b35dc88647a438461918779e584253d29937b47c618b3878cc1",
-    ".dockmaster/tests/merge-train.test.mjs": "c2f3de9678c691351d3b792fda2787bcff8857f351562decd191385bf4580ddc",
+    ".dockmaster/tests/merge-train.test.mjs": "3b80fb37523e3171fa011899f41808f88047fa78d71514fa439e18b4f8a12c9b",
     ".dockmaster/tests/metrics.test.mjs": "91398cca710ea531b7c2e9bd549a1de53b1ec7a1b43e4c6457c97751c6305ee6",
     ".dockmaster/tests/orchestrator-call-sites.test.mjs": "1009ece08c699228da635a4876b41d6d6c483bc86f009085e5c0922c465b9445",
     ".dockmaster/tests/parallel-drain.test.mjs": "ce523a0aa7785ff056272e9f5a52547ba009d3d67fd87558a150957121d5ac51",

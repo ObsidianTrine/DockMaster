@@ -160,22 +160,32 @@ test('合并队列不再因活跃编排器任务锁拒绝启动：等其静默�
   const port = makePort();
   try {
     startAndCommit(port, 'aa-quiet', 'a.txt');
-    // 伪造一个存活的任务锁（心跳新鲜），500ms 后由别人释放
+    // 伪造一个存活的任务锁（心跳新鲜），由「别人」在队列进入等待后释放。
+    // 时序封闭化（TODOList ⑤，比照 ea4bb07）：旧版赌「队列子进程 700ms 内走到锁扫描点」——
+    // 门禁负载下走不到，锁先撤、等待分支没触发，假红（12-17 / 12-25 两次门禁实测）。
+    // 改为事件驱动：心跳一直跳到队列输出「须等编排器静默」为止，再放锁；等待消息本身就是断言对象。
     const lockDir = path.join(port, '.dockmaster', 'state');
     fs.mkdirSync(lockDir, { recursive: true });
     const lock = path.join(lockDir, '.run-other-task.lock');
     const beat = setInterval(() => fs.writeFileSync(lock, JSON.stringify({ pid: 999_999, task: 'other-task', cmd: 'run', beat: Date.now() })), 50);
     const script = path.join(port, '.dockmaster', 'scripts', 'feature-branch.mjs');
+    let out = '';
     const done = new Promise((resolve) => {
       const proc = spawn(process.execPath, [script, 'queue'], { cwd: port, env: { ...process.env, FINISH_COLLISION_POLL_MS: '100' } });
-      let out = '';
       proc.stdout.on('data', (d) => { out += d; });
       proc.stderr.on('data', (d) => { out += d; });
       proc.on('close', (status) => resolve({ status, out }));
     });
-    await new Promise((r) => setTimeout(r, 700));
+    const sawWait = await new Promise((resolve) => {
+      const startedAt = Date.now();
+      const t = setInterval(() => {
+        if (/须等编排器静默/.test(out)) { clearInterval(t); resolve(true); }
+        else if (Date.now() - startedAt > 30_000) { clearInterval(t); resolve(false); }
+      }, 25);
+    });
     clearInterval(beat);
     fs.rmSync(lock, { force: true });
+    assert.ok(sawWait, `队列未在 30s 内进入「等编排器静默」等待，实际输出：\n${out}`);
     const r = await done;
     assert.equal(r.status, 0, r.out);
     assert.match(r.out, /须等编排器静默后开跑/, '不再是「编排器正在活跃——合并队列会撞车」的直接退出');

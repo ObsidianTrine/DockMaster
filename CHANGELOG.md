@@ -25,6 +25,7 @@
 ### 更改
 
 - **接入只有 `main`/`master` 分支的宿主时，集成分支 `develop` 自动创建**（引擎不变量：活跃开发/集成分支固定叫 `develop`，生产分支名字不限、由 `productionBranch` 管）。`init`/`new` 生成的配置缺省基准从「当前分支」改为 `develop`（此前只有 main 的新项目会把 feature 分支直接落在发布线上）；develop 缺失时 `feature-branch` 自动从生产分支（`productionBranch` → `main` → `master` → 当前检出）创建并把主检出切过去，空仓库把 unborn HEAD 指向 `develop`。显式配置的其他 `baseBranch` 原样尊重、不代建；`doctor` 对缺失的基准分支告警并给出补建命令。
+- **portability 棘轮改双向**：存量降至基线以下同样红（此前只提示、照样放行——基线高于实况时，≤ 基线的新增违规会静默通过，棘轮悄悄松掉）。修复存量后必须 `--update-baseline` 下调基线，门禁才回绿；`doctor` 同步按「超基线 / 低于基线」两栏报告。
 
 ### 修复
 

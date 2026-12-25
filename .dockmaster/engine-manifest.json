@@ -12,6 +12,7 @@
       ".dockmaster/scripts/skill-doctor.mjs",
       ".dockmaster/scripts/ship-selfcheck.mjs",
       ".dockmaster/scripts/feature-branch.mjs",
+      ".dockmaster/scripts/docs-lint.mjs",
       ".dockmaster/scripts/policy.mjs",
       ".dockmaster/scripts/workflow-config.mjs",
       ".dockmaster/scripts/init.mjs",

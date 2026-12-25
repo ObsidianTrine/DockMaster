@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-25T05:04:08.780Z",
+  "generatedAt": "2026-12-25T07:13:59.411Z",
   "files": {
     ".dockmaster/conventions/spec-review.md": "afd968432c5f8b433905c44f149f17812b1b361bcaea03e5c629490126d398cd",
     ".dockmaster/docs/ai-pipeline-guide.md": "493a8af611180420215a7b37023e6cab07151f9804955b0bcb235320e2b170e4",
@@ -14,7 +14,7 @@
     ".dockmaster/docs/releasing.md": "23b78fca7b627d25d012002eb542c2459b1dc95e12ac9525e5a8e629ec06a8f0",
     ".dockmaster/docs/repo-layout.md": "bacaa3d9c517539dfd802616bced9cc23f23bdd61e93622f797d4aaa719f97b6",
     ".dockmaster/docs/research-verdict.md": "86fe673a7dfeb30e3cedbdf57a90faa80d6a12c1d36f09204132d505ba2030a5",
-    ".dockmaster/engine-manifest.json": "9dc1f59bbba84eb2dfc32d95cd50239261c4e1c605bcab0dbfec986562aeebec",
+    ".dockmaster/engine-manifest.json": "0bb7e6efabddd7cb0df29c985e51a862db898af7971da1bf5424ea4dd6e9ab15",
     ".dockmaster/hooks/claude-dispatch.mjs": "46588130e3bf8df4849f6fcc9d13f89ac4a559e52c78b16f14621e4a6edcfd73",
     ".dockmaster/hooks/guard-base.mjs": "f9c765aa76fbd2d9939291c8878c3a78a4bc236d83400bfd4653712b6157a649",
     ".dockmaster/hooks/policy-audit.mjs": "aef64ec65f9fc0849a1e2541c49369da6c06bb6aa1dc8038102fcc983f642a2e",
@@ -47,6 +47,7 @@
     ".dockmaster/reference/orch-events.md": "0c2c0f881241de92ecce0f195cf1bddd318204dba9b6350a8c180f30adce1fa8",
     ".dockmaster/scripts/approval-listener.mjs": "15d9f77c0d3b475bc963117d6aa906552dbeff7250bbb425842c22028be1d4c7",
     ".dockmaster/scripts/discovery-eval.mjs": "541264e2ef3d022725fc2b7e322757b4dd3dbea32b9aca990c9b8c3238ebd852",
+    ".dockmaster/scripts/docs-lint.mjs": "609d24ebaa36f3a850a8d614d833dd383b1fed423a038c0c933d0738364abd58",
     ".dockmaster/scripts/feature-branch.mjs": "f06db5a1a9bf376333e93bc56d07a5c16bade23d2f8d0f4b0b5599f899ef5a66",
     ".dockmaster/scripts/fleet-console.mjs": "5a822732453c9e9ce4246cafb0470d8b432482924d98ea36c0799050a5fe2e5a",
     ".dockmaster/scripts/format-check.mjs": "0dda63983d4c4ec68fdc1faa5b31e59674e9baf8ebf64597e26fbf3f93c86f45",

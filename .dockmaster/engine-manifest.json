@@ -68,7 +68,8 @@
       ".dockmaster/project/rules.json"
     ],
     "code": [
-      ".dockmaster/project/gate/"
+      ".dockmaster/project/gate/",
+      ".dockmaster/project/release/"
     ],
     "docs": [
       ".dockmaster/project/goals.md",

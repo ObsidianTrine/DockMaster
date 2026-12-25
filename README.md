@@ -47,14 +47,14 @@ node .dockmaster/scripts/run-tests.mjs       # 引擎自测应全绿
 
 ## 分支模型
 
-- `develop`：活跃开发/集成分支。feature 分支从它起步、合并回它；日常改动与门禁都落在这里。
+- `develop`：活跃开发/集成分支。feature 分支从它起步、合并回它；日常改动与门禁都落在这里。宿主仓库只有 `main`/`master` 也能直接接入——`develop` 缺失时引擎会自动创建（生产分支名由 `workflow.json` 的 `productionBranch` 指定，缺省 `main`）。
 - `main`：发布分支。只接受经人工授权的 `develop` 发布合入，外加版本 tag；不直接接受功能改动。
 - 两者都在 `workflow.json` 的 `baseBranches` 保护清单里，`guard-base` hook 拦截直改代码文件。
 
 ## 本仓开发（引擎母仓）
 
 ```bash
-npm test                 # node .dockmaster/scripts/run-tests.mjs（340+ 用例）
+npm test                 # node .dockmaster/scripts/run-tests.mjs（400+ 用例）
 npm run gate             # 引擎自测 + doctor + host 漂移 + portability + skill + metrics
 npm run doctor           # init doctor（需要 git 仓库）
 npm run lint:portability # 引擎代码项目字面量棘轮

@@ -32,7 +32,7 @@ task card ──► scheduler ──► worker (isolated in a worktree) ──�
 - **Self-hosting mother repo**: this repository is both the engine source and the first host project — Dockmaster develops itself with itself.
 - **Runtime state is never committed**: `.dockmaster/state/` and `.dockmaster/worktrees/` are runtime directories, never committed.
 
-## Quick start (as a host project)
+## Quick start & usage (as a host project)
 
 Copy the directory + one command to onboard (a host that already has its own `.agents/` is fine — the engine lives in its own `.dockmaster/` namespace and only projects skills into the host's `.agents/`):
 
@@ -49,14 +49,14 @@ node .dockmaster/scripts/run-tests.mjs       # engine self-tests should be green
 
 ## Branch model
 
-- `develop`: the active development/integration branch. Feature branches start from it and merge back into it; day-to-day changes and gates live here.
+- `develop`: the active development/integration branch. Feature branches start from it and merge back into it; day-to-day changes and gates live here. Host repositories that only have `main`/`master` can onboard directly — the engine creates `develop` automatically when it is missing (the production branch name is set by `productionBranch` in `workflow.json`, default `main`).
 - `main`: the release branch. It only accepts human-authorized release merges from `develop` plus version tags; no direct feature changes.
 - Both are in the `baseBranches` protection list of `workflow.json`; the `guard-base` hook blocks direct edits to code files.
 
 ## Developing this repo (engine mother repo)
 
 ```bash
-npm test                 # node .dockmaster/scripts/run-tests.mjs (340+ cases)
+npm test                 # node .dockmaster/scripts/run-tests.mjs (400+ cases)
 npm run gate             # engine self-tests + doctor + host drift + portability + skill + metrics
 npm run doctor           # init doctor (requires a git repo)
 npm run lint:portability # project-literal ratchet for engine code

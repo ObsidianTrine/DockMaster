@@ -93,11 +93,11 @@
 
 | 命令 | 作用 |
 |---|---|
-| `node .dockmaster/scripts/init.mjs [init] [--defaults\|--force\|--dry-run]` | 一键初始化（幂等）：探测画像 → `workflow.json` 缺则生成、已存在则只补缺失的可移植键；注册**项目级**宿主 hook；补 `AGENTS.md`/`.gitignore`/`engine.lock.json`（`--force` 重建 workflow 前会写 `*.bak`） |
+| `node .dockmaster/scripts/init.mjs [init] [--defaults\|--force\|--dry-run]` | 一键初始化（幂等）：探测画像 → `workflow.json` 缺则生成、已存在则只补缺失的可移植键；注册**项目级**宿主 hook；补 `AGENTS.md`/`.gitignore`/`engine.lock.json`（`--force` 重建 workflow 前把旧配置备份到 `.dockmaster/state/backups/config/`） |
 | `node .dockmaster/scripts/init.mjs migrate [--dry-run]` | 只做配置增量迁移：补 `layout/onboardingDocs/productPaths/securityScan/ci/knownIssuesDoc/engineGuard`，不覆盖任何既有值 |
 | `node .dockmaster/scripts/init.mjs profile [--json]` | 只探测不写盘：命中的技术栈画像 + 建议配置 |
-| `node .dockmaster/scripts/init.mjs doctor [--json]` | 自检：配置/未知键、layout、baseBranch、host 漂移、portability-lint、引擎锁、.gitignore、AGENTS.md；error 退出 1 |
-| `node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run]` | 用引擎源的引擎面覆盖本仓引擎面；项目面（`workflow.json`、项目手册/门禁/评测集）永不删除 |
+| `node .dockmaster/scripts/init.mjs doctor [--json]` | 自检：配置/未知键、layout、baseBranch、host 漂移、portability-lint、引擎锁、.gitignore、AGENTS.md；引擎锁漂移与配置错误点名到文件（`--json` 的 `checks[].files` 带完整清单）；error 退出 1 |
+| `node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run] [--no-prune] [--skip-doctor]` | 用引擎源的引擎面覆盖本仓引擎面；项目面（`workflow.json`、项目手册/门禁/评测集）永不删除。事务化（任一步失败回滚到升级前）；引擎源删掉的文件按旧锁修剪；拒绝降级与无迁移步骤的跨版本；结束自动自检 |
 | `node .dockmaster/scripts/init.mjs --hooks-only` | 只补项目级宿主 hook 注册，连 `AGENTS.md` 也不碰 |
 | `node .dockmaster/scripts/portability-lint.mjs [--update-baseline]` | 引擎代码项目字面量棘轮：新增违规即 exit 1；修复后下调基线 |
 | `node .dockmaster/scripts/run-tests.mjs` | 引擎自测（node:test，零第三方依赖） |

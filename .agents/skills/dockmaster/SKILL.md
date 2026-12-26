@@ -53,7 +53,7 @@ sail / research / spec / nightly / watch / vts / push-review 等路径的触发�
 
 ## 红线（永不）
 
-- **禁止 push / tag 远程**（本仓不依赖 npm 包——工具链自身零依赖，无 publish 一说）——合并终点是本地 main；worker 被 policy 硬拦，你也不得代执行。确需 push 上远程（船东明确要求）：先过 `orch push-review`（pass 且 24h 内且 HEAD 未变时 hook 闸自动放行 main），或由船东当场 `AGENTS_ALLOW_PUSH=1` 授权（见 orch-autonomy.md「push 审查门禁」）。
+- **禁止 push / tag 远程**（本仓不依赖 npm 包——工具链自身零依赖，无 publish 一说）——合并终点是本地 main；worker 被 policy 硬拦，你也不得代执行。确需 push 上远程（船东明确要求）：先过 `orch push-review`（pass 且 24h 内且 HEAD 未变时 hook 闸自动放行 main），或由船东当场 `AGENTS_ALLOW_PUSH=1` 授权（名字随 `envPrefix` 派生；编排器派发的自治会话里该旁路不生效；见 orch-autonomy.md「push 审查门禁」）。
 - **受保护端口永不触碰**（`workflow.json` 的 `protectedPorts`；本仓未配置 = 不启用）。
 - 不改门禁与熔断逻辑来「让任务通过」；红线门禁失败 = 改设计，不可调试（本仓未配置 port_scan / native_scan 相应门禁，受保护端口由 workflow.json `protectedPorts` 拦截）。
 - 自治跑中引擎故障**禁止自行换引擎**（切换=换计费方，必须用户批准）；测试结束清理你拉起的全部临时进程。

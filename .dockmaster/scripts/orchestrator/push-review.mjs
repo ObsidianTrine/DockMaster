@@ -11,12 +11,14 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { getBackend, writeWorkerSettings } from './backends/claude-headless.mjs';
 import { buildPushReviewPrompt, parsePushVerdictBlock, PUSHVERDICT_MARKER } from './prompt.mjs';
 import { appendFleetEvent } from './weather.mjs';
 import { loadWorkflowConfig } from '../workflow-config.mjs';
 import { toIsoLocal } from './events.mjs';
 import { pushReviewDir } from './paths.mjs';
+import { parseTaskBranch } from './lanes.mjs';
 
 /** 待审 diff 字节上限：审查船上下文装不下更大的（实测 400KB 已是极限量级），超限宁可
  *  分段重跑也不静默截断——截断审查 = 没审到的部分裸奔上远程。 */
@@ -31,7 +33,8 @@ const SHORT_SHA_LEN = 12;
  * 防伪造 generation 戳（date +%s%N 同精度：墙钟 ms + hrtime 纳秒尾数，唯一且单调）。
  * gate 侧只验格式存在——把「随手编辑一个 json 就能过」的门槛抬高到「需真跑本命令」；
  * 这是成本抬高层，不是密码学防护（防 agent 顺手造假，不防蓄意攻击者——读得到 gate 源码
- * 就能伪造全部字段；完全防线 = hook 只拦 agent 会话 + AGENTS_ALLOW_PUSH 人工在环）。
+ * 就能伪造全部字段；完全防线 = hook 只拦 agent 会话 + `<envPrefix>_ALLOW_PUSH` 人工在环——
+ * 自治会话里该旁路不生效）。nonce 让「一份结论只放行一次」在闸侧按 nonce 记账（见 push-gate.mjs）。
  */
 function generationStamp() {
   return `${Date.now()}${(BigInt.asUintN(64, process.hrtime.bigint()) % 1_000_000_000n).toString().padStart(9, '0')}`;
@@ -128,6 +131,9 @@ export async function cmdPushReview(repoRoot, opts = {}) {
       head_sha: head.slice(0, SHORT_SHA_LEN),
       head_sha_full: head,
       generation: generationStamp(),
+      // 一次性：闸侧消费账本按它记，同一份结论再次出现即拒（闸侧缺它时退回 head_sha_full + generation）
+      nonce: randomBytes(16).toString('hex'),
+      task_id: parseTaskBranch(branch)?.taskId ?? null,
       range,
       verdict,
       overall,
@@ -150,7 +156,7 @@ export async function cmdPushReview(repoRoot, opts = {}) {
     if (verdict === 'pass') {
       log(`通过后可 push：24h 内且 HEAD 未变（${head.slice(0, 12)}）时 hook 闸自动放行 main/develop；HEAD 再变即失效，需重跑 push-review。`);
     } else {
-      die('push 审查未通过（verdict=fail）——先修复 findings 再重跑 push-review；确要跳过请人工 AGENTS_ALLOW_PUSH=1（与 AGENTS_ALLOW_RELEASE 同语义，责任在人）。');
+      die(`push 审查未通过（verdict=fail）——先修复 findings 再重跑 push-review；确要跳过请由人在环的会话以 ${cfg.envPrefix ?? 'AGENTS'}_ALLOW_PUSH=1 单条执行（与 ${cfg.envPrefix ?? 'AGENTS'}_ALLOW_RELEASE 同语义，责任在人；编排器派发的自治会话里该旁路不生效）。`);
     }
   } finally {
     try {

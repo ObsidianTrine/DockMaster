@@ -23,7 +23,7 @@
 //   node .dockmaster/scripts/init.mjs refresh-lock [--dry-run]
 //       只重签引擎锁（.dockmaster/engine.lock.json），不碰任何其它文件。引擎面（hooks/ 与
 //       scripts/policy.mjs 等红线本体）被**有意**改动并经人工确认后，用它把新指纹落盘；
-//       日常开发期临时放行用环境变量 AGENTS_ALLOW_LOCK_DRIFT=1（doctor 把漂移降级为 warn）。
+//       日常开发期临时放行用环境变量 <envPrefix>_ALLOW_LOCK_DRIFT=1（缺省 AGENTS_ALLOW_LOCK_DRIFT；doctor 把漂移降级为 warn）。
 //   node .dockmaster/scripts/init.mjs upgrade --from <引擎源根或 .dockmaster 目录> [--dry-run] [--no-prune] [--skip-doctor]
 //       用引擎源的引擎面覆盖本仓引擎面；项目面（workflow.json、project/ 等）永不删除。
 //       事务化：备份（.dockmaster/state/backups/upgrade-<时间戳>/）→ 暂存并按源锁校验 → 应用 →
@@ -750,21 +750,22 @@ function doctorChecks(repoRoot) {
 
   // 8) 引擎锁漂移（2026-12-07 架构审查：此前只 warn，「引擎面只读」在机器门禁上不成立——
   //    被篡改的 hooks/policy.mjs（红线本体）合并后门禁仍绿。现在漂移 = error，
-  //    开发期临时放行 AGENTS_ALLOW_LOCK_DRIFT=1（降级 warn），有意改动经人工确认后
+  //    开发期临时放行 <envPrefix>_ALLOW_LOCK_DRIFT=1（降级 warn），有意改动经人工确认后
   //    用 `init.mjs refresh-lock` 重签。）
   if (manifest) {
     const lock = readLock(repoRoot);
-    const allowDrift = process.env.AGENTS_ALLOW_LOCK_DRIFT === '1';
+    const lockDriftHatch = `${hatchPrefix(repoRoot)}_ALLOW_LOCK_DRIFT`;
+    const allowDrift = process.env[lockDriftHatch] === '1';
     if (!lock) {
-      add('engine.lock', allowDrift ? 'warn' : 'error', `引擎锁缺失——跑 node .dockmaster/scripts/init.mjs refresh-lock 生成（开发期临时放行：AGENTS_ALLOW_LOCK_DRIFT=1）`);
+      add('engine.lock', allowDrift ? 'warn' : 'error', `引擎锁缺失——跑 node .dockmaster/scripts/init.mjs refresh-lock 生成（开发期临时放行：${lockDriftHatch}=1）`);
     } else {
       const v = verifyLock(repoRoot, manifest);
       if (v.ok) {
         add('engine.lock', 'ok', `引擎锁与文件一致（${lock.engine?.version ?? '?'}）`);
       } else {
         const tail = allowDrift
-          ? '（AGENTS_ALLOW_LOCK_DRIFT=1 已降级为 warn）'
-          : '——引擎面（hooks/ 与 scripts/policy.mjs 是红线本体）被改动即视为授权面被改：确认 diff 无误后跑 node .dockmaster/scripts/init.mjs refresh-lock 重签；开发期临时放行 AGENTS_ALLOW_LOCK_DRIFT=1';
+          ? `（${lockDriftHatch}=1 已降级为 warn）`
+          : `——引擎面（hooks/ 与 scripts/policy.mjs 是红线本体）被改动即视为授权面被改：确认 diff 无误后跑 node .dockmaster/scripts/init.mjs refresh-lock 重签；开发期临时放行 ${lockDriftHatch}=1`;
         // 点名到文件：只报计数时「extra=37」没人知道该删哪个
         add(
           'engine.lock',
@@ -871,6 +872,17 @@ function reportDoctor(checks, { json = false } = {}) {
     console.log(errors.length ? `\n✗ doctor 失败：${errors.length} 个 error` : '\n✓ doctor 通过');
   }
   return errors.length;
+}
+
+/** 逃生口前缀：与 policy.mjs 同源（workflow.json 的 envPrefix，缺省 AGENTS）。doctor 在配置本身报错时
+ *  也要能跑完，所以不经过会抛错的 loadWorkflowConfig——只读原始 JSON 的这一个键。 */
+function hatchPrefix(repoRoot) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(repoRoot, '.dockmaster', 'workflow.json'), 'utf8').replace(/^\uFEFF/, ''));
+    return typeof raw?.envPrefix === 'string' && raw.envPrefix.trim() ? raw.envPrefix.trim() : 'AGENTS';
+  } catch {
+    return 'AGENTS';
+  }
 }
 
 function cmdDoctor(repoRoot, flags) {

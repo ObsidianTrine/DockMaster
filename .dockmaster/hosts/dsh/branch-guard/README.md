@@ -31,7 +31,8 @@
 
 `guard-base.mjs` 的 `AGENTS_ALLOW_BASE_EDIT=1` 只在
 **DSH 宿主进程的环境变量**里才有效——插件里跑的是宿主进程的子进程，不是模型 shell 的环境变量。
-所以要么重启 DSH 前设置该变量，要么在 Plugins 里临时禁用本插件。
+所以要么重启 DSH 前设置该变量，要么在 Plugins 里临时禁用本插件。变量名由 `workflow.json` 的
+`envPrefix` 派生（缺省 `AGENTS`）；编排器派发的自治会话里该逃生口不生效。
 
 ## 验证
 

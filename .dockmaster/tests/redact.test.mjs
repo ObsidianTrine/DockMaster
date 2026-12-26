@@ -5,8 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { redact, secretEnvEntries } from '../scripts/lib/redact.mjs';
+import { redact, redactDeep, secretEnvEntries } from '../scripts/lib/redact.mjs';
 import { audit, readAudit, setAuditFile } from '../scripts/policy.mjs';
+import { buildInteractiveCard, webhookPayload } from '../scripts/orchestrator/notify.mjs';
+import { writeDecisionTrace } from '../scripts/orchestrator/trace.mjs';
 
 const ENV = {
   GITHUB_TOKEN: 'ghp_literalFromEnv0123456789abcdef',
@@ -100,6 +102,38 @@ test('audit() 落盘前脱敏：命令里的密钥值与 Bearer 凭据不进审�
   } finally {
     if (saved === undefined) delete process.env.DOCKMASTER_TEST_AUDIT_TOKEN; else process.env.DOCKMASTER_TEST_AUDIT_TOKEN = saved;
     setAuditFile(null);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('redactDeep：整条记录递归脱敏——嵌套对象 / 数组元素的字符串过 redact，非字符串原样，入参不被修改', () => {
+  const input = { a: 'token is ghp_literalFromEnv0123456789abcdef', b: { c: ['x', 'password=hunter2hunter2'], d: 7, e: null }, f: true };
+  const out = redactDeep(input, { env: ENV });
+  assert.equal(out.a, 'token is <redacted:GITHUB_TOKEN>');
+  assert.equal(out.b.c[0], 'x');
+  assert.doesNotMatch(out.b.c[1], /hunter2hunter2/);
+  assert.deepEqual([out.b.d, out.b.e, out.f], [7, null, true]);
+  assert.equal(input.a, 'token is ghp_literalFromEnv0123456789abcdef', '入参不被修改');
+  assert.equal(redactDeep('plain', { env: ENV }), 'plain');
+});
+
+test('外发与留底落点脱敏：webhookPayload / buildInteractiveCard / writeDecisionTrace 不落凭据', () => {
+  const saved = process.env.DOCKMASTER_TEST_NOTIFY_TOKEN;
+  process.env.DOCKMASTER_TEST_NOTIFY_TOKEN = 'ghp_notifySecret0123456789abcdef';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dm-redact-sinks-'));
+  try {
+    const leak = `失败：curl -H "Authorization: Bearer abcdefghijklmnop.qrs" ${process.env.DOCKMASTER_TEST_NOTIFY_TOKEN}`;
+    const bare = /notifySecret0123456789abcdef|abcdefghijklmnop\.qrs/;
+    const payload = JSON.parse(webhookPayload('https://hooks.example.invalid/x', '卡 t1', leak, 'ts'));
+    assert.doesNotMatch(JSON.stringify(payload), bare);
+    for (const host of ['https://open.feishu.cn/open-apis/bot/v2/hook/x', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send/x', 'https://hooks.slack.com/services/x']) {
+      assert.doesNotMatch(webhookPayload(host, '卡 t1', leak, 'ts'), bare, host);
+    }
+    assert.doesNotMatch(buildInteractiveCard({ title: '通报', taskId: 't1', reason: leak }), bare);
+    const file = writeDecisionTrace({ root: dir, taskId: 't1', kind: 'reviewer', input: `prompt ${process.env.DOCKMASTER_TEST_NOTIFY_TOKEN}`, output: 'ok', parsed: { note: 'password=hunter2hunter2' } });
+    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /notifySecret0123456789abcdef|hunter2hunter2/);
+  } finally {
+    if (saved === undefined) delete process.env.DOCKMASTER_TEST_NOTIFY_TOKEN; else process.env.DOCKMASTER_TEST_NOTIFY_TOKEN = saved;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

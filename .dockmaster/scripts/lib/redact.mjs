@@ -82,3 +82,19 @@ export function redact(text, { env = process.env } = {}) {
   for (const [re, rep] of CALLBACK_PATTERNS) out = out.replace(re, rep);
   return out;
 }
+
+const REDACT_DEEP_MAX_DEPTH = 16;
+
+/**
+ * 整条记录落盘 / 外发前的递归脱敏：字符串值（任意深度、含数组元素）逐个过 redact()，其余类型原样
+ * 返回，不修改入参。决策留底这类「一个对象一次写出」的落点用它，不必逐字段点名。
+ * @param {unknown} value
+ * @param {{ env?: Record<string, string | undefined> }} [opts]
+ */
+export function redactDeep(value, opts = {}, depth = 0) {
+  if (typeof value === 'string') return redact(value, opts);
+  if (!value || typeof value !== 'object') return value;
+  if (depth >= REDACT_DEEP_MAX_DEPTH) return '[redactDeep: 超出深度]';
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, opts, depth + 1));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactDeep(v, opts, depth + 1)]));
+}

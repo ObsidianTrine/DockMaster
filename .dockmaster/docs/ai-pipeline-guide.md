@@ -247,7 +247,7 @@ node .dockmaster/scripts/run-tests.mjs                                  # 引擎
 ```
 
 已存在的 `workflow.json` 默认**原样保留**，只补缺失键；红线值只能手工改或 `--force` 重建
-（先写 `.bak`）。完整可移植语义见 [portability.md](portability.md)。
+（旧配置先备份到 `.dockmaster/state/backups/`）。完整可移植语义见 [portability.md](portability.md)。
 
 ## 10.5 船队绩效（metrics，只读分析面）
 

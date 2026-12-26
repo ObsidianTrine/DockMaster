@@ -25,6 +25,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { logDir, toIsoLocal } from './events.mjs';
+import { redactDeep } from '../lib/redact.mjs';
 
 /** input/output 序列化后的截断上界缺省值（KB）。 */
 export const DEFAULT_MAX_INPUT_KB = 64;
@@ -97,7 +98,8 @@ export function writeDecisionTrace(trace = {}, opts = {}) {
     const maxPerTask = posInt(opts.maxPerTask) ?? DEFAULT_MAX_PER_TASK;
     const dir = path.join(root, 'decisions');
     fs.mkdirSync(dir, { recursive: true });
-    const record = {
+    // 留底存的是模型输入输出全文——命令、stderr、diff 里都可能夹带凭据，落盘前整条脱敏
+    const record = redactDeep({
       ts: toIsoLocal(),
       kind,
       ...(taskId ? { taskId } : {}),
@@ -105,7 +107,7 @@ export function writeDecisionTrace(trace = {}, opts = {}) {
       output: clipField(output, maxOutputKB * 1024).value,
       ...(parsed !== undefined ? { parsed } : { parsed: null }),
       ...(meta && typeof meta === 'object' && !Array.isArray(meta) ? { meta } : {}),
-    };
+    });
     // 文件名时间戳：ISO 本地时（与事件 ts 同口径便于对照），冒号/加号换连字符——
     // Windows 文件名禁冒号；字段定宽，字典序即时间序（滚动删除按名排序取最旧）
     const stamp = toIsoLocal().replace(/[:+]/g, '-');

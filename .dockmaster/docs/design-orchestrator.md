@@ -321,9 +321,11 @@ claude -p \
 
 - `acceptEdits` 只自动放行文件编辑类工具；命令执行走 `--allowedTools` 白名单按前缀放行，未列出的 Bash 命令在 headless 下被自动拒绝（fail-closed）。`git rebase` 供合并回炉时 worker 自己解冲突（§6.11「整合」）——只动自己的 worktree；交互形态（`-i` / `--interactive`）与 `--exec` / `-x` 进禁用清单（纵深防御，裁决在 policy-worker：见 §6.10 `rebase-args`）。
 - 白名单是**常规约束**，policy-worker hook 是**红线兜底**（白名单配错漏放 push/tag 时仍有硬拦截），两层缺一不可。
+- **自治会话不得自我授权**：编排器派发的会话里，`<envPrefix>_ALLOW_*=…` 这类逃生口前缀一律拒（`hatch-in-autonomous`，见 §6.10）——授权前缀只在有人在环的会话有效。
 - **Windows 权限墙**：claude CLI 在 Windows 的 shell 工具是 PowerShell，`Bash(...)` 白名单匹配不到 PowerShell 调用——白名单/红线/hook matcher 一律 **Bash + PowerShell 双形态**。
 - `--max-turns` 的 turn = 一次完整的 assistant 消息循环（含其全部工具调用），与 `budget.max_turns` 同语义，直接透传。
 - worker 专属 settings 只经 `--settings` 注入，**不写入项目级 `.claude/settings.json`**——那会连带约束人工交互会话（agent 推 feature 分支是日常操作，不该被全局拦掉）。
+- **worker 子进程环境是白名单构造**（`spawn-support.mjs` 的 `WORKER_ENV_ALLOWLIST`，逐项注明理由）：进程 / OS 基础、locale 与终端、网络代理与 CA、各 headless CLI 的认证与定位变量之外一律不下传——SSH agent、云凭据、各档位 token 的原始变量名都不在其中。宿主确需时经 `workflow.json` 的 `worker.envPassthrough` 显式放行（放行 = 把该凭据交给自治 worker）。每个子进程环境带 `<envPrefix>_AUTONOMOUS_SESSION=1`，hook 连同「会话 cwd 落在 `.dockmaster/worktrees/<id>/` 下」判定自治会话；自治会话里 Edit / Write 的 `file_path` 必须落在会话检出内。
 
 ### 6.5 调试子循环
 
@@ -430,7 +432,9 @@ worker 报告 done
 │                                    expanded-command：命令位是变量 / 命令展开的拒；
 │                                    env-override：危险赋值前缀的拒（GIT_EDITOR / GIT_CONFIG_* / NODE_OPTIONS /
 │                                    PATH …，只关编辑器的 GIT_EDITOR=true 放行）；
-│                                    redirect-outside：输出重定向 / tee / --output 写到会话检出之外的拒；
+│                                    redirect-outside：输出重定向 / tee / --output 写到会话检出之外的拒
+│                                    （自治会话里相对路径按解析基准规范化后判：折叠 .. / 符号链接 / $TMPDIR/..，
+│                                    追踪命令链里的 cd；git 不可用时 fail-closed；非自治会话保持文本判定）；
 │                                    npm-unsafe-flag：npm 的 --prefix / --userconfig / --node-options / --script-shell 的拒；
 │                                    git-inline-config：带 -c / --config-env 临时配置的拒（可改写别名 / 编辑器 / 分页器）；
 │                                    git-unknown-subcommand：别名与自定义子命令的拒（`git config alias.p push` 后的 `git p`）；
@@ -445,6 +449,14 @@ worker 报告 done
 │                                    interpreter-stdin：解释器与 shell 从标准输入吃代码（node < x.mjs、
 │                                    curl … | sh、sh < x.sh、source <(…)）、不点名 --test、参数位是
 │                                    命令替换或变量的拒；
+│                                    hatch-in-autonomous：自治会话（子进程环境带 <envPrefix>_AUTONOMOUS_SESSION=1，
+│                                    或会话 cwd 落在 worktrees 目录下）里的 <envPrefix>_ALLOW_*=… 赋值前缀一律拒
+│                                    （含 env / export / bash -c / 子壳 / PowerShell $env: 形态）——逃生口只在
+│                                    有人在环的会话有效，名字一律经 envPrefix 派生；
+│                                    write-outside / unresolved-write-target：cp / mv / ln / rm / sed -i / dd of= 等
+│                                    写类命令的写入目标与重定向同口径判定；目标无法解析即拒；
+│                                    nested-agent-cli：自治会话不得再起 agent CLI（嵌套 headless 会话不继承
+│                                    --settings 注入的 hook）；
 │                                    wrapped-command 扩面：PowerShell 的 iex / Invoke-Command 与 find 的
 │                                    -exec / -execdir / -ok / -okdir 执行谓词；
 │                                    env-override 扩面：Set-Item / New-Item env:<危险变量>；
@@ -461,18 +473,20 @@ worker 报告 done
 │                                    L1 普通源码（layout.codeRoots 下的代码）；
 │                                    L0 纯文档/测试（全命中白名单才可 L0）
 └─ audit(event) → .dockmaster/state/audit/policy.jsonl*   拦截与放行都留痕（append-only，
-                                     运行态不入库；写失败静默——审计不能阻断裁决）
+                                     运行态不入库；写失败静默——审计不能阻断裁决；落盘前脱敏，
+                                     命令原文里的凭据不进审计账）
 
 .dockmaster/hooks/guard-base.mjs   ← 薄壳：git 取证 + evaluateBranchEdit + audit
 .dockmaster/hooks/policy-worker.mjs   ← 薄壳：evaluateCommand + audit（worker/reviewer 共用）
 ```
 
 - **reviewer 会话权限层强制只读**（不只靠 prompt 自觉）：`backend.spawn` 的 `readonly` 选项——见 §6.7。
-- **三个入口同两层**：policy-worker（claude worker）、policy-zcode、policy-dispatch（机器级）都是「文本层 evaluateCommand + 环境层 interpreterScriptVerdict / scriptsTamperVerdict」——2026-12-19 审查前只有 policy-worker 接了环境层，未提交脚本在 zcode / dsh worker 里完全放行。裁决引擎抛异常时 policy-worker / policy-zcode exit 2（fail-closed：以崩溃码退出对 hook runner 是放行）；policy-dispatch 沿用 fail-open 并留痕（机器级共享 hook，不让红线引擎的故障卡死整台机器的会话）。
+- **三个入口同两层**：policy-worker（claude worker）、policy-zcode、policy-dispatch（机器级）都是「文本层 evaluateCommand + 环境层 interpreterScriptVerdict / scriptsTamperVerdict」。裁决引擎抛异常、收到无法评估的输入（畸形事件、git 取证超时）时一律 exit 2 并审计（fail-closed）；机器级 dispatcher 只在非自治会话保留 fail-open（不让红线引擎的故障卡死整台机器的会话），自治会话里委托链路的任何故障同样 fail-closed。
+- **dispatcher 只信主检出**：policy-dispatch 的策略、`workflow.json`、保护分支清单与审计全部锚定主检出（会话 cwd 在 worktree 内时经 `git rev-parse --git-common-dir` 定位），不从 worktree 的可改副本加载；防篡改基线优先取主仓 `engine.lock.json` 登记的 sha256，锁缺失 / 漂移时回落首见基线。以 worktree 相对路径运行的 hook，对自身与 policy.mjs 的完整性以主仓副本为基线——不比 worktree 的 git HEAD（worker 可先提交再自证）。
 - **文本策略的边界（如实记）**：它判定的是命令文本，追不上完整 shell 语义，也管不到 worker 用 Write 工具写出来、自己 `git commit` 进去的脚本（执行发生在审查之前）与「已提交的测试运行器把未跟踪测试文件跑一遍」。发布红线的硬防线仍应是进程之外的：worker 不持有 push 凭据、远端分支保护、主仓 `core.hooksPath` 下的 pre-push、无网络出口的沙箱。
 - **matcher 双形态**：Windows 下 Bash+PowerShell 白名单/红线/hook matcher 一律双形态（§6.4）。
 - **注册方式**：orchestrator 启动 worker 时生成临时 settings 文件（`hooks: { PreToolUse: [{ matcher: "Bash", hooks: [...] }] }`），经 `claude --settings <file>` **只注入 worker 会话**；绝不写进项目级 `.claude/settings.json`。现有 guard-base hook（Edit/Write matcher）与 policy-worker（Bash matcher）覆盖面互补、互不替代。
-- 测试防线（工具链自测在位时）：guard-base 行为锁定测试（真实 git 仓库拓扑：受保护分支直改拦 / feature 放行 / worktree 放行 / escape hatch）、policy-worker 端到端（拦截+审计落盘）、policy 引擎单测。重构护栏行为逐字不变——它是所有会话（含人工）的分支保护，回归代价最高。
+- 测试防线：guard-base 真实 git 仓库拓扑 e2e（受保护分支直改拦 / feature 放行 / worktree 放行 / 逃生口含自治会话内失效）、三入口畸形事件 fail-closed、dispatcher 主检出锚定与锁基线、policy-worker 端到端（拦截+审计落盘）、policy 引擎单测（写目标的变形探针与误伤控制）。重构护栏行为逐字不变——它是所有会话（含人工）的分支保护，回归代价最高。
 
 ### 6.11 调度与并行
 
@@ -615,7 +629,7 @@ CLI 面（`node .dockmaster/scripts/orchestrator.mjs <cmd>`，完整子命令速
 实现与运行都必须遵守（与根 AGENTS.md 工作约定一致并扩展）：
 
 1. **受保护端口永远人工**：orchestrator 及其 worker 不得监听、停止、重启 `workflow.json` 中 `protectedPorts` 声明的任何端口（宿主配置，缺省空 = 端口红线不启用）；`policy-worker.mjs` 按该配置拦截。
-2. **发布人工授权制**：默认拦截 worker 执行 `git push`（任何远程）、`git tag`；仅当用户明确授权发版（release.md「代理发布」），以 `AGENTS_ALLOW_RELEASE=1` 前缀放行白名单形态；`npm publish`（本仓不依赖 npm 包，兜底）与白名单外形态永远禁止。合并动作只发生在闸门 approve（人工或分级自动）之后。
+2. **发布人工授权制**：默认拦截 worker 执行 `git push`（任何远程）、`git tag`；仅当用户明确授权发版（release.md「代理发布」），以 `<envPrefix>_ALLOW_RELEASE=1`（缺省前缀 `AGENTS_ALLOW_RELEASE=1`）前缀放行白名单形态——前缀只在非自治会话有效，编排器派发的会话里不得自我授权；`npm publish`（本仓不依赖 npm 包，兜底）与白名单外形态永远禁止。合并动作只发生在闸门 approve（人工或分级自动）之后。
 3. **不破坏 feature-branch 工作流**：orchestrator 复用 `feature-branch.mjs`，不另起分支体系；worker 的所有编辑限定在 worktree 内。
 4. **零第三方依赖**：`.dockmaster/scripts/**` 纯 Node 标准库（frontmatter 手写简易解析，不引 yaml 包）。
 5. **熔断不可关闭**：budget 字段必须有默认值；任务卡显式调大可以，删除字段不允许。

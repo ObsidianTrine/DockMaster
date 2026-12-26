@@ -22,7 +22,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { resolveTrace, workflowConfigPath } from '../workflow-config.mjs';
 import { buildClaudeArgs, claudeSpawnInvocation, claudeAvailable } from './backends/claude-headless.mjs';
-import { buildZcodeArgs, parseHeadlessJson, zcodeCliSpec, zcodeAvailable } from './backends/zcode-headless.mjs';
+import { buildZcodeArgs, parseHeadlessJson, zcodeCliSpec, zcodeAvailable, zcodeWorkerEnv } from './backends/zcode-headless.mjs';
 import { cardPath, listCards, parseCard } from './queue.mjs';
 import { toIsoLocal } from './events.mjs';
 import { writeDecisionTrace } from './trace.mjs';
@@ -454,7 +454,7 @@ export function makeSemanticSpawnFn(engine, { cwd, model, timeoutMs = 120_000 } 
         cwd,
         encoding: 'utf8',
         timeout: timeoutMs,
-        env: { ...process.env, ORCH_POLICY_ENFORCE: '1' },
+        env: zcodeWorkerEnv(), // 与 zcodeHeadlessBackend.spawn 同一份环境：白名单构造 + 强制红线开关
       });
       if (r.error) {
         throw new Error(`ZCode CLI 调用失败${r.error.code === 'ETIMEDOUT' ? '（超时）' : ''}：${r.error.message}`);

@@ -14,6 +14,7 @@ import { toIsoLocal } from './orchestrator/events.mjs';
 import { pathUnderRoots, resolveLayout } from './orchestrator/layout.mjs';
 import { auditFile } from './orchestrator/paths.mjs';
 import { loadWorkflowConfig, releaseHatches } from './workflow-config.mjs';
+import { redact } from './lib/redact.mjs';
 
 // ---------------------------------------------------------------------------
 // 规则数据（配置驱动；hook 场景脚本锚定，orchestrator 场景经参数注入 repoRoot 配置）
@@ -1587,6 +1588,9 @@ export function classifyChange(changedFiles, cfg) {
 // ---------------------------------------------------------------------------
 // 审计（拦截与放行都留痕；尽力而为，失败不阻断 hook）
 // ---------------------------------------------------------------------------
+// 落盘前脱敏（2026-12 信任边界加固）：reason / target 里的已知密钥值与常见密钥形态一律掩成
+// <redacted:…>——命令原文常带 `Authorization: Bearer …`、`https://user:token@…`，审计账不得成为
+// 凭据的第二个落点（见 lib/redact.mjs）。
 
 let auditFileOverride = null;
 /** 测试注入审计文件路径；生产路径 = 脚本锚定 <repoRoot>/.dockmaster/state/audit/policy.jsonl
@@ -1614,7 +1618,7 @@ export function audit({ hook, tool, decision, reason, target }) {
     } catch {
       /* 首次不存在（尚无审计）/ Windows 目标被句柄占用：跳过轮转，不阻断本次审计 */
     }
-    fs.appendFileSync(file, JSON.stringify({ ts: toIsoLocal(), hook, tool, decision, reason, target }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ ts: toIsoLocal(), hook, tool, decision, reason: redact(reason), target: redact(target) }) + '\n');
   } catch {
     /* 审计失败不影响裁决 */
   }

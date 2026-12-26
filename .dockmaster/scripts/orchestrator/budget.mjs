@@ -53,6 +53,22 @@ export class Budget {
     }
   }
 
+  /**
+   * 跨续跑基线（B4 熔断口径统一）：resume 是新进程、Budget 从零起表——卡面 max_tokens
+   * 是整张卡的上限，不是每个进程的上限（「预算每次 resume 归零」的漏斗）。调用方在
+   * 构造后立即传入事件账最后一条 budget_snapshot 的最终用量（billable 优先=熔断口径，
+   * 旧事件退化 tokens_in——读数偏保守方向，熔断不放松）。入账 committed，不触发软告警
+   * （低水位随下一次 account/checkLowFuel 自然暴露）。
+   */
+  seedBaseline({ tokens = 0, billable = 0, cacheRead = 0 } = {}) {
+    this.committed += Math.max(0, tokens);
+    this.committedBillable += Math.max(0, billable);
+    this.committedCacheRead += Math.max(0, cacheRead);
+    this.tokens = this.committed;
+    this.billable = this.committedBillable;
+    return this;
+  }
+
   /** 新 worker 会话开始：上一会话用量入账 committed（原实现用全局 Math.max，
    *  fixup 多会话互相覆盖漏计——实测 300k+100k 两会话只记 300k）。 */
   beginSession() {

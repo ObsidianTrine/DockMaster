@@ -801,6 +801,20 @@ export async function cmdRun(repoRoot, taskId, opts) {
   const trackPid = (e) => {
     if (e.type === 'worker_spawned') livePid = e.pid;
   };
+  // ---- B4 预算跨续跑累计：resume 是新进程、Budget 从零起表——「预算每次 resume 归零」
+  // 把卡面 max_tokens 退化成了每进程上限。取事件账最后一条 budget_snapshot 的最终用量
+  // 作为本轮基线入账 committed（billable 优先=熔断口径；旧事件退化 tokens_in 读数偏保守，
+  // 熔断不放松）。低水位随下一次 account 自然暴露，不因播种立即告警。
+  const lastBudgetSnap = [...events].reverse().find((e) => e.type === 'budget_snapshot' && Number.isFinite(e.tokens_in));
+  if (lastBudgetSnap) {
+    budget.seedBaseline({
+      tokens: lastBudgetSnap.tokens_in,
+      billable: Number.isFinite(lastBudgetSnap.tokens_billable) ? lastBudgetSnap.tokens_billable : lastBudgetSnap.tokens_in,
+      cacheRead: Number.isFinite(lastBudgetSnap.tokens_cache_read) ? lastBudgetSnap.tokens_cache_read : 0,
+    });
+    appendEvent(qdir, 'budget_baseline', { seeded_from_prev_run: true, tokens_in: budget.tokens, tokens_billable: budget.billable });
+    log(`⏱ 预算跨续跑累计：接续上次运行的最终用量 ${budget.billable} tokens（可计费口径）——卡面 max_tokens 是整张卡的上限，不是每个进程的上限`);
+  }
 
   // ---- 每任务一次性凭据（ephemeral harness，provision.mjs，B16）：gatewayProvision: true
   // 且 admin 可得 → spawn 前向网关签发临时 harness，worker/reviewer 的 env patch 只换
@@ -1055,8 +1069,8 @@ export async function cmdRun(repoRoot, taskId, opts) {
       const oilVal = snap ? (Number.isFinite(snap.tokens_billable) ? snap.tokens_billable : snap.tokens_in) : 0;
       const oilScope = snap && Number.isFinite(snap.tokens_billable) ? '可计费口径' : '旧口径（含缓存读）';
       const oil = snap && maxTokens
-        ? `油量：已耗 ${Math.round((oilVal / maxTokens) * 100)}%（${oilVal} / ${maxTokens} tokens，${oilScope}）；本次接棒预算已重置`
-        : '油量：尚无用量快照（上次中断在首次记账之前）；本次接棒预算已重置';
+        ? `油量：已耗 ${Math.round((oilVal / maxTokens) * 100)}%（${oilVal} / ${maxTokens} tokens，${oilScope}）；预算按整卡累计（跨续跑记账，上限含此前各轮用量）`
+        : '油量：尚无用量快照（上次中断在首次记账之前）；预算按整卡累计（跨续跑记账）';
       promptText +=
         `\n\n---\n\n# 交接班单（上次值班留下的现场）\n\n` +
         `上次值班在中途被中断。按四要素核对现场：先核对船位（已完成部分，不要重做），再沿航向继续未完成的部分；NOTES.md 里有上次值班自己留的四要素记录。\n\n` +
@@ -1227,6 +1241,17 @@ export async function cmdRun(repoRoot, taskId, opts) {
         if (pollStopGate()) {
           await convergeStopped();
           return;
+        }
+        // ---- B4 轮次用尽识别：claude stream-json result 的 subtype=error_max_turns 是
+        // 预算内的确定性终态——此前被当「无结果块」，可能撞 transient 签名被自动续跑白烧。
+        // circuit_breaker 落位（永不静默重试红线），不进瞬时故障通道。
+        if (result.maxTurnsHit) {
+          const detail = `worker 用尽卡面轮次预算（max_turns=${meta.budget.max_turns}）`;
+          appendEvent(qdir, 'circuit_breaker', { reason: 'max_turns', detail });
+          moveCard(root, taskId, 'running', 'blocked');
+          archiveIncident(repoRoot, taskId, root, qdir, 'worker 用尽轮次预算（max_turns）');
+          await settleNotify(repoRoot, taskId, 'blocked', 'worker 用尽轮次预算（max_turns）——确定性终态');
+          await exitRun(`${detail}。任务转 blocked/——调大卡面 budget.max_turns 或人工接手后再 resume。`);
         }
         const preClaimed = parseResultBlock(workerOutput);
         if (!preClaimed) {
@@ -1650,6 +1675,16 @@ export async function cmdRun(repoRoot, taskId, opts) {
           await convergeStopped();
           return;
         }
+        // ---- B4 熔断口径（审查 spawn 之前）：wall/token 熔断若在门禁段触发，循环顶的
+        // tripped 检查要等下一轮才到——不在审查段再烧一个 reviewer，按既有 blocked 口径收敛。
+        if (budget.tripped) {
+          appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
+          moveCard(root, taskId, 'running', 'blocked');
+          appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
+          archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
+          await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);
+          await exitRun(`预算熔断：${budget.tripReason.reason}（${budget.tripReason.detail}）。任务已转 blocked/，人工决策后再继续。`);
+        }
         // ---- LLM 独立审查（全新上下文；权限层强制只读，不靠 prompt 自觉）----
         // 审查用独立后端（reviewBackend ≠ worker backend 时为异构互审）：review_spawned
         // 记录审查引擎，retry/resume 沿用；fallback 回落同源时留痕供 drift 分析。
@@ -1796,6 +1831,16 @@ export async function cmdRun(repoRoot, taskId, opts) {
             });
             blockersCriteria = (n) => `审查降级（双 critic 单侧幸存）判定存在 ${n} 条阻塞项（阻塞项 > 0 即返工；逐条意见见下方失败输出）`;
           } else if ((primary.spawnFailed || (primary.exitCode ?? 0) !== 0)) {
+            // B4 熔断口径（双 critic 同款）：reviewer 被 budget.onTrip killTree 杀掉——
+            // 按熔断口径留痕收敛，不记 review_engine_failed
+            if (budget.tripped) {
+              appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
+              moveCard(root, taskId, 'reviewing', 'blocked');
+              appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
+              archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
+              await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);
+              await exitRun(`预算熔断：${budget.tripReason.reason}（${budget.tripReason.detail}）。任务已转 blocked/，人工决策后再继续。`, 1);
+            }
             // 双失败且主 critic 引擎级死亡：走既有失败路径（与单 critic 引擎故障同口径，
             // fail-fast 落 blocked，不烧返工轮——引擎死了不是审查意见）
             const stderrTail = String(primary.stderrTail ?? '').trim().slice(-400);
@@ -1850,6 +1895,17 @@ export async function cmdRun(repoRoot, taskId, opts) {
           // CLI 凭据失效时 result 事件携带 "Not logged in" 错误文本）。与 worker stuck 同等
           // 处置：可操作报错 + 留痕 + 通知，修复引擎后 resume。
           if (!verdict && (review.exitCode ?? 0) !== 0) {
+            // B4 熔断口径：reviewer 是被 budget.onTrip killTree 杀掉的（wall/token 熔断在
+            // 审查段触发）——引擎"死亡"是熔断的结果，不是引擎故障：按熔断口径留痕收敛，
+            // 不记 review_engine_failed（否则熔断被误报成审查引擎坏，人工去修引擎）。
+            if (budget.tripped) {
+              appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
+              moveCard(root, taskId, 'reviewing', 'blocked');
+              appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
+              archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
+              await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);
+              await exitRun(`预算熔断：${budget.tripReason.reason}（${budget.tripReason.detail}）。任务已转 blocked/，人工决策后再继续。`, 1);
+            }
             // 诊断留痕 4000 字符（2026-12-07 走查发现：400 字符截断把真正的致命错误截掉，
             // 只剩启动期证书/模型噪音，排障要靠重跑——扩展到 backend 保留上限同款 4000）
             const stderrTail = String(review.stderrTail ?? '').trim().slice(-4000);
@@ -1911,6 +1967,17 @@ export async function cmdRun(repoRoot, taskId, opts) {
       if (pollStopGate()) {
         await convergeStopped();
         return;
+      }
+      // ---- B4 熔断口径（合并闸之前）：wall 熔断在审查段触发时 trip() 已杀 reviewer 并
+      // 停挂 timer，但既有检查只在循环顶/worker close 后——不在审查完就自动合并。
+      //（审查通过路径已把卡从 reviewing 移回 running；fastlane 全程 running。）
+      if (budget.tripped) {
+        appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
+        moveCard(root, taskId, 'running', 'blocked');
+        appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
+        archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
+        await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);
+        await exitRun(`预算熔断：${budget.tripReason.reason}（${budget.tripReason.detail}）。任务已转 blocked/，人工决策后再继续。`);
       }
       // ---- 合并闸门：L0/L1 自动合并（Phase 2），L2/L3 人工 ----
       // 漂移降级（Phase 3）：自动合并回溯失败率超阈值期间，一切自动合并回人工——

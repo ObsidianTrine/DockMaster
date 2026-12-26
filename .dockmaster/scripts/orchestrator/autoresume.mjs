@@ -403,24 +403,31 @@ export function partitionRunningOrphans(candidates, { lockOf, pidAlive }) {
 }
 
 /**
- * 扫 running/ 目录备好孤儿卡描述（fs 读取，配合纯函数 pickOrphanResumeCandidates 用）。
+ * 扫 running/ 与 reviewing/ 目录备好孤儿卡描述（fs 读取，配合纯函数 pickOrphanResumeCandidates 用）。
+ * B4 扫描范围补齐：审查段硬崩的卡（闭环进程死在 review spawn 中途）此前只挂 reviewing/ 没有
+ * 自愈通道——与 running/ 孤儿同源处置：锁活跳过（分区/判活调用方做）、崩溃族自动续（resume
+ * 子进程的 cmdRun 自带 reviewing→running 归位）、其余落 blocked。
  * 与 scanBlockedCards 同构；任务锁判活（孤儿 vs 活跃）在调用方做——需要 repoRoot 下的
  * 锁文件与心跳时钟，不宜混进纯数据扫描。读不了的卡进 unreadable 由调用方告警。
- * @returns {{ candidates: Array<{id, meta, events, text, path}>, unreadable: string[], total: number }}
+ * @returns {{ candidates: Array<{id, state, meta, events, text, path}>, unreadable: string[], total: number }}
  */
 export function scanRunningCards(repoRoot, root) {
-  const ids = listCards(root, 'running');
   const candidates = [];
   const unreadable = [];
-  for (const id of ids) {
-    try {
-      const p = cardPath(root, 'running', id);
-      const text = fs.readFileSync(p, 'utf8');
-      const { meta } = parseCard(text, `${id}.md`); // 只要 frontmatter（冷却字段），不做完整校验
-      candidates.push({ id, meta, events: readEvents(logDir(repoRoot, id)), text, path: p });
-    } catch {
-      unreadable.push(id);
+  let total = 0;
+  for (const state of ['running', 'reviewing']) {
+    const ids = listCards(root, state);
+    total += ids.length;
+    for (const id of ids) {
+      try {
+        const p = cardPath(root, state, id);
+        const text = fs.readFileSync(p, 'utf8');
+        const { meta } = parseCard(text, `${id}.md`); // 只要 frontmatter（冷却字段），不做完整校验
+        candidates.push({ id, state, meta, events: readEvents(logDir(repoRoot, id)), text, path: p });
+      } catch {
+        unreadable.push(id);
+      }
     }
   }
-  return { candidates, unreadable, total: ids.length };
+  return { candidates, unreadable, total };
 }

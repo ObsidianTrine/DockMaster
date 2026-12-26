@@ -125,3 +125,33 @@ test('scanKnownIssues：级别映射 priority，跳过已闭环/暂缓', async (
   assert.equal(cards[1].priority, 'low');
   assert.deepEqual(cards[0].files_hint, ['src/x.py']);
 });
+
+// ---------------------------------------------------------------------------
+// B4 孤儿自愈扫描范围：scanRunningCards 覆盖 running/ + reviewing/
+//（审查段硬崩的卡此前无自愈通道——与 running 孤儿同源：锁活跳过、崩溃族自动续、其余落 blocked）
+// ---------------------------------------------------------------------------
+
+test('scanRunningCards：running/ 与 reviewing/ 都入扫描，reviewing 崩溃族按可续归类', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { scanRunningCards, classifyOrphan } = await import('../scripts/orchestrator/autoresume.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scanrun-'));
+  try {
+    const root = path.join(dir, 'queue');
+    for (const s of ['running', 'reviewing']) fs.mkdirSync(path.join(root, s), { recursive: true });
+    const card = (id) => `---\nid: ${id}\ntype: docs\npriority: normal\ncreated_at: 2026-01-01T00:00:00.000+08:00\ncreated_by: human\nfiles_hint:\n  - docs/x.md\nworkflows:\n  - feature-branch\ngate: L0\n---\n\n# 目标\n扫描夹具卡（无真实改动价值）\n`;
+    fs.writeFileSync(path.join(root, 'running', 'aa-run.md'), card('aa-run'));
+    fs.writeFileSync(path.join(root, 'reviewing', 'bb-rev.md'), card('bb-rev'));
+    const { candidates, total, unreadable } = scanRunningCards(dir, root);
+    assert.equal(total, 2);
+    assert.equal(unreadable.length, 0);
+    assert.deepEqual(candidates.map((c) => `${c.id}:${c.state}`).sort(), ['aa-run:running', 'bb-rev:reviewing']);
+    // reviewing 孤儿（最后 spawn 后无 settle = 审查会话未收尾进程即死）按崩溃族判可续：
+    // resume 子进程的 cmdRun 自带 reviewing→running 归位
+    const rev = candidates.find((c) => c.id === 'bb-rev');
+    assert.equal(classifyOrphan(rev.events), 'resume');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -165,7 +165,7 @@ export function orphanHealPass(repoRoot, root, cfg, opts) {
     try { appendFleetEvent(repoRoot, 'orphan_heal_beat_silent', { cards: silentLive }); } catch { /* 留痕失败不阻断 */ }
   }
   if (!orphans.length) return empty;
-  log(`🔍 孤儿自愈：running ${total} 张，其中 ${orphans.length} 张无人驱动（任务锁缺失，或心跳静默且属主进程已退出）：${orphans.map((c) => c.id).join(', ')}`);
+  log(`🔍 孤儿自愈：running/reviewing 共 ${total} 张，其中 ${orphans.length} 张无人驱动（任务锁缺失，或心跳静默且属主进程已退出）：${orphans.map((c) => c.id).join(', ')}`);
   // 人工认领观察（DM-02）：feature-branch start 认领卡只短暂持任务锁，进程退出即释放；
   // 持久认领记录是事件链里的 manual_claimed。这类卡属主是人工 agent——自动续会双写同一
   // worktree、落 blocked 会撤销人工现场，两者都不做，只落 fleet 观测事件（不写卡

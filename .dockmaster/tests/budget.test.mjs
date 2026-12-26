@@ -109,3 +109,17 @@ test('实测账与自报账取 max：实测更小不放松熔断', () => {
   b.accountMeasured(10); // 实测很小
   assert.equal(b.tripped, true, '熔断不因实测更小而恢复');
 });
+
+test('seedBaseline：跨续跑基线入账 committed——卡面 max_tokens 是整张卡的上限（B4）', () => {
+  const b = mkBudget(1000);
+  b.seedBaseline({ tokens: 1200, billable: 900, cacheRead: 300 });
+  assert.equal(b.tokens, 1200, '旧口径接力');
+  assert.equal(b.billable, 900, '熔断口径（可计费）接力');
+  assert.equal(b.cacheRead, 300, '缓存读观测接力');
+  assert.equal(b.tripped, false, '播种本身不触发熔断判定');
+  b.beginSession(); // 新会话：基线仍在 committed 里
+  b.account(200, 0);
+  assert.equal(b.billable, 1100, '新会话用量累加在基线之上');
+  assert.equal(b.tripped, true, '基线 + 新用量超卡面上限即熔断（不再是每进程上限）');
+  assert.equal(b.tripReason.reason, 'max_tokens');
+});

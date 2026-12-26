@@ -29,6 +29,10 @@
  * @property {string} output     最终文本输出（含/不含契约块，由 orchestrator 解析）
  * @property {AgentUsage} usage
  * @property {number} pid        worker 主进程 pid（崩溃恢复/孤儿清理用）
+ * @property {boolean} [maxTurnsHit] 轮次用尽（claude stream-json result 的
+ *                                 subtype=error_max_turns，以 CLI 实际输出为准）：预算内的
+ *                                 确定性终态——cmdRun 据此记 circuit_breaker {reason:'max_turns'}
+ *                                 落 blocked，绝不进瞬时故障自动续跑（B4 熔断口径统一）
  */
 
 /**

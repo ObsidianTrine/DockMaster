@@ -34,7 +34,8 @@
 //   字段覆盖：--project-name --base-branch --test-cmd --setup-cmd --build-cmd
 //             --package-manager --protected-ports --core-paths --release-paths
 //             --review-notes --ui-check-cmd --gateway-log-dir --env-prefix
-//             （列表类用逗号分隔；单值 flag 优先于问答）
+//             （--protected-ports/--core-paths/--release-paths 是逗号分隔的列表；命令类 flag 各是
+//               一条命令、不按逗号拆——多条命令直接在 workflow.json 里写数组；单值 flag 优先于问答）
 //
 // 只影响项目级配置（.dockmaster/、.claude/、.zcode/），不写任何用户级/全局文件。
 // 零第三方依赖（.dockmaster/ 工具链红线）；纯 Node 标准库，跨三平台。
@@ -113,6 +114,11 @@ function readJson(file) {
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+/** workflow.json 命令键（testCmd/setupCmd）认可的三形态：非空字符串 / 非空字符串数组 / {win32?,unix?}
+ *  平台映射。生成配置时原样落盘，不做任何字符串往返。 */
+const isCommandList = (x) => (typeof x === 'string' ? !!x.trim() : Array.isArray(x) && x.some((s) => typeof s === 'string' && s.trim()));
+const isCommandValue = (v) => isCommandList(v) || (isPlainObject(v) && ['win32', 'unix'].some((k) => hasOwn(v, k) && isCommandList(v[k])));
 
 /** 项目环境探测 + 画像合并 + 建议配置（只读）。 */
 function analyze(repoRoot) {
@@ -407,12 +413,16 @@ async function generateConfig(repoRoot, flags) {
   const defaults = flags.get('defaults') === true;
   const { repo, merged, suggested } = analyze(repoRoot);
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  // def 可能是结构化命令（画像给的数组 / {win32,unix} 平台映射）：缺省生效时原样返回、原样落盘，不经
+  // 字符串往返——此前 String(def) 再按逗号拆，命令自带逗号（如 mvn -Dtest=A,B）会被拆坏，平台映射
+  // 会变成 "[object Object]"。命令的任何形态都不按逗号拆：多条命令在 workflow.json 里写数组。
+  const show = (def) => (Array.isArray(def) ? def.join(' ; ') : String(def ?? ''));
   const ask = async (flagKey, prompt, def) => {
     const explicit = flags.get(flagKey);
     if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
-    if (defaults || !process.stdin.isTTY) return String(def ?? '');
-    const ans = (await rl.question(`${prompt} [${def ?? ''}]: `)).trim();
-    return ans || String(def ?? '');
+    if (defaults || !process.stdin.isTTY) return def ?? '';
+    const ans = (await rl.question(`${prompt} [${show(def)}]: `)).trim();
+    return ans || (def ?? '');
   };
 
   try {
@@ -422,7 +432,7 @@ async function generateConfig(repoRoot, flags) {
     const baseBranch = await ask('base-branch', '合并目标分支（feature 分支的落点；缺省 develop，不存在会自动创建）', INTEGRATION_BRANCH);
     const testCmdRaw = await ask(
       'test-cmd',
-      '验证命令（finish 与门禁都会跑；逗号分隔多条）',
+      '验证命令（finish 与门禁都会跑；多条命令生成后在 workflow.json 里写成数组）',
       repo.testScript ?? (merged.ambiguous.testCmd ? '' : suggested.testCmd ?? ''),
     );
     const setupCmd = await ask(
@@ -441,9 +451,10 @@ async function generateConfig(repoRoot, flags) {
     const envPrefix = await ask('env-prefix', '通知环境变量前缀（缺省 AGENTS）', 'AGENTS');
 
     const cfg = { version: 1, projectName, baseBranch };
-    if (testCmdRaw) cfg.testCmd = testCmdRaw.includes(',') ? testCmdRaw.split(',').map((s) => s.trim()).filter(Boolean) : testCmdRaw;
-    if (setupCmd) cfg.setupCmd = setupCmd;
-    if (buildCmd) cfg.buildCmd = buildCmd;
+    if (isCommandValue(testCmdRaw)) cfg.testCmd = testCmdRaw;
+    if (isCommandValue(setupCmd)) cfg.setupCmd = setupCmd;
+    // buildCmd 在 schema 与 loader 里都是纯字符串键（不是三形态命令），只认字符串
+    if (typeof buildCmd === 'string' && buildCmd.trim()) cfg.buildCmd = buildCmd;
     if (packageManager && packageManager !== 'none') cfg.packageManager = packageManager;
     if (protectedPorts) cfg.protectedPorts = protectedPorts.split(',').map((s) => s.trim()).filter(Boolean);
     if (Array.isArray(corePaths) && corePaths.length) cfg.corePaths = corePaths;

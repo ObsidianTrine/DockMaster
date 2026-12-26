@@ -101,6 +101,49 @@ test('init：外来配置（projectName ≠ 目录名）提示改用 new，且�
   }
 });
 
+test('init --defaults：命令原样落盘——画像的数组/平台映射不经字符串往返，命令自带的逗号不被拆', () => {
+  // 此前 String(def) 再按逗号拆：数组命令里的逗号（mvn -Dtest=A,B）被拆成两条，平台映射变成 "[object Object]"
+  const dir = makeHostRepo();
+  try {
+    fs.unlinkSync(path.join(dir, '.dockmaster', 'workflow.json')); // 走生成路径
+    fs.mkdirSync(path.join(dir, '.dockmaster', 'project', 'profiles'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'demo.marker'), '');
+    fs.writeFileSync(path.join(dir, '.dockmaster', 'project', 'profiles', 'demo.json'), JSON.stringify({
+      id: 'demo',
+      title: 'demo',
+      detect: { any: ['demo.marker'] },
+      commands: {
+        testCmd: ['mvn test -Dtest=A,B', 'echo done'],
+        setupCmd: { win32: ['setup --flags=a,b'], unix: ['setup --flags=a,b'] },
+        buildCmd: 'build --include=src,lib',
+      },
+    }));
+    const r = spawnSync(process.execPath, [INIT, 'init', '--defaults'], { cwd: dir, encoding: 'utf8', input: '' });
+    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+    assert.equal(r.status, 0, `init 应成功：${out.slice(-800)}`);
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.dockmaster', 'workflow.json'), 'utf8'));
+    assert.deepEqual(cfg.testCmd, ['mvn test -Dtest=A,B', 'echo done'], '数组命令逐条原样落盘');
+    assert.deepEqual(cfg.setupCmd, { win32: ['setup --flags=a,b'], unix: ['setup --flags=a,b'] }, '平台映射原样落盘');
+    assert.equal(cfg.buildCmd, 'build --include=src,lib', '字符串命令里的逗号原样保留');
+  } finally {
+    rmRf(dir);
+  }
+});
+
+test('init --defaults：--test-cmd 是一条命令，不按逗号拆（多条命令在 workflow.json 里写数组）', () => {
+  const dir = makeHostRepo();
+  try {
+    fs.unlinkSync(path.join(dir, '.dockmaster', 'workflow.json'));
+    const r = spawnSync(process.execPath, [INIT, 'init', '--defaults', '--test-cmd', 'pytest -k "a or b" --markers=slow,fast'], { cwd: dir, encoding: 'utf8', input: '' });
+    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+    assert.equal(r.status, 0, `init 应成功：${out.slice(-800)}`);
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.dockmaster', 'workflow.json'), 'utf8'));
+    assert.equal(cfg.testCmd, 'pytest -k "a or b" --markers=slow,fast');
+  } finally {
+    rmRf(dir);
+  }
+});
+
 test('new --defaults：宿主只有 main 分支——配置缺省 develop 且集成分支自动创建', () => {
   const dir = makeHostRepo();
   try {

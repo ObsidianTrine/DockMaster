@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-26T08:55:44.974Z",
+  "generatedAt": "2026-12-26T08:57:47.919Z",
   "files": {
     ".dockmaster/conventions/docs-style.md": "0f2ba44cc5e2d3f83e965b85bb162b19fb40ea4c289bdcafd3b5150710665b65",
     ".dockmaster/conventions/docs-writing.md": "c4f0fa24c0564f4b95d62b346aeec166faaa45032651f64074b13d57948c654f",
@@ -54,7 +54,7 @@
     ".dockmaster/scripts/fleet-console.mjs": "5a822732453c9e9ce4246cafb0470d8b432482924d98ea36c0799050a5fe2e5a",
     ".dockmaster/scripts/format-check.mjs": "0dda63983d4c4ec68fdc1faa5b31e59674e9baf8ebf64597e26fbf3f93c86f45",
     ".dockmaster/scripts/host-sync.mjs": "755b73a366eb9cc8a0391b6dcb35de337a59c4d491b5f75962dd9258dcb29e61",
-    ".dockmaster/scripts/init.mjs": "1724f093ef12bb1ee3654adc68be3bea1c82198042b38a36edada73b77651b53",
+    ".dockmaster/scripts/init.mjs": "a9eae491d33bcb75ba255297ab78c1d645498a6951a459536b6bf6b6d61eab72",
     ".dockmaster/scripts/lib/branches.mjs": "01234f50b1cb8388ddf1a06945082a5139c22a86937d6baee7eb9451dad43767",
     ".dockmaster/scripts/lib/detect.mjs": "eba6cebf771d0fbeb5400947a5c2d4f1001aa2213eb0495b56962916f885c1f3",
     ".dockmaster/scripts/lib/lock.mjs": "976fb8bd7323342f65832cd1e80e5e73c5e93bc447f4374d7fe0a031d67508ac",
@@ -192,7 +192,7 @@
     ".dockmaster/tests/hooks.test.mjs": "6f05a7bbc897e15070b513d3c94ca0b48f5d4ecfa74b68ee262858fb17469bc9",
     ".dockmaster/tests/host-sync.test.mjs": "9397c5819f95823b0a05e401638234cd50c24306da935ac5231aab903e46f6fc",
     ".dockmaster/tests/init-lock.test.mjs": "fa9c568338571c9b719f505999149944de8307e8f2a3b5e15c65739b5ccde25a",
-    ".dockmaster/tests/init-new.test.mjs": "83d0dd9bdc7deb76ed4238e9a1a7d4855e148961054ad0c6f961ede50de915b5",
+    ".dockmaster/tests/init-new.test.mjs": "3a0fb0df628e0db8c7c330f653887746c39840f1dc14cb36e64c61ba1cffb432",
     ".dockmaster/tests/integration-stats.test.mjs": "2d3f3654012d1e875d4a913dfcfd10de1cab78409793b9e5a88084a0f2c66eba",
     ".dockmaster/tests/integration.test.mjs": "bc0aea0f0cae3ea954f227d2d97a08cd8ff6aa484ec8440a4f96bcd1c3ed53fa",
     ".dockmaster/tests/intent-entry.test.mjs": "3c98e6425acaec93426bbd440b18827a3a829ac88a875170dab4c00e04b3db0c",

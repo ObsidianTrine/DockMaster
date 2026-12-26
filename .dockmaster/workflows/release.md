@@ -66,6 +66,8 @@ AGENTS_ALLOW_RELEASE=1 git tag -a vX.Y.Z -m "vX.Y.Z"
 AGENTS_ALLOW_RELEASE=1 git push origin vX.Y.Z
 ```
 
+以上逃生口只在人在环的交互会话有效：编排器派发的自治会话里，带前缀的命令会被显式拒绝（自治会话不得自我授权）。
+
 规则：
 
 - hatch 只覆盖**单条**命令；复合命令（`&&`、`;`、管道）一律拦截。

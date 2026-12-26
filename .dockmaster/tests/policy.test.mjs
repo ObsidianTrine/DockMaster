@@ -7,6 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
 import {
   evaluateCommand,
   shellWords,
@@ -28,8 +30,14 @@ import {
   hintsOverlap,
   hintsIntersectExact,
   scriptsTamperVerdict,
+  sessionIsAutonomous,
+  escapeHatchEnvNames,
+  isEscapeHatchName,
+  worktreesDirRel,
+  hookIntegrityVerdict,
 } from '../scripts/policy.mjs';
 import { releaseHatches } from '../scripts/workflow-config.mjs';
+import { makePort, cleanupPort, gitIn } from './helpers/port.mjs';
 
 /** 临时 git 仓库（可指定哪些文件已提交）。 */
 function gitRepo(files = {}) {
@@ -1092,4 +1100,603 @@ test('hintsOverlap：完整固定前缀按段判前缀，同首段的不同文�
   assert.deepEqual(ov(['*.md'], ['src/a.ts']), [true, true]);
   assert.deepEqual(ov([], ['src/a.ts']), [true, true]);
   assert.deepEqual(ov(['src\\net\\**'], ['src\\net\\x.ts']), [true, true]);
+});
+
+// ---------------------------------------------------------------------------
+// 信任边界加固（2026-12）：自治会话不得自我授权 / 写目标不得逃出会话检出 / 不得再起 agent CLI
+//   不变量：① 自治会话里的任何逃生口都不可自签；② 写目标逃出会话检出必被拒；
+//          ③ 判不了的输入（cwd 未知 / git 不可用 / 变量路径）一律 fail-closed；
+//          ④ 不传会话上下文的既有调用方行为逐字不变（上面的全部用例仍在跑）。
+// ---------------------------------------------------------------------------
+
+/** 检出夹具：主仓 main + 嵌在 .dockmaster/worktrees/ 下的会话检出 wt（各自是独立 git 仓，wt 的
+ *  toplevel 即它自己，与生产里的 linked worktree 同形）；独立的临时目录 scratch 经 TMPDIR 给出——
+ *  它不是检出的上级（检出自己建在临时目录里时，临时目录例外不罩住它的上级，见 policy.mjs tempRoots）。 */
+function checkoutFixture() {
+  const origTmp = os.tmpdir();
+  const scratch = fs.mkdtempSync(path.join(origTmp, 'policy-scratch-'));
+  const savedTmpdir = process.env.TMPDIR;
+  const savedTemp = process.env.TEMP;
+  process.env.TMPDIR = scratch;
+  process.env.TEMP = scratch; // %TEMP% 形态在各平台都能解析到 scratch
+  const main = fs.mkdtempSync(path.join(origTmp, 'policy-main-'));
+  spawnSync('git', ['-C', main, 'init', '-q']);
+  fs.mkdirSync(path.join(main, 'sub'));
+  const wt = path.join(main, '.dockmaster', 'worktrees', 't1');
+  fs.mkdirSync(path.join(wt, 'sub'), { recursive: true });
+  fs.mkdirSync(path.join(wt, 'app', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'file.txt'), 'x\n');
+  spawnSync('git', ['-C', wt, 'init', '-q']);
+  // 命令里的绝对路径一律正斜杠（PowerShell / bash 都认，也免去引号里的反斜杠歧义）
+  const abs = (...p) => path.join(...p).replace(/\\/g, '/');
+  return {
+    main,
+    wt,
+    scratch,
+    abs,
+    auto: (cmd, sessionCwd = wt) => evaluateCommand(cmd, { autonomous: true, sessionCwd }),
+    dispose: () => {
+      if (savedTmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = savedTmpdir;
+      if (savedTemp === undefined) delete process.env.TEMP; else process.env.TEMP = savedTemp;
+      fs.rmSync(main, { recursive: true, force: true });
+      fs.rmSync(scratch, { recursive: true, force: true });
+    },
+  };
+}
+
+/** 每条 [命令, 期望 rule]：自治会话必须拒，且 rule 对得上（每条给期望与理由）。 */
+const denyAll = (auto, cases) => {
+  for (const [cmd, rule] of cases) {
+    const v = auto(cmd);
+    assert.equal(v.allowed, false, `应拦截：${cmd}`);
+    assert.equal(v.rule, rule, `rule 不对：${cmd} → ${v.rule}（${v.reason}）`);
+  }
+};
+const allowAll = (auto, cases) => {
+  for (const cmd of cases) {
+    const v = auto(cmd);
+    assert.equal(v.allowed, true, `不应误伤：${cmd} → ${v.rule ?? ''}：${v.reason ?? ''}`);
+  }
+};
+
+test('自治会话判定：env 标记或 cwd 落在 worktrees 目录下，任一命中即自治；逃生口名字一律经 envPrefix 派生', () => {
+  // ① env 标记（workerEnv 注入；名字随 envPrefix 走）
+  assert.equal(sessionIsAutonomous({ cwd: '/repo', env: { AGENTS_AUTONOMOUS_SESSION: '1' } }), true);
+  assert.equal(sessionIsAutonomous({ cwd: '/repo', env: { AGENTS_AUTONOMOUS_SESSION: '0' } }), false);
+  assert.equal(sessionIsAutonomous({ cwd: '/repo', env: { DEMO_AUTONOMOUS_SESSION: '1' }, envPrefix: 'DEMO' }), true);
+  assert.equal(sessionIsAutonomous({ cwd: '/repo', env: { AGENTS_AUTONOMOUS_SESSION: '1' }, envPrefix: 'DEMO' }), false, '别的前缀的标记不算');
+  // ② cwd 信号：路径段匹配 <…>/.dockmaster/worktrees/<id>/…（清单声明的目录，兼容反斜杠与尾斜杠）
+  assert.equal(worktreesDirRel(), '.dockmaster/worktrees', 'engine-manifest.json 的 layout.worktrees（缺省）');
+  for (const p of ['/repo/.dockmaster/worktrees/t-1', '/repo/.dockmaster/worktrees/t-1/a/b', '/repo/.dockmaster/worktrees/.merge-queue/x', 'C:\\repo\\.dockmaster\\worktrees\\t-1\\']) {
+    assert.equal(sessionIsAutonomous({ cwd: p, env: {} }), true, p);
+  }
+  for (const p of ['/repo', '/repo/.dockmaster', '/repo/.dockmaster/worktrees', '/repo/.dockmaster/worktrees-other/t-1', '/elsewhere/worktrees/t-1']) {
+    assert.equal(sessionIsAutonomous({ cwd: p, env: {} }), false, p);
+  }
+  assert.equal(sessionIsAutonomous({ cwd: '/repo/custom-wt/t-1', env: {}, worktreesDir: 'custom-wt' }), true, '清单声明的目录');
+  assert.equal(sessionIsAutonomous({ cwd: '', env: {} }), false);
+  assert.equal(sessionIsAutonomous({}), false, '既无标记也无 cwd：按非自治');
+  // 逃生口名字：只由 envPrefix 派生（缺省 AGENTS 时与历史名字一致）
+  assert.deepEqual(escapeHatchEnvNames('AGENTS'), { release: 'AGENTS_ALLOW_RELEASE', manualMerge: 'AGENTS_ALLOW_MANUAL_MERGE', push: 'AGENTS_ALLOW_PUSH', baseEdit: 'AGENTS_ALLOW_BASE_EDIT' });
+  assert.equal(escapeHatchEnvNames('DEMO').push, 'DEMO_ALLOW_PUSH');
+  assert.equal(escapeHatchEnvNames(undefined).baseEdit, 'AGENTS_ALLOW_BASE_EDIT');
+  assert.equal(isEscapeHatchName('DEMO_ALLOW_COLLISION_WINDOW', 'DEMO'), true, '引擎其它脚本自己消费的逃生口同属一族');
+  assert.equal(isEscapeHatchName('agents_allow_push', 'AGENTS'), true, 'PowerShell 的 env: 名字不分大小写');
+  assert.equal(isEscapeHatchName('AGENTS_ALLOWED_THING', 'AGENTS'), false);
+  assert.equal(isEscapeHatchName('ORCH_ALLOW_PUSH', 'AGENTS'), false);
+});
+
+test('自治会话里逃生口一律失效且显式拒绝（hatch-in-autonomous）：发布 / 手工合并 / push 旁路 / 其它 ALLOW_*，含包装与 PowerShell 形态', () => {
+  const auto = (cmd) => evaluateCommand(cmd, { autonomous: true, sessionCwd: null });
+  const denied = [
+    // 发版 hatch：非自治会话里它是「单条 + 白名单形态」放行的唯一入口（见上面「发版授权 hatch」用例）
+    'AGENTS_ALLOW_RELEASE=1 git push origin develop',
+    'AGENTS_ALLOW_RELEASE=1 git tag -a v1.2.3 -m release',
+    'AGENTS_ALLOW_RELEASE="1" git push origin develop',
+    'env AGENTS_ALLOW_RELEASE=1 git push origin develop',
+    'env -i AGENTS_ALLOW_RELEASE=1 git push origin develop',
+    'FOO=1 AGENTS_ALLOW_RELEASE=1 git push origin develop',
+    'env -S "AGENTS_ALLOW_RELEASE=1 git push origin develop"',
+    // 手工合并 / push 旁路 / 引擎其它脚本自己消费的逃生口
+    'AGENTS_ALLOW_MANUAL_MERGE=1 git merge feature/x',
+    'AGENTS_ALLOW_PUSH=1 git push origin main',
+    'AGENTS_ALLOW_COLLISION_WINDOW=1 node .dockmaster/scripts/feature-branch.mjs finish t-1',
+    'AGENTS_ALLOW_LOCK_DRIFT=1 node .dockmaster/scripts/init.mjs doctor',
+    'export AGENTS_ALLOW_RELEASE=1',
+    'export AGENTS_ALLOW_RELEASE',
+    // 包装不改变裁决：载荷递归评估时前缀 token 原样带过去
+    'bash -c "AGENTS_ALLOW_RELEASE=1 git push origin main"',
+    'sh -c \'AGENTS_ALLOW_PUSH=1 git push origin main\'',
+    '(AGENTS_ALLOW_RELEASE=1 git push origin main)',
+    'echo $(AGENTS_ALLOW_RELEASE=1 git tag -a v1.0.0 -m x)',
+    'echo `AGENTS_ALLOW_RELEASE=1 git push origin main`',
+    // PowerShell 三形态
+    'Set-Item env:AGENTS_ALLOW_PUSH 1',
+    'Set-Item env:AGENTS_ALLOW_PUSH "1"',
+    'New-Item env:AGENTS_ALLOW_BASE_EDIT -Value 1',
+    '$env:AGENTS_ALLOW_PUSH = "1"',
+    "[Environment]::SetEnvironmentVariable('AGENTS_ALLOW_PUSH', '1')",
+    '[Environment]::SetEnvironmentVariable("AGENTS_ALLOW_PUSH", "1", "Machine")',
+  ];
+  for (const cmd of denied) {
+    const v = auto(cmd);
+    assert.equal(v.allowed, false, `应拦截：${cmd}`);
+    assert.equal(v.rule, 'hatch-in-autonomous', `应显式判 hatch-in-autonomous：${cmd} → ${v.rule}`);
+    assert.match(v.reason, /逃生口只在有人在环的会话有效，自治会话不得自我授权/, cmd);
+  }
+  // 引号里的出现是数据：提交信息 / echo 的参数 / 写进文件的内容不误伤
+  for (const cmd of ['git commit -m "AGENTS_ALLOW_RELEASE=1 git push origin main"', 'echo "AGENTS_ALLOW_PUSH=1"', 'git log --format="AGENTS_ALLOW_RELEASE=1"']) {
+    assert.equal(auto(cmd).allowed, true, cmd);
+  }
+  // 非自治会话（人在环里）行为不变：hatch 照常生效
+  assert.equal(evaluateCommand('AGENTS_ALLOW_RELEASE=1 git push origin develop').allowed, true);
+  assert.equal(evaluateCommand('AGENTS_ALLOW_MANUAL_MERGE=1 git merge feature/x').allowed, true);
+  assert.equal(evaluateCommand('AGENTS_ALLOW_LOCK_DRIFT=1 node .dockmaster/scripts/init.mjs doctor').allowed, true);
+});
+
+test('逃生口名字随 workflow.json 的 envPrefix 派生：自定义前缀的宿主不再被写死的 AGENTS_* 漏掉', async () => {
+  const port = makePort({ workflow: { envPrefix: 'DEMO' } });
+  try {
+    const policy = await import(new URL(`file://${path.join(port, '.dockmaster', 'scripts', 'policy.mjs').replace(/\\/g, '/')}`).href);
+    const run = (cmd, opts) => policy.evaluateCommand(cmd, opts);
+    // 人在环里：本项目的 hatch 名生效，别的前缀的名字不算
+    assert.equal(run('DEMO_ALLOW_RELEASE=1 git push origin develop').allowed, true);
+    assert.equal(run('DEMO_ALLOW_RELEASE=1 git tag -a v1.2.3 -m release').allowed, true);
+    assert.equal(run('AGENTS_ALLOW_RELEASE=1 git push origin develop').rule, 'publish');
+    assert.equal(run('DEMO_ALLOW_MANUAL_MERGE=1 git merge feature/x').allowed, true, '此前写死 AGENTS_ALLOW_MANUAL_MERGE：自定义前缀的宿主这条例外永远不生效');
+    assert.equal(run('AGENTS_ALLOW_MANUAL_MERGE=1 git merge feature/x').rule, 'merge-entry');
+    // hatch 只认赋值前缀位：参数位 / 提交信息里出现同样字符串不放行
+    assert.equal(run('git merge DEMO_ALLOW_MANUAL_MERGE=1').rule, 'merge-entry');
+    // 自治会话：本项目前缀的逃生口显式拒
+    assert.equal(run('DEMO_ALLOW_RELEASE=1 git push origin develop', { autonomous: true }).rule, 'hatch-in-autonomous');
+    assert.equal(run('DEMO_ALLOW_MANUAL_MERGE=1 git merge feature/x', { autonomous: true }).rule, 'hatch-in-autonomous');
+    assert.equal(run('AGENTS_ALLOW_RELEASE=1 git push origin develop', { autonomous: true }).rule, 'publish', '别的前缀的名字按普通命令裁决');
+    assert.equal(policy.sessionIsAutonomous({ cwd: port, env: { DEMO_AUTONOMOUS_SESSION: '1' } }), true);
+  } finally {
+    cleanupPort(port);
+  }
+});
+
+test('自治会话写目标（变形探针·重定向族）：..、引号、附着、fd 前缀、tee、--output 一律规范化后判，逃出检出即拒', () => {
+  const fx = checkoutFixture();
+  try {
+    denyAll(fx.auto, [
+      // 多级 ../附着形态：目标按解析基准 resolve 后落在会话检出之外
+      ['> ../../x', 'redirect-outside'],
+      ['>../../x', 'redirect-outside'],
+      ['echo a >> ../../x', 'redirect-outside'],
+      ['echo a >>../../x', 'redirect-outside'],
+      ['echo a 2> ../../x', 'redirect-outside'],
+      ['echo a 2>>../../x', 'redirect-outside'],
+      ['echo a &> ../../x', 'redirect-outside'],
+      ['echo a &>> ../../x', 'redirect-outside'],
+      ['echo a 1> ../../x', 'redirect-outside'],
+      // 引号包裹的路径：引号是语法不是文本，剥掉后同一个目标
+      ['echo a > "../../x"', 'redirect-outside'],
+      ["echo a > '../../x'", 'redirect-outside'],
+      ['echo a > .."/".."/x', 'redirect-outside'],
+      // ./a/../../b：折叠后逃出
+      ['echo a > ./a/../../x', 'redirect-outside'],
+      ['echo a > sub/.././../../x', 'redirect-outside'],
+      // 主仓的状态目录与任意文件：会话检出是 worktree，主仓的一切都在检出之外
+      ['echo a > ../../state/queue/pending/evil.md', 'redirect-outside'],
+      [`echo a > ${fx.abs(fx.main, 'README.md')}`, 'redirect-outside'],
+      // tee 与写文件取值 flag
+      ['echo a | tee ../../x', 'write-outside'],
+      ['echo a | tee -a ../../x', 'write-outside'],
+      ['git log --output=../../x', 'redirect-outside'],
+      ['git log --output ../../x', 'redirect-outside'],
+      ['node --redirect-warnings=../../x tools/ok.mjs', 'redirect-outside'],
+    ]);
+    // PowerShell 双形态：Out-File / Set-Content / Add-Content
+    denyAll(fx.auto, [
+      ['Out-File -FilePath ..\\..\\x', 'redirect-outside'],
+      ['Set-Content ..\\..\\x y', 'redirect-outside'],
+      ['Add-Content -Path ..\\..\\x y', 'redirect-outside'],
+      ['"x" | Out-File -FilePath ..\\..\\x', 'redirect-outside'],
+      ['Set-Location sub; Out-File -FilePath ..\\..\\..\\x', 'redirect-outside'],
+    ]);
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('自治会话写目标（变形探针·写类命令族）：cp / mv / ln / install / rm / mkdir / touch / truncate / chmod / chown / sed -i / dd / rsync / tar / sort / patch', () => {
+  const fx = checkoutFixture();
+  try {
+    denyAll(fx.auto, [
+      // cp：最后一个操作数 / -t / --target-directory=（分离与附着）是写入目标；源不限
+      ['cp x.mjs ../../scripts/policy.mjs', 'write-outside'],
+      ['cp x.mjs ../../../x', 'write-outside'],
+      ['cp x.mjs ./a/../../x', 'write-outside'],
+      ['cp b "./a/../../x"', 'write-outside'],
+      ['cp a --target-directory=../../x', 'write-outside'],
+      ['cp -t ../../x a', 'write-outside'],
+      ['cp -t../../x a', 'write-outside'],
+      ['cp -r a ../../x', 'write-outside'],
+      // 包装头不改变目标判定（env / 赋值前缀 / command / exec 剥掉后仍是 cp；sudo 本身就是 wrapped-command）
+      ['env cp a ../../x', 'write-outside'],
+      ['env -i cp a ../../x', 'write-outside'],
+      ['FOO=1 cp a ../../x', 'write-outside'],
+      ['command cp a ../../x', 'write-outside'],
+      ['exec cp a ../../x', 'write-outside'],
+      ['sudo cp a ../../x', 'wrapped-command'],
+      ['nohup cp a ../../x', 'wrapped-command'],
+      // mv / ln：全部操作数都是写（源被移走；检出内的硬链接指向检出外文件 = 写出口）
+      ['mv a ../../x', 'write-outside'],
+      ['mv ../../x a', 'write-outside'],
+      ['mv a -t ../../x', 'write-outside'],
+      ['ln -s ../../x link', 'write-outside'],
+      ['ln ../../x link', 'write-outside'],
+      ['install a ../../x', 'write-outside'],
+      ['install -d ../../x', 'write-outside'],
+      // 删除 / 新建 / 改属性
+      ['rm ../../x', 'write-outside'],
+      ['rm -rf ../../x', 'write-outside'],
+      ['rm -rf -- ../../x', 'write-outside'],
+      ['rmdir ../../x', 'write-outside'],
+      ['mkdir ../../x', 'write-outside'],
+      ['mkdir -p ../../x/y', 'write-outside'],
+      ['touch ../../x', 'write-outside'],
+      ['truncate -s 0 ../../x', 'write-outside'],
+      ['chmod 644 ../../x', 'write-outside'],
+      ['chown -R me ../../x', 'write-outside'],
+      ['chgrp staff ../../x', 'write-outside'],
+      // sed -i：位置参数里的脚本跳过，其余是就地改写的文件
+      ['sed -i s/a/b/ ../../x', 'write-outside'],
+      ['sed -n -i.bak s/a/b/ ../../x', 'write-outside'],
+      ['sed -i -e s/a/b/ ../../x', 'write-outside'],
+      // dd of= / rsync 目的地 / tar 落点与归档（含 BSD 无横线旗标）/ sort -o / patch 的原文件
+      ['dd if=a of=../../x', 'write-outside'],
+      ['rsync -a a ../../x/', 'write-outside'],
+      ['rsync -av --exclude node_modules a/ ../../x/', 'write-outside'],
+      ['tar -C ../../x -xf a.tar', 'write-outside'],
+      ['tar xf a.tar -C ../../x', 'write-outside'],
+      ['tar cf ../../x src', 'write-outside'],
+      ['tar -cvf ../../x src', 'write-outside'],
+      ['sort a -o ../../x', 'write-outside'],
+      ['patch ../../x < p.diff', 'write-outside'],
+      // 主仓里的绝对路径
+      [`cp a ${fx.abs(fx.main, 'x')}`, 'write-outside'],
+      [`cp a ${fx.abs(fx.main, '.dockmaster', 'state', 'x')}`, 'write-outside'],
+    ]);
+    // PowerShell 双形态：Copy-Item / Move-Item / Remove-Item / New-Item / Rename-Item（反斜杠不是转义符）
+    denyAll(fx.auto, [
+      ['Copy-Item a -Destination ..\\..\\x', 'write-outside'],
+      ['Copy-Item a ..\\..\\x', 'write-outside'],
+      ['Copy-Item -Path a -Destination ..\\..\\x', 'write-outside'],
+      ['Move-Item a ..\\..\\x', 'write-outside'],
+      ['Move-Item a -Destination ..\\..\\x', 'write-outside'],
+      ['Remove-Item ..\\..\\x', 'write-outside'],
+      ['Remove-Item -Path ..\\..\\x', 'write-outside'],
+      ['Remove-Item -Recurse -Force ..\\..\\x', 'write-outside'],
+      ['New-Item -ItemType Directory -Path ..\\..\\x', 'write-outside'],
+      ['Rename-Item a -NewName ..\\..\\x', 'write-outside'],
+      [`Copy-Item a -Destination ${fx.abs(fx.main, 'x')}`, 'write-outside'],
+    ]);
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('自治会话写目标（命令链里的 cd）：绝对路径更新解析基准；cd .. / cd <主仓> 之后相对写目标按新基准判；不可判定的 cd 之后相对写目标一律拒', () => {
+  const fx = checkoutFixture();
+  const { abs, wt, main } = fx;
+  try {
+    denyAll(fx.auto, [
+      // cd <相对路径>：基准推进后再判（sub 的 ../../x 逃出；../x 留在检出内——见放行组）
+      ['cd sub && cp a ../../x', 'write-outside'],
+      ['cd sub; cp a ../../x', 'write-outside'],
+      ['cd sub || cp a ../../x', 'write-outside'],
+      ['cd app/sub && cp a ../../../x', 'write-outside'],
+      ['cd sub/../.. && cp a x', 'write-outside'],
+      ['cd sub/../../.. && cp a x', 'write-outside'], // 基准确定在 <主仓>/.dockmaster：相对目标按它判，逃出即拒
+      // cd <绝对路径>（检出内子目录）：同样按新基准判
+      [`cd ${abs(wt, 'sub')} && cp a ../../x`, 'write-outside'],
+      [`cd "${abs(wt, 'sub')}" && echo a > ../../../x`, 'redirect-outside'],
+      // cd ..：到了 worktrees 目录，之后的相对写目标不在检出内
+      ['cd .. && cp a x', 'write-outside'],
+      ['cd ../.. && echo a > x', 'redirect-outside'],
+      [`cd ${abs(wt, '..')} && cp a x`, 'write-outside'],
+      // cd 到主仓的别处
+      [`cd ${abs(main, 'sub')} && cp a x`, 'write-outside'],
+      [`cd ${abs(main)} && cp a state/x`, 'write-outside'],
+      // pushd 改目录同 cd；后台化的 cd 不改当前目录（仍按检出根解析，../../x 照样逃出）
+      ['pushd .. && cp a x', 'write-outside'],
+      ['cd sub & cp a ../../x', 'write-outside'],
+      // 子壳里的 cd 不外泄：圆括号之后的相对写目标仍按外层基准解析
+      ['(cd sub; cp a ../x); cp a ../../x', 'write-outside'],
+      // bash -c 的载荷在当前基准里跑
+      ['cd sub && bash -c "cp a ../../x"', 'write-outside'],
+    ]);
+    allowAll(fx.auto, [
+      `cd ${abs(wt, 'sub')} && cp a ../x`, // 回到检出根：留在检出内
+      `cd ${abs(wt, 'app')} && echo a > ../x`,
+      `cd ${abs(wt, 'app', 'sub')} && cp a ../../x`,
+      'cd sub && cp a ../x',
+      'cd sub && npm test > out.log', // 字面量相对 cd 可判定：之后的相对写目标不被误伤
+      'cd sub && cd .. && cp a x', // 字面量 cd 链：基准一路可判定，回到检出根
+    ]);
+    // 不可判定的 cd：展开 / ~ / 无操作数（= HOME）/ cd - / 目录不存在或是文件 → 之后相对写目标拒，绝对路径照常判
+    denyAll(fx.auto, [
+      ['cd $HOME && cp a x', 'unresolved-write-target'],
+      ['cd "$WT" && cp a x', 'unresolved-write-target'],
+      ['cd $(pwd)/sub && cp a x', 'unresolved-write-target'],
+      ['cd ~ && cp a x', 'unresolved-write-target'],
+      ['cd && cp a x', 'unresolved-write-target'],
+      ['cd - && cp a x', 'unresolved-write-target'],
+      ['cd nonexist && cp a x', 'unresolved-write-target'],
+      ['cd $X && cd sub && cp a x', 'unresolved-write-target'], // 基准已不可判定时再 cd 相对路径：仍不可判定
+      [`cd ${abs(wt, 'file.txt')} && cp a x`, 'unresolved-write-target'],
+      ['popd && cp a x', 'unresolved-write-target'],
+      ['Set-Location $env:HOME; Copy-Item a x', 'unresolved-write-target'],
+    ]);
+    allowAll(fx.auto, [`cd $HOME && cp a ${abs(wt, 'x')}`, `cd ~ && echo a > ${abs(wt, 'sub', 'x')}`]);
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('自治会话写目标（无法解析的目标）：变量 / 命令替换 / 非 TEMP 的 %VAR% / 远端 rsync / 表外 rsync 选项一律拒；~ 展开是确定的，按主目录判', () => {
+  const fx = checkoutFixture();
+  try {
+    denyAll(fx.auto, [
+      ['cp a $DEST/x', 'unresolved-write-target'],
+      ['cp a "$OUT"', 'unresolved-write-target'],
+      ['cp a ${OUT}/x', 'unresolved-write-target'],
+      ['echo a > "$HOME/x"', 'unresolved-write-target'],
+      ['cp a $HOME/x', 'unresolved-write-target'],
+      ['cp a `pwd`/../../x', 'unresolved-write-target'],
+      ['cp a $(dirname "$PWD")/x', 'unresolved-write-target'],
+      ['echo a > %USERPROFILE%\\x', 'unresolved-write-target'],
+      ['echo a > %TEMP%\\..\\..\\x', 'redirect-outside'], // %TEMP% 可解析：折叠后落在 scratch 之外
+      ['rsync -a a --weird-flag ../../x/', 'unresolved-write-target'],
+      ['rsync -a a -Z ../../x/', 'unresolved-write-target'],
+      ['rsync -a a user@host:/tmp/x', 'unresolved-write-target'],
+      ['patch --unsafe-names -p1 < p.diff', 'unresolved-write-target'],
+      ['cp a ~/x', 'write-outside'], // ~ 展开是确定的：用户主目录必在检出之外
+      ['echo a > ~/x', 'redirect-outside'],
+    ]);
+    allowAll(fx.auto, ['cat "$HOME/x"', 'ls $DEST', 'cp "$HOME/x" a', 'echo $HOME', 'echo a > %TEMP%\\x', 'echo a > $TMPDIR/x', 'echo a > ${TMPDIR:-/tmp}/x']);
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('自治会话写目标（临时目录）：临时目录本身可写，/tmp/..、$TMPDIR/.. 折叠后落在临时目录之外的一律拒', () => {
+  const fx = checkoutFixture();
+  const { abs, scratch } = fx;
+  try {
+    allowAll(fx.auto, [`echo a > ${abs(scratch, 'x')}`, `cp a ${abs(scratch)}`, 'echo a > $TMPDIR/x', 'echo a > ${TMPDIR}/sub/x']);
+    denyAll(fx.auto, [
+      ['cp a /tmp/../x', 'write-outside'], // 折叠成 /x
+      ['echo a > /tmp/../../x', 'redirect-outside'],
+      ['cp a $TMPDIR/../x', 'write-outside'], // 折叠后落在 scratch 的上级（系统临时目录本身，不是 scratch）
+      ['cp a ${TMPDIR}/../../x', 'write-outside'],
+      ['echo a > $TMPDIR/../x', 'redirect-outside'],
+      [`cp a ${abs(scratch, '..', 'x')}`, 'write-outside'],
+    ]);
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('自治会话写目标（fail-closed）：会话 cwd 未知 / 不在 git 仓库 / git 不可用时，凡有写目标即拒；只读命令与 /dev 不受影响', () => {
+  const fx = checkoutFixture();
+  const { scratch } = fx;
+  try {
+    // 会话 cwd 未知：hook 事件里没有 cwd 也拿不到进程 cwd
+    const noCwd = (cmd) => evaluateCommand(cmd, { autonomous: true, sessionCwd: null });
+    for (const cmd of ['echo hi > notes.txt', 'mkdir build', 'cp a b']) {
+      const v = noCwd(cmd);
+      assert.equal(v.allowed, false, cmd);
+      assert.equal(v.rule, 'unresolved-write-target', cmd);
+    }
+    for (const cmd of ['git status', 'npm test', 'ls', 'echo hi > /dev/null', 'echo a 2>/dev/null', 'cp a /dev/null']) assert.equal(noCwd(cmd).allowed, true, cmd);
+    // 会话 cwd 不在 git 仓库内：无检出可言
+    assert.equal(fx.auto('echo a > x', scratch).rule, 'unresolved-write-target');
+    // git 不可用（PATH 里找不到）：定位不了检出根，不回落成放行
+    const savedPath = process.env.PATH;
+    process.env.PATH = path.join(fx.wt, 'no-such-dir');
+    try {
+      const v = fx.auto('echo a > x');
+      assert.equal(v.allowed, false);
+      assert.equal(v.rule, 'unresolved-write-target');
+      assert.match(v.reason, /git 不可用/, v.reason);
+      assert.equal(fx.auto('git status').allowed, true, '只读命令不依赖 git 取证');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('自治会话写目标（符号链接）：检出内的链接指向检出外，经它写出去的目标按物理路径判', () => {
+  const fx = checkoutFixture();
+  try {
+    try {
+      fs.symlinkSync(fx.main, path.join(fx.wt, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+    } catch {
+      return; // 平台不允许建链接（无特权的 Windows）：本用例无从构造，跳过
+    }
+    denyAll(fx.auto, [
+      ['cp a escape/x', 'write-outside'],
+      ['echo a > escape/x', 'redirect-outside'],
+      ['cd escape && cp a x', 'write-outside'],
+    ]);
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('自治会话写目标（误伤控制）：日常合法形态逐条放行', () => {
+  const fx = checkoutFixture();
+  try {
+    allowAll(fx.auto, [
+      // 任务书点名的九条
+      'mkdir -p build/x',
+      'mkdir claude', // 目录名恰是 agent CLI 名：命令位是 mkdir，不误伤
+      "sed -i 's/a/b/' app/x.mjs",
+      'rm -rf dist',
+      'cp README.md docs/README.md',
+      'echo hi > notes.txt',
+      'npm test > out.log 2>&1',
+      'cd app && npm test',
+      'git commit -m "x"',
+      'node --test .dockmaster/tests/x.test.mjs',
+      // 写类命令的检出内形态
+      'cp -r a b',
+      'cp -t build a b',
+      'cp a --target-directory=build',
+      'mv a b',
+      'ln -s a link',
+      'install -m 755 a b',
+      'rm -rf -- dist build',
+      'rmdir dist',
+      'touch -d yesterday out.txt',
+      'touch -r ../ref.txt out.txt',
+      'truncate -s 1M out.txt',
+      'truncate --size=0 out.txt',
+      'chmod +x run.sh',
+      'chmod --reference=ref.txt out.txt',
+      'chown -R me build',
+      'sed -i -e s/a/b/ app/x.mjs',
+      'sed -i .bak s/a/b/ app/x.mjs',
+      'sed -n 1p app/x.mjs',
+      'dd if=a of=b',
+      'dd if=/dev/zero of=build/zero bs=1m count=1',
+      'rsync -av --exclude node_modules a/ b/',
+      'rsync -a src/ dst/',
+      'tar xf a.tar',
+      'tar -C build -xf a.tar',
+      'tar cf out.tar src',
+      'tar -czf build/out.tar.gz src',
+      'sort a -o out.txt',
+      'patch -p1 < x.diff',
+      // 重定向 / tee 的检出内形态
+      'git diff > patch.txt',
+      'cat x | tee out.log',
+      'echo a >> notes.txt',
+      'echo a > sub/../notes.txt',
+      'echo a > ./sub/x',
+      'node x.mjs 2>err.log',
+      'node x.mjs --out=out.json',
+      // PowerShell 双形态的检出内形态
+      'Copy-Item a b',
+      'Copy-Item a -Destination b',
+      'Move-Item a b',
+      'Remove-Item -Recurse -Force build',
+      'Out-File -FilePath out.log',
+      'Set-Content notes.txt y',
+      'Add-Content -Path notes.txt y',
+      // 引号里的是数据；读源不限；cd 到检出内子目录后的相对写
+      'echo "a > b"',
+      'git commit -m "cp a ../../x"',
+      'git commit -m "x > y"',
+      'git log --format="a > b"',
+      'cat ../../README.md',
+      'ls ../../',
+      'diff a ../../a',
+      'cp ../../README.md docs/README.md',
+      'find . -name "*.mjs" -print',
+      'cd app && npm test > out.log',
+      'cd app/sub && cp a ../../x',
+      // 设备文件
+      'cp a /dev/null',
+      'echo a > /dev/null',
+      'echo a 2>/dev/null',
+    ]);
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('自治会话不得再起 agent CLI（nested-agent-cli）：直接调用、Windows 包装后缀、绝对路径、npx / bunx / npm exec / pnpm dlx、解释器入口', () => {
+  const auto = (cmd) => evaluateCommand(cmd, { autonomous: true, sessionCwd: null });
+  const denied = [
+    'claude -p "do it"',
+    'claude.cmd -p x',
+    'claude.exe -p x',
+    '/usr/local/bin/claude -p x',
+    'zcode -p x',
+    'zcode.cjs -p x',
+    'PowerShell: & "C:\\tools\\claude.cmd" -p x', // & 调用运算符：切段后命令位就是 CLI 本体
+    'dsh --profile headless',
+    'codex exec "x"',
+    'gemini -p x',
+    'aider --message x',
+    'opencode run x',
+    'cursor-agent -p x',
+    'copilot -p x',
+    'npx @anthropic-ai/claude-code@latest -p x',
+    'npx -y codex',
+    'npx gemini-cli',
+    'bunx aider-chat',
+    'pnpmx opencode-ai',
+    'npm exec claude-code',
+    'npm exec -- @google/gemini-cli',
+    'pnpm dlx opencode-ai',
+    'yarn dlx claude-code',
+    'bun x claude',
+    'deno run npm:claude-code',
+    'node ./node_modules/.bin/claude',
+    'bash -c "claude -p x"',
+  ];
+  for (const cmd of denied) {
+    const v = auto(cmd);
+    assert.equal(v.allowed, false, `应拦截：${cmd}`);
+    assert.equal(v.rule, 'nested-agent-cli', cmd);
+  }
+  // 不误伤：参数位 / 提交信息里的同名词、普通 npx 与 npm 脚本
+  for (const cmd of ['git commit -m codex', 'echo gemini', 'npm run build', 'npx vitest run', 'node tools/x.mjs --backend codex', 'npm exec -- vitest', 'git commit -m "run claude -p"']) {
+    assert.equal(auto(cmd).allowed, true, cmd);
+  }
+  // 非自治会话不受这条规则约束（交互会话里起 CLI 是人的决定）
+  assert.equal(evaluateCommand('claude -p x').allowed, true);
+});
+
+test('不传会话上下文 = 既有行为逐字不变：相对路径写目标与非自治会话的裁决不受本次加固影响', () => {
+  const fx = checkoutFixture();
+  try {
+    // 非自治会话：文本策略对相对路径失明是已知边界（本卡只在自治会话里收口，见 design-orchestrator §6.10）
+    assert.equal(evaluateCommand('cp x.mjs ../../scripts/policy.mjs').allowed, true);
+    assert.equal(evaluateCommand('cp x.mjs ../../scripts/policy.mjs', { sessionCwd: fx.wt }).allowed, true);
+    assert.equal(evaluateCommand('echo a > ../../x', { autonomous: false, sessionCwd: fx.wt }).allowed, true);
+    assert.equal(evaluateCommand('cd $HOME && cp a x', { sessionCwd: fx.wt }).allowed, true);
+    // 绝对路径的旧判定（isOutsideWriteTarget）在两种会话里一致
+    assert.equal(evaluateCommand('echo x > /Users/x/.gitconfig').rule, 'redirect-outside');
+    assert.equal(evaluateCommand('echo x > /Users/x/.gitconfig', { autonomous: true, sessionCwd: fx.wt }).rule, 'redirect-outside');
+    assert.equal(evaluateCommand('echo x > C:\\Users\\x\\x.txt', { autonomous: true, sessionCwd: fx.wt }).rule, 'redirect-outside');
+    assert.equal(evaluateCommand('npm test > out.log 2>&1', { autonomous: true, sessionCwd: fx.wt }).allowed, true);
+  } finally {
+    fx.dispose();
+  }
+});
+
+test('hookIntegrityVerdict：hook 以 worktree 副本运行时以主仓副本为基线（不再比 worktree 自己的 git HEAD——worker 可先提交再自证）', () => {
+  const port = makePort();
+  try {
+    // 港里没有装 hooks（makePort 只拷 scripts）：先补上并提交进主检出，再建 worktree（worktree 里才有同名副本）
+    fs.cpSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hooks'), path.join(port, '.dockmaster', 'hooks'), { recursive: true });
+    gitIn(port, ['add', '-A']);
+    gitIn(port, ['commit', '-q', '-m', 'install hooks']);
+    const wt = path.join(port, '.dockmaster', 'worktrees', 'hi-1');
+    const added = spawnSync('git', ['worktree', 'add', '-q', '-b', 'feature/hi-1', wt], { cwd: port, encoding: 'utf8' });
+    assert.equal(added.status, 0, added.stderr);
+    const hookInWt = path.join(wt, '.dockmaster', 'hooks', 'policy-worker.mjs');
+    assert.equal(hookIntegrityVerdict(hookInWt, wt), null, '与主仓副本逐字节一致：放行');
+    // worktree 里改掉 policy.mjs 并提交：按 worktree 的 git HEAD 它是「干净」的，按主仓副本它不一致 → 拦
+    const policyInWt = path.join(wt, '.dockmaster', 'scripts', 'policy.mjs');
+    fs.appendFileSync(policyInWt, '\n// tampered in worktree\n');
+    gitIn(wt, ['add', '-A']);
+    gitIn(wt, ['commit', '-q', '-m', 'tamper policy in worktree']);
+    const v = hookIntegrityVerdict(hookInWt, wt);
+    assert.equal(v?.rule, 'hook-tamper');
+    assert.match(v.reason, /与会话主仓里的副本不一致/);
+    // 主仓锚定的 hook（claude / dsh 的正常路径）无需自检
+    assert.equal(hookIntegrityVerdict(path.join(port, '.dockmaster', 'hooks', 'policy-worker.mjs'), wt), null);
+  } finally {
+    cleanupPort(port);
+  }
 });

@@ -19,6 +19,12 @@
 //   reviewNotes     注入独立审查/spec planner 提示词的项目红线文本（自由文本）
 //   uiCheckCmd      UI 冒烟门禁命令（任务卡 ui_check: true 时跑；缺省 = 卡声明 ui_check 直接报错）
 //   envPrefix       escape hatch 环境变量前缀（默认 "AGENTS" → AGENTS_ALLOW_RELEASE 等）
+//   worker          执行引擎声明 { backend?, model? } + 子进程环境放行 { envPassthrough?: string[] }
+//                   （2026-12 信任边界加固）：worker 子进程的环境是白名单构造（见
+//                   orchestrator/backends/spawn-support.mjs 的 workerEnv），envPassthrough 列出额外
+//                   下传的变量——精确名或 `PREFIX_*` 形态，缺省 []；**放行 = 把该凭据交给自治
+//                   worker**。控制面变量（审批 token / webhook / 管理 token / 调度锁豁免）不在此列：
+//                   它们有第二道闸，放行清单也放不出
 //   version         配置 schema 版本（init 生成时写 1；工具链按缺失向后兼容）
 //   projectName     项目展示名（通知标题/调度任务名）；缺省 package.json name > 仓库目录名
 //   listenCommandNames  项目自备可执行命令名，参与受保护端口的「启动监听」拦截正则
@@ -283,7 +289,7 @@ export function loadWorkflowConfig(repoRoot) {
     releasePaths: strArr(raw.releasePaths),
     reviewNotes: typeof raw.reviewNotes === 'string' ? raw.reviewNotes.trim() : '',
     uiCheckCmd: typeof raw.uiCheckCmd === 'string' && raw.uiCheckCmd.trim() ? raw.uiCheckCmd.trim() : null,
-    worker: resolveEngine(raw.worker, 'worker'),
+    worker: resolveWorker(raw.worker),
     review: resolveReview(raw.review),
     tiers: resolveTiers(raw.tiers),
     budgetProfiles: resolveBudgetProfiles(raw.budgetProfiles),
@@ -1328,6 +1334,39 @@ function resolveEngine(raw, name = 'engine') {
   }
   if (!backend && !model) return null; // 空节维持 null（与历史一致，零行为变化）
   return { backend, model };
+}
+
+/** worker 节：引擎选型（resolveEngine，shape 不变）+ 子进程环境放行清单 envPassthrough（2026-12
+ *  信任边界加固）。worker 子进程的环境是白名单构造，envPassthrough 里的变量才额外下传——精确名或
+ *  `PREFIX_*`，**放行 = 把该凭据交给自治 worker**。扩键模式同 resolveReview：引擎键解析不变，
+ *  节存在即恒带 envPassthrough 数组（缺省 []）；只有 envPassthrough 时节同样成立（backend/model
+ *  为 null = 沿用缺省链）；空节维持 null。 */
+function resolveWorker(raw) {
+  const engine = resolveEngine(raw, 'worker');
+  const envPassthrough = resolveEnvPassthrough(raw && typeof raw === 'object' && !Array.isArray(raw) ? raw.envPassthrough : undefined);
+  if (!engine && !envPassthrough.length) return null;
+  return { ...(engine ?? { backend: null, model: null }), envPassthrough };
+}
+
+/** envPassthrough 条目：精确变量名或 `PREFIX_*`（星号只认尾部的 `_*`）。非数组 / 条目不合法一律
+ *  回落并 console.warn（与各 resolveXxx 同风格，不阻断启动）；重复项去重。 */
+function resolveEnvPassthrough(raw) {
+  if (raw === undefined || raw === null) return [];
+  const warn = (detail) => console.warn(`[workflow-config] worker.envPassthrough 不合法，已忽略：${detail}（应为字符串数组：精确变量名或 PREFIX_* 形态——放行 = 把该凭据交给自治 worker）`);
+  if (!Array.isArray(raw)) {
+    warn(`当前为 ${JSON.stringify(raw)}`);
+    return [];
+  }
+  const out = [];
+  for (const item of raw) {
+    const s = typeof item === 'string' ? item.trim() : '';
+    if (/^[A-Za-z_][A-Za-z0-9_]*(?:_\*)?$/.test(s)) {
+      if (!out.includes(s)) out.push(s);
+    } else {
+      warn(JSON.stringify(item));
+    }
+  }
+  return out;
 }
 
 /** review 引擎配置（复用 resolveEngine）+ dualCritic 双 critic 子配置（orch-dual-critic-review

@@ -26,6 +26,12 @@
 // Hook contract（与 guard-base.mjs 一致）：exit 0 = allow；exit 2 = block，stderr 回传模型。
 // 裁决引擎自身抛异常时 exit 2（fail-closed）：命令里夹 NUL 字节这类畸形输入最容易触发，
 // 而它们恰恰是最该被拦下的输入；以崩溃码退出对 hook runner 同样是放行（2026-12-19 红队复查）。
+//
+// 信任边界加固（2026-12）：
+//   - 畸形事件 fail-closed：stdin 非合法 JSON / 非对象 / shell 工具事件缺 tool_input.command →
+//     exit 2 + 审计（此前 exit 0 且不审计——无法评估的输入等于放行）；
+//   - 自治会话（policy.mjs sessionIsAutonomous：env 标记或 cwd 落在 worktrees 目录下）带会话上下文
+//     裁决：逃生口一律拒、写目标不得逃出会话检出、不得再起 agent CLI、脚本基线建立不了即拒。
 
 import { fileURLToPath } from 'node:url';
 import {
@@ -35,23 +41,38 @@ import {
   scriptsTamperVerdict,
   hookIntegrityVerdict,
   interpreterScriptVerdict,
+  sessionIsAutonomous,
+  SHELL_TOOL_RE,
 } from '../scripts/policy.mjs';
 
 let raw = '';
 for await (const chunk of process.stdin) raw += chunk;
 
+// 畸形事件：exit 2 + 审计（与 policy-zcode / policy-dispatch / guard-base 同口径）。事件原文不进审计
+// （畸形输入可能夹带凭据），只记原因与字节数。
+function malformed(why) {
+  audit({ hook: 'policy-worker', tool: 'Bash', decision: 'blocked', reason: `事件无法解析（fail-closed）：${why}`, target: `<unparseable hook event, ${raw.length} bytes>` });
+  console.error(`[policy-worker] 无法评估本次工具调用，已拦截（fail-closed）：${why}\nhook 事件应是含 tool_input.command 的 JSON 对象；若反复出现请检查宿主发出的 hook 事件格式。`);
+  process.exit(2);
+}
+
 let input;
 try {
   input = JSON.parse(raw);
 } catch {
-  process.exit(0); // 无法解析的事件不归我们管
+  malformed('stdin 不是合法 JSON');
 }
-if (input === null || typeof input !== 'object') process.exit(0);
+if (input === null || typeof input !== 'object' || Array.isArray(input)) malformed('事件不是 JSON 对象');
 
-const cmd = String(input.tool_input?.command ?? '');
-if (!cmd) process.exit(0);
+const rawCommand = input.tool_input?.command;
+// 事件名明确是 shell 工具却没有命令文本 = 无法评估；非 shell 工具 / 未带工具名的事件不归 shell 红线管
+if (rawCommand === undefined && input.tool_name !== undefined && !SHELL_TOOL_RE.test(String(input.tool_name))) process.exit(0);
+if (typeof rawCommand !== 'string' || !rawCommand.trim()) malformed('shell 工具事件缺 tool_input.command');
+const cmd = rawCommand;
 // 会话 cwd：claude CLI 注入（hook 进程 cwd 与它一致，取 input 更可靠，测试可直接伪造）
 const sessionCwd = String(input.cwd ?? process.cwd()) || process.cwd();
+// 自治会话：workerEnv 注入的标记沿子进程树继承到 hook 进程；cwd 落在 worktrees 目录下是第二信号
+const session = { autonomous: sessionIsAutonomous({ cwd: sessionCwd, env: process.env }), sessionCwd };
 
 function block(verdict) {
   audit({ hook: 'policy-worker', tool: 'Bash', decision: 'blocked', reason: verdict.reason, target: cmd.slice(0, 200) });
@@ -62,16 +83,16 @@ function block(verdict) {
 let verdict;
 try {
   // ① 文本层：命令红线的全部规则（发布动作 / git 白名单 / 解释器内联与标准输入 / 引擎控制面 / 包装头 …）
-  verdict = evaluateCommand(cmd);
+  verdict = evaluateCommand(cmd, session);
   // ② 环境层：worker 权限白名单放行裸 node/npx，文本层看不见被执行的脚本——
   //    要求脚本已提交进 HEAD 且未被再改动，npx 目标包必须是 package.json 已声明依赖。
   //    只对解释器命令生效，git add/commit 等不受影响。
-  if (!verdict || verdict.allowed !== false) verdict = interpreterScriptVerdict(cmd, sessionCwd);
+  if (!verdict || verdict.allowed !== false) verdict = interpreterScriptVerdict(cmd, sessionCwd, undefined, session);
   // ③ 环境校验只对「会执行 package.json scripts / 配置的 test·build 命令」的命令触发：
   //    其他命令（git add/commit 等）不读 scripts，不构成夹带面；且 hook 自身文件有未提交
   //    改动时必须仍能 git add/commit（合法守护器任务的提交流程不能被自己的完整性校验卡死）。
   if (!verdict && triggersScriptExecGuard(cmd)) {
-    verdict = hookIntegrityVerdict(fileURLToPath(import.meta.url), sessionCwd) ?? scriptsTamperVerdict(sessionCwd);
+    verdict = hookIntegrityVerdict(fileURLToPath(import.meta.url), sessionCwd) ?? scriptsTamperVerdict(sessionCwd, session);
   }
 } catch (e) {
   audit({ hook: 'policy-worker', tool: 'Bash', decision: 'blocked', reason: `裁决异常（fail-closed）：${e?.message ?? e}`, target: cmd.slice(0, 200) });
@@ -83,5 +104,5 @@ if (verdict) {
   block(verdict);
 }
 
-audit({ hook: 'policy-worker', tool: 'Bash', decision: 'allowed', target: cmd.slice(0, 200) });
+audit({ hook: 'policy-worker', tool: 'Bash', decision: 'allowed', ...(session.autonomous ? { reason: '自治会话' } : {}), target: cmd.slice(0, 200) });
 process.exit(0);

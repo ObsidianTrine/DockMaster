@@ -5,14 +5,18 @@
 // 实现，零重复、与既有红线同一套 token 口径。
 //
 // 职责：对 Bash 命令里的 git push 段判目标分支——
-//   - 命中 main/develop：两条放行路径（AGENTS_ALLOW_PUSH=1 人工授权旁路，认 hook 进程 env
+//   - 命中 main/develop：两条放行路径（<envPrefix>_ALLOW_PUSH=1 人工授权旁路，认 hook 进程 env
 //     与命令前缀 hatch 两形态；24h 内 push-review 结论且 HEAD 未变），否则拦截（可操作三选一）；
 //   - 纯分支 push 且目标非保护分支：放行（覆盖既有 policy 一刀切的 publish 拦截）；
 //   - 混入 tag/npm publish、force push、--all/--mirror、通配 refspec（refs/heads/* 等）、
 //     push.default=matching/upstream 的裸 push、refspec 无法消歧、未识别 flag 等
 //     一律 defer——交回既有 policy 裁决（原样拦截）。门禁对既有红线**只收窄不放行**：
 //     仅覆盖「纯 push 段 + publish 类拦截」这一种情形，端口/其他红线永不覆盖；
-//     tag 推送（触发 Release）绝不借道本闸，走 AGENTS_ALLOW_RELEASE 既有白名单。
+//     tag 推送（触发 Release）绝不借道本闸，走 <envPrefix>_ALLOW_RELEASE 既有白名单。
+//     自治会话（2026-12 信任边界加固，evaluatePushGate 的 autonomous）：人工旁路（命令前缀与 hook 进程
+//     env）不生效；审查结论只认**主检出**里由编排器落盘的那份（worktree 里 worker 写得出的不算），
+//     且一份结论只放行一次（闸侧账本 consumed.jsonl，落主检出 state）。逃生口名字随 workflow.json 的
+//     envPrefix 派生（缺省 AGENTS）。
 //     放行覆盖前置二次核验（2026-11 round2）：覆盖只担保 push 段本身的裁决面——放行前对
 //     每个 非 push 段独立重跑既有红线（policy.evaluateCommand + 受保护端口字符串保守面），
 //     任一命中 → defer 走原拦截路径（复合命令里触端口的段绝不随 push 放行）；--follow-tags
@@ -42,34 +46,53 @@ export const PROTECTED_BRANCHES = ['main', 'develop'];
  * （policy-dispatch 动态 import 同目录文件），彼处与仓库 scripts/ 不相邻、相对 import
  * 不可用；结果按 repoDir 缓存，单次 gate 调用只读一次盘。
  */
-const _protectedBranchCache = new Map();
-export function protectedBranchesFor(repoDir) {
+const _workflowCache = new Map();
+/** repoDir 上溯找到的最近一份 .dockmaster/workflow.json（原始 JSON）；读不到 / 解析失败返回 null。 */
+function workflowRawFor(repoDir) {
   const key = String(repoDir ?? '');
-  const hit = _protectedBranchCache.get(key);
-  if (hit) return hit;
-  let list = null;
+  if (_workflowCache.has(key)) return _workflowCache.get(key);
+  let raw = null;
   try {
     let dir = path.resolve(String(repoDir || '.'));
     for (;;) {
       const cfgPath = path.join(dir, '.dockmaster', 'workflow.json');
       if (fs.existsSync(cfgPath)) {
-        const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        const target = typeof raw.baseBranch === 'string' && raw.baseBranch.trim() ? raw.baseBranch.trim() : 'develop';
-        const explicit = Array.isArray(raw.baseBranches) ? raw.baseBranches.map((x) => String(x).trim()).filter(Boolean) : [];
-        list = [...new Set([...(explicit.length ? explicit : ['main']), target])];
+        raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
         break;
       }
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
-  } catch { /* 读不到/解析失败回落缺省口径 */ }
-  const out = Array.isArray(list) && list.length ? list : PROTECTED_BRANCHES;
-  _protectedBranchCache.set(key, out);
-  return out;
+  } catch { /* 读不到/解析失败：回落缺省口径 */ }
+  _workflowCache.set(key, raw);
+  return raw;
 }
-/** 人工授权旁路 env（与 AGENTS_ALLOW_RELEASE 同语义：责任在人）。 */
+export function protectedBranchesFor(repoDir) {
+  const raw = workflowRawFor(repoDir);
+  let list = null;
+  if (raw) {
+    const target = typeof raw.baseBranch === 'string' && raw.baseBranch.trim() ? raw.baseBranch.trim() : 'develop';
+    const explicit = Array.isArray(raw.baseBranches) ? raw.baseBranches.map((x) => String(x).trim()).filter(Boolean) : [];
+    list = [...new Set([...(explicit.length ? explicit : ['main']), target])];
+  }
+  return Array.isArray(list) && list.length ? list : PROTECTED_BRANCHES;
+}
+/** 人工授权旁路 env 的缺省名（envPrefix=AGENTS；与 <envPrefix>_ALLOW_RELEASE 同语义：责任在人）。
+ *  实际名字随 workflow.json 的 envPrefix 派生——见 bypassEnvFor。 */
 export const BYPASS_ENV = 'AGENTS_ALLOW_PUSH';
+/** 旁路 env 名：`<envPrefix>_ALLOW_PUSH`（workflow.json 的 envPrefix，缺省 AGENTS）。 */
+export function bypassEnvFor(repoDir) {
+  const raw = workflowRawFor(repoDir);
+  const prefix = raw && typeof raw.envPrefix === 'string' && /^[A-Za-z][A-Za-z0-9_]*$/.test(raw.envPrefix.trim()) ? raw.envPrefix.trim() : 'AGENTS';
+  return `${prefix}_ALLOW_PUSH`;
+}
+/** 会话所在仓库的主检出根：linked worktree 经 --git-common-dir 解析到主 .git 的上一级；主检出返回自身。 */
+export function mainCheckoutOf(repoDir, runGit = defaultRunGit) {
+  const common = runGit(repoDir, ['rev-parse', '--git-common-dir']);
+  if (!common) return null;
+  return path.dirname(path.resolve(repoDir, common));
+}
 /** push-review 结论有效期（head 一致的前提下）。 */
 export const ARTIFACT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /** 结论文件路径（layout v4 唯一口径）。
@@ -161,7 +184,7 @@ export function parseCdTarget(seg, policy) {
  * others = 非 push 段（含解析失败的 push 段）——放行覆盖前须逐段重跑既有红线（round2 P1）；
  * cds = cd 段解析出的目标——供仓库归属核验，保证「工件核验的仓库 = 实推的仓库」（round2 P2）。
  */
-export function scanPushCommand(cmd, policy) {
+export function scanPushCommand(cmd, policy, bypassEnv = BYPASS_ENV) {
   const segments = String(cmd ?? '')
     .replace(/\r\n?/g, '\n')
     .split(/[;&|\n]+/)
@@ -182,7 +205,7 @@ export function scanPushCommand(cmd, policy) {
       if (cd) cds.push(cd);
       continue;
     }
-    const parsed = parsePushSegment(seg, policy);
+    const parsed = parsePushSegment(seg, policy, bypassEnv);
     if (parsed) pushes.push(parsed);
     else others.push(seg); // push 段解析失败：与普通段一样交既有红线兜底，绝不参与放行覆盖
   }
@@ -194,21 +217,22 @@ export function scanPushCommand(cmd, policy) {
  * push 自身 flag（白名单）→ 位置参数（首个 = remote，其余 = refspec）。
  * unreliable=true 表示遇到表外 flag，token 边界不可靠（调用方必须 defer）；= 附着形态的
  * 表外 flag 头同样 unreliable（round3 audit：两种形态同口径）。
- * auth=true 表示本段带 AGENTS_ALLOW_PUSH=1 命令前缀 hatch（envPrefixSpan 复用 policy 实现）。
+ * auth=true 表示本段带 <envPrefix>_ALLOW_PUSH=1 命令前缀 hatch（envPrefixSpan 复用 policy 实现；bypassEnv
+ * = bypassEnvFor 给出的本项目的旁路名）。
  * repoFlag=true 表示 --repo 出现过（空格 /= 附着两形态）——repository 位与位置参数的角色
  * 关系随 git 版本有歧义，由 resolvePushTargets 按双语义并集保守核验。
  */
-export function parsePushSegment(seg, policy) {
+export function parsePushSegment(seg, policy, bypassEnv = BYPASS_ENV) {
   const tokens = String(seg).trim().split(/\s+/);
-  const hatch = typeof policy?.envPrefixSpan === 'function' ? policy.envPrefixSpan(tokens, 0, [`${BYPASS_ENV}=1`]) : { i: 0, auth: false };
+  const hatch = typeof policy?.envPrefixSpan === 'function' ? policy.envPrefixSpan(tokens, 0, [`${bypassEnv}=1`]) : { i: 0, auth: false };
   const start = hatch.i;
   const auth = hatch.auth === true;
   // round4 P1：env 赋值前缀可改写仓库锚定（GIT_DIR=/other/.git git push …）——工件核验
   // 仓库 ≠ 实推仓库，跨仓借道。前缀里凡出现非旁路 hatch 的赋值一律 defer；旁路赋值
-  // （AGENTS_ALLOW_PUSH=1）不误伤。
+  // （<envPrefix>_ALLOW_PUSH=1）不误伤。
   for (let e = 0; e < start; e++) {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(tokens[e]);
-    if (m && m[1] !== BYPASS_ENV) {
+    if (m && m[1] !== bypassEnv) {
       return { seg, gitDir: null, broad: false, force: false, unreliable: false, auth, args: [], repoFlag: false, deferReason: `env 赋值前缀 ${m[1]}=… 可改写仓库锚定（跨仓借道面）——保守走既有裁决` };
     }
   }
@@ -303,7 +327,7 @@ export function parsePushSegment(seg, policy) {
  * refspec → 目标分支。'+' 前缀强推形态（+develop / +HEAD:develop / +:dst 全形态）一律
  * defer——force push 永不借道审查放行，与段级 --force 同口径（round3 P1：前版只剥前缀
  * 不判 force，带有效工件时可走 allow-review 实推非快进强推）；tag 一律 defer（发布动作
- * 走既有 AGENTS_ALLOW_RELEASE 白名单，绝不借道）；通配 refspec（refs/heads/* 等）一律
+ * 走既有 <envPrefix>_ALLOW_RELEASE 白名单，绝不借道）；通配 refspec（refs/heads/* 等）一律
  * defer——命中面是全部分支，绝不按字面分支名放行；裸名 refspec 本地 show-ref 消歧
  * （分支/tag/新分支），消歧失败保守 defer。
  */
@@ -360,14 +384,14 @@ export function refspecTarget(rs, repoDir, runGit = defaultRunGit, runGitOk = de
  * simple/current 才是「推当前分支」；matching 推全部同名分支、upstream/tracking 推
  * upstream（可能与当前分支不同名），命中面不确定 → 保守 defer（表外一律 defer）。
  */
-function barePushTargets(repoDir, runGit) {
+function barePushTargets(repoDir, runGit, cfgRoot = repoDir) {
   const pd = runGit(repoDir, ['config', 'push.default']);
   if (pd && !['simple', 'current'].includes(pd)) {
     return { deferReason: `裸 push 的 push.default=${pd}（推全部同名分支或 upstream，命中面不确定——保守走既有裁决）` };
   }
   const cur = runGit(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (!cur || cur === 'HEAD') return { deferReason: '裸 push 的当前分支解析失败（保守走既有裁决）' };
-  return { branches: [cur], protected: protectedBranchesFor(repoDir).includes(cur) };
+  return { branches: [cur], protected: protectedBranchesFor(cfgRoot).includes(cur) };
 }
 
 /**
@@ -375,14 +399,14 @@ function barePushTargets(repoDir, runGit) {
  * tag/Release 面）；裸 push 与 --repo 位移形态
  * 见 barePushTargets / repoFlag 并集口径（round3 P1）。
  */
-export function resolvePushTargets(p, repoDir, runGit = defaultRunGit, runGitOk = defaultRunGitOk) {
+export function resolvePushTargets(p, repoDir, runGit = defaultRunGit, runGitOk = defaultRunGitOk, cfgRoot = repoDir) {
   if (p.deferReason) return { deferReason: p.deferReason };
   if (p.unreliable) return { deferReason: 'push 命令含未识别 flag（解析不可靠，保守走既有裁决）' };
   if (p.force) return { deferReason: 'force push 走既有裁决（永不借道审查放行）' };
   if (p.broad) {
     // round4 P1：broad 形态（--all/--mirror/--tags/--follow-tags/--branches）实推范围不可
     // 枚举（含 annotated tag——v* 推送即触发 Release），**永不借道审查放行**：工件与
-    // AGENTS_ALLOW_PUSH 旁路均不适用，一律 defer 走既有「发布动作人工授权制」拦截。
+    // <envPrefix>_ALLOW_PUSH 旁路均不适用，一律 defer 走既有「发布动作人工授权制」拦截。
     return { deferReason: 'broad push（--all/--mirror/--tags/--follow-tags/--branches）实推范围不可枚举（含 tag/Release 面）——永不借道审查放行，交既有裁决' };
   }
   if (p.repoFlag) {
@@ -402,16 +426,16 @@ export function resolvePushTargets(p, repoDir, runGit = defaultRunGit, runGitOk 
       branches.add(t.branch);
     }
     if (p.args.length <= 1) {
-      const bare = barePushTargets(repoDir, runGit);
+      const bare = barePushTargets(repoDir, runGit, cfgRoot);
       if (bare.deferReason) return bare;
       for (const b of bare.branches) branches.add(b);
     }
     const list = [...branches];
-    return { branches: list, protected: list.some((b) => protectedBranchesFor(repoDir).includes(b)) };
+    return { branches: list, protected: list.some((b) => protectedBranchesFor(cfgRoot).includes(b)) };
   }
   if (p.args.length <= 1) {
     // 裸 push（无参数或只给 remote）
-    return barePushTargets(repoDir, runGit);
+    return barePushTargets(repoDir, runGit, cfgRoot);
   }
   const branches = [];
   for (const rs of p.args.slice(1)) {
@@ -419,7 +443,7 @@ export function resolvePushTargets(p, repoDir, runGit = defaultRunGit, runGitOk 
     if (t.deferReason) return t;
     branches.push(t.branch);
   }
-  return { branches, protected: branches.some((b) => protectedBranchesFor(repoDir).includes(b)) };
+  return { branches, protected: branches.some((b) => protectedBranchesFor(cfgRoot).includes(b)) };
 }
 
 /** 短 sha 长度（工件 head_sha 的口径，写入侧 push-review.mjs 同步使用）。 */
@@ -433,7 +457,9 @@ export const SHORT_SHA_LEN = 12;
  * 理论上写得到——工件头带 head_sha（短）+ head_sha_full（全 sha）+ generation（写工件时盖的
  * 高精度时间戳），gate 双向核验后，「随手编辑一个 json 就能过」变成「需真跑 orch push-review
  * 才能产出齐套字段」。它防的是 agent 顺手造假，不防蓄意攻击者（读得到本文件即可伪造全部字段）；
- * 完全防线 = hook 只拦 agent 会话 + AGENTS_ALLOW_PUSH 人工在环（与 AGENTS_ALLOW_RELEASE 同信任级）。
+ * 完全防线 = hook 只拦 agent 会话 + <envPrefix>_ALLOW_PUSH 人工在环（与 <envPrefix>_ALLOW_RELEASE 同信任级）。
+ * 自治会话（2026-12 信任边界加固）不走这条「成本抬高」的路：evaluatePushGate 只把主检出里的工件交给本函数，
+ * worktree 里 worker 写得出的那份根本不进本函数的输入。
  */
 export function loadPushArtifact(repoDir, now = Date.now(), runGit = defaultRunGit) {
   let art;
@@ -466,15 +492,57 @@ export function loadPushArtifact(repoDir, now = Date.now(), runGit = defaultRunG
   return { ok: true, head, age, artifact: art };
 }
 
-function blockMessage(branches, detail) {
+function blockMessage(branches, detail, { autonomous = false, bypassEnv = BYPASS_ENV } = {}) {
   return [
     `[policy-dispatch] git push 目标分支 ${branches} 受 push 审查门禁保护——本地提交上远程必须先过整体审查（防夜间未审推送）。`,
     ...(detail ? [`当前不放行原因：${detail}`] : []),
     `三选一：`,
     `  ① 先跑整体审查：node .dockmaster/scripts/orchestrator.mjs push-review（verdict=pass 且 24h 内且 HEAD 未变即自动放行）`,
-    `  ② 人工当场授权：AGENTS_ALLOW_PUSH=1 前缀本条命令（与 AGENTS_ALLOW_RELEASE 同语义，责任在人）`,
+    autonomous
+      ? `  ② 人工在场授权：由人在交互会话里执行这条 push（自治会话内 ${bypassEnv}=1 旁路不生效，逃生口不得自签）`
+      : `  ② 人工当场授权：${bypassEnv}=1 前缀本条命令（与 <envPrefix>_ALLOW_RELEASE 同语义，责任在人）`,
     `  ③ 确实要推其他分支：显式指名分支名（git push origin <分支>）`,
   ].join('\n');
+}
+
+// ── 自治会话的一次性账本 ───────────────────────────────────────────────────────────
+// 自治会话里每份审查结论只放行一次：结论被一次 push 消费后登记进主检出的
+// .dockmaster/state/push-review/consumed.jsonl，同一份结论再次出现即拒。结论的「 nonce」取工件自带的
+// nonce 字段（push-review.mjs 写入侧补上即生效），没有时退回 head_sha_full + generation（写工件时盖的
+// 一次性戳）。账本落主检出——worktree 里的 worker 写不到它。
+export function consumedLedgerPath(mainRoot) {
+  return path.join(mainRoot, '.dockmaster', 'state', 'push-review', 'consumed.jsonl');
+}
+const artifactKey = (art) => String(art?.nonce ?? `${art?.head_sha_full ?? ''}:${art?.generation ?? ''}`);
+/** 会话 cwd 对应的任务 id（<…>/.dockmaster/worktrees/<id>/…）；不在 worktree 里返回 null。 */
+function taskIdOf(cwd) {
+  const m = /[\\/]\.dockmaster[\\/]worktrees[\\/]([^\\/]+)[\\/]/.exec(String(cwd ?? '').replace(/\\/g, '/').replace(/\/+$/, '') + '/');
+  return m ? m[1] : null;
+}
+function readConsumed(mainRoot) {
+  try {
+    return fs.readFileSync(consumedLedgerPath(mainRoot), 'utf8').split('\n').filter(Boolean).map((l) => {
+      try { return JSON.parse(l); } catch { return null; }
+    }).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+/** 这份审查结论是否已被消费过。 */
+export function isArtifactConsumed(mainRoot, artifact) {
+  const key = artifactKey(artifact);
+  return key !== ':' && readConsumed(mainRoot).some((e) => e?.key === key);
+}
+/** 登记一次消费（dispatcher 在放行覆盖确认后调用）。返回 { ok: true } 或 { ok: false, message }。 */
+export function consumePushArtifact({ mainRoot, artifact, cwd }) {
+  try {
+    const file = consumedLedgerPath(mainRoot);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify({ ts: new Date().toISOString(), key: artifactKey(artifact), head: artifact?.head_sha_full ?? null, task_id: taskIdOf(cwd), cwd })}\n`);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, message: e?.message ?? String(e) };
+  }
 }
 
 /** 旁路日志落点（env AGENTS_PUSH_GATE_LOG 重定向；缺省机器级 hook 目录，与 dispatcher 同居）。 */
@@ -505,7 +573,7 @@ export function appendBypassLog(entry, env = process.env) {
  *   ③ cd 段核验仓库归属：解析出的 toplevel 与事件 cwd 不同 → defer（工件核验的仓库必须
  *     = 实推的仓库）；非仓库目录（push 本身会失败，如 cd /tmp）与本仓路径不拦。
  */
-function overrideRefusal(scan, { cwd, policy, runGit }) {
+function overrideRefusal(scan, { cwd, policy, runGit, session }) {
   if (scan.others.length) {
     if (typeof policy?.evaluateCommand !== 'function') {
       return '无法对非 push 段复跑既有红线（policy.evaluateCommand 不可用）——保守走既有裁决';
@@ -522,7 +590,7 @@ function overrideRefusal(scan, { cwd, policy, runGit }) {
     for (const seg of scan.others) {
       let v = null;
       try {
-        v = policy.evaluateCommand(seg);
+        v = policy.evaluateCommand(seg, session);
       } catch (e) {
         return `非 push 段复跑既有红线失败（${e?.message ?? e}）——保守走既有裁决`;
       }
@@ -556,29 +624,38 @@ function overrideRefusal(scan, { cwd, policy, runGit }) {
  *   defer            混入 tag/npm publish / force / 解析不可靠 / git 失败 / 非 push 段命中
  *                    既有红线或涉受保护端口 / cd 跨仓或解析不可靠——交回既有裁决
  *   pass-unprotected 纯分支 push 且目标非保护分支（放行覆盖）
- *   allow-bypass     保护分支 + 人工授权旁路（env 或命令前缀 hatch；dispatcher 负责警告+日志）
- *   allow-review     保护分支 + 有效 push-review 结论（正常路径，不写日志）
+ *   allow-bypass     保护分支 + 人工授权旁路（env 或命令前缀 hatch；dispatcher 负责警告+日志）——自治会话永不返回
+ *   allow-review     保护分支 + 有效 push-review 结论（正常路径，不写日志）；自治会话附带 consume
+ *                    （结论一次性消费的登记信息，dispatcher 在放行覆盖确认后调 consumePushArtifact）
  *   block            保护分支且无放行要件（拦截，message=可操作三选一）
+ * autonomous（2026-12 信任边界加固）：旁路不生效；结论只认主检出（mainRoot；未给时经 git 解析）里
+ * 编排器落盘的那份，且每份只放行一次。非自治会话逐字保持既有语义。
+ * configRoot：保护分支清单与旁路名从哪里的 workflow.json 读（缺省 = 会话 cwd；dispatcher 传主检出——
+ * worktree 里的 workflow.json 是 worker 改得到的副本，保护分支清单不能由它说了算）。
  */
-export function evaluatePushGate({ cmd, cwd, env = process.env, now = Date.now(), policy, runGit = defaultRunGit, runGitOk = defaultRunGitOk }) {
+export function evaluatePushGate({ cmd, cwd, env = process.env, now = Date.now(), policy, runGit = defaultRunGit, runGitOk = defaultRunGitOk, autonomous = false, mainRoot = null, bypassEnv, configRoot = null }) {
   if (!cmd || !String(cmd).includes('git')) return { decision: 'no-push', hasPush: false, hasTag: false, hasNpmPublish: false };
-  const scan = scanPushCommand(cmd, policy);
+  const cfgRoot = configRoot ?? cwd;
+  const hatch = bypassEnv ?? bypassEnvFor(cfgRoot);
+  const session = { autonomous, sessionCwd: cwd };
+  const scan = scanPushCommand(cmd, policy, hatch);
   if (!scan.hasPush) return { decision: 'no-push', hasPush: false, hasTag: scan.hasTag, hasNpmPublish: scan.hasNpmPublish };
   const mixed = { hasPush: true, hasTag: scan.hasTag, hasNpmPublish: scan.hasNpmPublish };
   if (scan.hasTag || scan.hasNpmPublish) {
-    return { decision: 'defer', ...mixed, detail: '命令混入 tag/npm publish 段——发布动作走既有裁决（AGENTS_ALLOW_RELEASE 白名单）' };
+    return { decision: 'defer', ...mixed, detail: '命令混入 tag/npm publish 段——发布动作走既有裁决（<envPrefix>_ALLOW_RELEASE 白名单）' };
   }
   // 放行覆盖前置核验（round2）：非 push 段红线复评 + cd 跨仓锚定——任一命中即 defer，
   // 走既有裁决的原拦截路径（端口等其他红线永不覆盖，见 overrideRefusal 注释）。
-  const refused = overrideRefusal(scan, { cwd, policy, runGit });
+  const refused = overrideRefusal(scan, { cwd, policy, runGit, session });
   if (refused) return { decision: 'defer', ...mixed, detail: refused };
-  const envBypass = env?.[BYPASS_ENV] === '1';
+  // 人工旁路（hook 进程 env / 命令前缀）：逃生口只在有人在环的会话有效，自治会话里不认
+  const envBypass = !autonomous && env?.[hatch] === '1';
   const resolved = [];
   const seen = new Set();
   let anyProtected = false;
   for (const p of scan.pushes) {
     const repoDir = p.gitDir ? path.resolve(cwd, p.gitDir) : cwd;
-    const r = resolvePushTargets(p, repoDir, runGit, runGitOk);
+    const r = resolvePushTargets(p, repoDir, runGit, runGitOk, cfgRoot);
     if (r.deferReason) return { decision: 'defer', ...mixed, detail: r.deferReason };
     resolved.push({ p, repoDir, r });
     for (const b of r.branches ?? []) seen.add(b);
@@ -586,35 +663,52 @@ export function evaluatePushGate({ cmd, cwd, env = process.env, now = Date.now()
   }
   const targets = [...seen];
   if (!anyProtected) {
-    return { decision: 'pass-unprotected', ...mixed, targets, detail: `目标分支 ${targets.join(', ') || '(未解析)'} 非保护分支（${protectedBranchesFor(cwd).join('/')}）` };
+    return { decision: 'pass-unprotected', ...mixed, targets, detail: `目标分支 ${targets.join(', ') || '(未解析)'} 非保护分支（${protectedBranchesFor(cfgRoot).join('/')}）` };
   }
-  const protectedList = targets.filter((b) => protectedBranchesFor(cwd).includes(b)).join('/') || protectedBranchesFor(cwd).join('/');
+  const protectedList = targets.filter((b) => protectedBranchesFor(cfgRoot).includes(b)).join('/') || protectedBranchesFor(cfgRoot).join('/');
   let usedBypass = false;
+  let consume = null;
   for (const { p, repoDir } of resolved.filter((x) => x.r.protected)) {
-    if (envBypass || p.auth) {
+    if (!autonomous && (envBypass || p.auth)) {
       usedBypass = true; // 人工授权旁路：环境注入或命令前缀 hatch 任一即可
       continue;
     }
-    const art = loadPushArtifact(repoDir, now, runGit);
+    // 自治会话：结论只认主检出里由编排器落盘的那份——worktree 里的 latest.json worker 写得出，伪造不了主检出的
+    const artifactRoot = autonomous ? (mainRoot ?? mainCheckoutOf(repoDir, runGit)) : repoDir;
+    if (!artifactRoot) {
+      return {
+        decision: 'block',
+        ...mixed,
+        targets,
+        reason: `push 审查门禁：${protectedList} 定位不到主检出——自治会话只认主检出里的审查结论`,
+        message: blockMessage(protectedList, '无法定位主检出（git rev-parse --git-common-dir 失败），自治会话不放行', { autonomous, bypassEnv: hatch }),
+      };
+    }
+    const art = loadPushArtifact(artifactRoot, now, runGit);
     if (!art.ok) {
       return {
         decision: 'block',
         ...mixed,
         targets,
         reason: `push 审查门禁：${protectedList} 未过整体审查——${art.detail}`,
-        message: blockMessage(protectedList, art.detail),
+        message: blockMessage(protectedList, art.detail, { autonomous, bypassEnv: hatch }),
       };
     }
+    if (autonomous && isArtifactConsumed(artifactRoot, art.artifact)) {
+      const detail = '这份审查结论已被使用过（自治会话里一份结论只放行一次）——重跑 orch push-review';
+      return { decision: 'block', ...mixed, targets, reason: `push 审查门禁：${protectedList} ${detail}`, message: blockMessage(protectedList, detail, { autonomous, bypassEnv: hatch }) };
+    }
+    if (autonomous) consume = { mainRoot: artifactRoot, artifact: art.artifact, cwd };
   }
   if (usedBypass) {
     return {
       decision: 'allow-bypass',
       ...mixed,
       targets,
-      detail: `人工授权旁路（${BYPASS_ENV}=1）推 ${protectedList}`,
-      warning: `[policy-dispatch] ⚠⚠ push 审查门禁人工授权旁路：${BYPASS_ENV}=1（与 AGENTS_ALLOW_RELEASE 同语义）——本次 push ${protectedList} 未过整体审查，责任在人。`,
+      detail: `人工授权旁路（${hatch}=1）推 ${protectedList}`,
+      warning: `[policy-dispatch] ⚠⚠ push 审查门禁人工授权旁路：${hatch}=1（与 <envPrefix>_ALLOW_RELEASE 同语义）——本次 push ${protectedList} 未过整体审查，责任在人。`,
       logEntry: { ts: new Date(now).toISOString(), cwd, branch: protectedList, bypass: true },
     };
   }
-  return { decision: 'allow-review', ...mixed, targets, detail: `push-review 结论 pass（24h 内、HEAD 一致；${protectedList}）` };
+  return { decision: 'allow-review', ...mixed, targets, detail: `push-review 结论 pass（24h 内、HEAD 一致；${protectedList}）`, ...(consume ? { consume } : {}) };
 }

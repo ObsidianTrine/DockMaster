@@ -10,7 +10,8 @@
 |---|---|
 | `submit <card.md\|draft-id> [--reason <原因码>]` | 校验任务卡并提交到 pending/（草稿 id 自动在 drafts/ 解析；提交即记人类干预台账；手写卡仅专家导入） |
 | `run <task-id\|--next> [--backend mock] [--review-backend <name\|same>]` | 启动单任务闭环（--next 自动取最高优先级 pending；审查后端缺省自动异构互审） |
-| `drain [--max N] [--workers N] [--backend mock] [--review-backend …]` | 清空 pending 队列（--workers N 并发跑，按改动面分区互斥、按优先级挑卡；自动合并卡由合并列车在静默点批量整合，见 orch-loop.md『互斥与并行』） |
+| `drain [--max N] [--workers N] [--backend mock] [--review-backend …]` | 清空 pending 队列（--workers N 并发跑，按改动面分区互斥、按优先级挑卡；自动合并卡由合并列车在静默点批量整合，见 orch-loop.md『互斥与并行』）。全局急停闸生效或收到 SIGINT/SIGTERM 即停止派发（在途任务收尾后退出）；每日预算闸（budget.daily*）超限同样不再派发 |
+| `stop <task-id> \| stop --all \| stop --clear [task-id]` | 急停（T-5）：写单卡闸 `state/.stop-<task-id>` / 全局闸 `state/.stop`——闸存在即引擎不派发任何 worker（run/drain/watch/sail/nightly/scan --run/autoresume 全闸位；显式人工 run 也先解除）。落闸时 POSIX 向活锁属主发 SIGTERM、无驱动的孤儿 worker 直接 killTree；被停卡由 run 进程收敛落位 blocked/（`stopped` 事件带 by/signal，autoresume 不自动续，reviewing/ 的卡同样落位）。`--clear` 解除（单卡闸带 task-id，全局闸不带） |
 | `status [task-id]` | 队列全貌 / 单任务事件时间线 |
 | `memory status [--rebuild]` | 港务状态板（state/memory/STATUS.md，队列+事件账的可重建投影，不依赖 VTS 常驻）：跨会话 30 秒全局感；文件缺失现场生成；--rebuild 强制重建 |
 | `memory list` | 列待批示的记忆候选（nightly 提取产物落 state/memory/candidates/） |
@@ -26,7 +27,7 @@
 | `retry <task-id> --note "..."` | 人工闸门：打回重试（附补充指令） |
 | `logs <task-id>` | 打印事件时间线 |
 | `follow <task-id> <补充指令>` | 运行中任务的直通信息通道（写 inbox，会话边界送达 worker；awaiting-human 用 retry --note） |
-| `autoapprove [--timeout N] [--dry-run] [--sleep-first]` | 分层审核超时 sweep：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0/skipped→merge；>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。等合并列车整合的卡（`merge_ready`）不当超时批示，改由合并列车接续整合（一批一次门禁；别处还有任务在跑时只做免验证落钩），整合不了的留人。--dry-run 只报告；watch/sail/nightly 每周期开头自动跑 |
+| `autoapprove [--timeout N] [--dry-run] [--sleep-first]` | 分层审核超时 sweep：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0→过与 cmdRun 合并闸门同一份 autoMergeEligible 资格复核（B3 分级闸：分类/纯度取事件账最后一条 gate_result，缺记录 fail-closed 不动作；资格不符只升级提醒 `autoapprove_escalated` 不批准）；skipped/fastlane 不再委托合并；>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。等合并列车整合的卡（`merge_ready`）不当超时批示，改由合并列车接续整合（一批一次门禁；别处还有任务在跑时只做免验证落钩），整合不了的留人。--dry-run 只报告；watch/sail/nightly 每周期开头自动跑 |
 | `stats [--days N] [--json] [--cost]` | 运行度量：每卡 wall/turns/迭代/token 峰值/watchdog/follow-up/合并冲突与回炉聚合 + 整合验证形态（免验证落钩 / 批验 / 全量、整合锁等待）（只读）；--cost 加燃油账（宿主网关实测 × 价目，USD） |
 | `drill [--backend mock]` | 弃船演习：临时港 mock 跑一张合成托运单，验证闭环自身健康（不烧真钱、不碰真队列） |
 
@@ -35,8 +36,8 @@
 | 命令 | 作用 |
 |---|---|
 | `nightly [--no-tests] [--plan] [--auto N] [--backend …] [--review-backend …] [--manual]` | 一次完整巡检编排（scan + drift 报告；测试源默认运行，--no-tests 关闭；--plan 加跑 planner 提案；--auto N 顺带跑 high 提案并 drain——worker 烧钱仅在此档）。--manual 显式人工触发，不受 20h 双跑防护限制 |
-| `watch [--interval 30] [--max-cycles N] [--backend …] [--review-backend …]` | 连续自治运行：drain → 队列空时 scan+propose → 休眠循环；停止文件 `.dockmaster/state/.watch-stop`；drift 降级自动退出 |
-| `sail --minutes N（或 --duration 2h\|90m\|1h30m\|90s）[--max-tasks N] [--max-cost-usd N] [--interval 10] [--backend …] [--review-backend …]` | 自由航行：时间盒完全自治——scan 勘察 → propose 规划+自动提交 → drain 执行循环，到点收帆交航海报告（logs/sail/<ts>/report.md）。停止：.sail-stop / drift 降级 / --max-tasks / --max-cost-usd（宿主网关实测价达上限即收帆，只停不换引擎）；开 sail 即本航次自动提交授权（deps/人工草稿/核心·发布路径永不自动） |
+| `watch [--interval 30] [--max-cycles N\|inf] [--backend …] [--review-backend …]` | 连续自治运行：drain → 队列空时 scan+propose → 休眠循环；停止文件 `.dockmaster/state/.watch-stop`；drift 降级自动退出；每日预算闸（budget.daily*）超限自动退出。max-cycles 缺省 96（无人值守有界，schedule 安装的 wrapper 吃本缺省）；`--max-cycles inf` 仅在配置了任一每日上限时允许 |
+| `sail --minutes N（或 --duration 2h\|90m\|1h30m\|90s）[--max-tasks N] [--max-cost-usd N] [--interval 10] [--backend …] [--review-backend …]` | 自由航行：时间盒完全自治——scan 勘察 → propose 规划+自动提交 → drain 执行循环，到点收帆交航海报告（logs/sail/<ts>/report.md）。停止：.sail-stop / drift 降级 / --max-tasks / --max-cost-usd（达上限即收帆，只停不换引擎；宿主网关实测价不可得回落事件账×价目估算，仍不可测 fail-closed 收帆）/ 每日预算闸（budget.daily*）；开 sail 即本航次自动提交授权（deps/人工草稿/核心·发布路径永不自动） |
 | `schedule install\|uninstall\|status [--mode nightly\|watch\|sail] [--hour 0-23] [--minute 0-59] [--interval 30] [--tests] [--auto N] [--minutes N\|--duration 2h] [--dry-run]` | 定时调度注册（launchd/crontab/schtasks 经 wrapper 绝对路径启动） |
 | `propose [--max N] [--backend mock]` | autopilot 需求综合：goals.md + 巡检提案 → planner 高质量提案落 drafts/（白名单卡自动提交） |
 | `drafts list / drafts show <id\|path>` | 待审提案箱：list 列清单（id/类型/来源/目标），show 看 5-8 行计划摘要——审阅面不看 YAML |

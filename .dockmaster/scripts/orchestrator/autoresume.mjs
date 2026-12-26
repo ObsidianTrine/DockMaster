@@ -78,6 +78,10 @@ export function isTransientBlocked(events) {
   if (!Array.isArray(events) || events.length === 0) return false;
   const settle = lastSettle(events);
   if (!settle) return false;
+  // 急停卡永不自动续（B1 运行时安全）：reason=stopped 是程序写入的确定性标记（人/全局闸
+  // 明确叫停），自动续会推翻人的停车指令——「停止 ⇒ 引擎不再为它派 worker」是不变量，
+  // 与看门狗熔断护栏同哲学（程序枚举 reason 判定，不引自由文本）。
+  if (settle.type === 'blocked' && String(settle.reason ?? '') === 'stopped') return false;
   // 看门狗熔断卡永不自动续（2026-11 护栏）：reason=watchdog 是程序写入的确定性标记
   // （actuate 连续 2 次判定无进展），而 detail 是 judge LLM 的自由文本——引用时间线时
   // 可能偶然携带 429/rate limit 等瞬时字样，下方的签名匹配（Path A）会据此把确定性熔断
@@ -399,24 +403,31 @@ export function partitionRunningOrphans(candidates, { lockOf, pidAlive }) {
 }
 
 /**
- * 扫 running/ 目录备好孤儿卡描述（fs 读取，配合纯函数 pickOrphanResumeCandidates 用）。
+ * 扫 running/ 与 reviewing/ 目录备好孤儿卡描述（fs 读取，配合纯函数 pickOrphanResumeCandidates 用）。
+ * B4 扫描范围补齐：审查段硬崩的卡（闭环进程死在 review spawn 中途）此前只挂 reviewing/ 没有
+ * 自愈通道——与 running/ 孤儿同源处置：锁活跳过（分区/判活调用方做）、崩溃族自动续（resume
+ * 子进程的 cmdRun 自带 reviewing→running 归位）、其余落 blocked。
  * 与 scanBlockedCards 同构；任务锁判活（孤儿 vs 活跃）在调用方做——需要 repoRoot 下的
  * 锁文件与心跳时钟，不宜混进纯数据扫描。读不了的卡进 unreadable 由调用方告警。
- * @returns {{ candidates: Array<{id, meta, events, text, path}>, unreadable: string[], total: number }}
+ * @returns {{ candidates: Array<{id, state, meta, events, text, path}>, unreadable: string[], total: number }}
  */
 export function scanRunningCards(repoRoot, root) {
-  const ids = listCards(root, 'running');
   const candidates = [];
   const unreadable = [];
-  for (const id of ids) {
-    try {
-      const p = cardPath(root, 'running', id);
-      const text = fs.readFileSync(p, 'utf8');
-      const { meta } = parseCard(text, `${id}.md`); // 只要 frontmatter（冷却字段），不做完整校验
-      candidates.push({ id, meta, events: readEvents(logDir(repoRoot, id)), text, path: p });
-    } catch {
-      unreadable.push(id);
+  let total = 0;
+  for (const state of ['running', 'reviewing']) {
+    const ids = listCards(root, state);
+    total += ids.length;
+    for (const id of ids) {
+      try {
+        const p = cardPath(root, state, id);
+        const text = fs.readFileSync(p, 'utf8');
+        const { meta } = parseCard(text, `${id}.md`); // 只要 frontmatter（冷却字段），不做完整校验
+        candidates.push({ id, state, meta, events: readEvents(logDir(repoRoot, id)), text, path: p });
+      } catch {
+        unreadable.push(id);
+      }
     }
   }
-  return { candidates, unreadable, total: ids.length };
+  return { candidates, unreadable, total };
 }

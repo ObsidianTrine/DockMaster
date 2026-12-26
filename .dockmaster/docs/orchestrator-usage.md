@@ -88,6 +88,17 @@ node .dockmaster/scripts/orchestrator.mjs drift                # 自动合并健
 node .dockmaster/scripts/orchestrator.mjs drift --clear        # 人工确认后恢复自动合并
 ```
 
+### 4.5b 急停与总额闸（无人值守的两道保险）
+
+```bash
+node .dockmaster/scripts/orchestrator.mjs stop <task-id>       # 单卡急停：落闸 state/.stop-<id>，POSIX 同时向在跑 run 进程发 SIGTERM、孤儿 worker 直接杀树
+node .dockmaster/scripts/orchestrator.mjs stop --all           # 全局急停：落闸 state/.stop + 逐卡停驱动——全局闸存在时引擎不派发任何 worker
+node .dockmaster/scripts/orchestrator.mjs stop --clear <task-id>  # 解除单卡闸
+node .dockmaster/scripts/orchestrator.mjs stop --clear         # 解除全局闸
+```
+
+被停止的卡由 run 进程收敛落位 `blocked/`（`stopped` 事件带 by/signal 名，autoresume 不会自动续跑；急停走闸文件轮询，Windows 无信号通路同样可用）。无人值守总额天花板：workflow.json `budget.dailyTokensBillable` / `budget.dailyCostUsd`（缺省不设上限）——超限只停**新派发**、在途继续，按日去重通知 + fleet 事件 `budget_gate`；`watch` 的 `--max-cycles` 缺省 96（`inf` 仅在配置了任一每日上限时允许）；`sail --max-cost-usd` 实测价不可得时回落事件账估算，仍不可测即收帆（fail-closed）。
+
 > spec / nightly / schedule / release-propose 四条路径不在本手册展开，完整用法见 [ai-pipeline-guide.md](ai-pipeline-guide.md)。
 
 ### 4.6 人工闸门与善后

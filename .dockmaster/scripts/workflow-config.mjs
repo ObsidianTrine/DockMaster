@@ -223,7 +223,7 @@ export const KNOWN_TOP_LEVEL_KEYS = new Set([
   // 交管台（VTS 实体化，2026-12-07）
   'vts',
   // resolveXxx 子配置
-  'worker', 'review', 'tiers', 'budgetProfiles', 'scheduling', 'watchdog', 'autopilot', 'propose',
+  'worker', 'review', 'tiers', 'budgetProfiles', 'budget', 'scheduling', 'watchdog', 'autopilot', 'propose',
   'weatherHold', 'autoResume', 'trace', 'configGuard', 'draftsGc', 'scanAutoFix', 'escalation',
   'dynamicDispatch', 'notify', 'research', 'freeSail', 'upstream', 'autoApprove', 'spec', 'scopePurity',
   // T-8 记忆系统开关（2026-12-17）：injection/extraction 两布尔，缺省全开
@@ -414,6 +414,7 @@ export function loadWorkflowConfig(repoRoot, { onWarn = defaultConfigWarn } = {}
     review: resolveReview(raw.review),
     tiers: resolveTiers(raw.tiers),
     budgetProfiles: resolveBudgetProfiles(raw.budgetProfiles),
+    budget: resolveBudget(raw.budget), // B2 全局日预算闸（T-6）：dailyTokensBillable / dailyCostUsd，缺省 null = 不设上限
     envPrefix: typeof raw.envPrefix === 'string' && /^[A-Z][A-Z0-9_]*$/i.test(raw.envPrefix.trim()) ? raw.envPrefix.trim() : 'AGENTS',
     projectName: deriveProjectName(repoRoot, raw),
     listenCommandNames: strArr(raw.listenCommandNames),
@@ -1568,6 +1569,28 @@ function resolveBudgetProfiles(raw) {
       if (BUDGET_KEYS.includes(k) && Number.isInteger(num) && num > 0) overrides[k] = num;
     }
     if (Object.keys(overrides).length) out[backend.trim()] = overrides;
+  }
+  return out;
+}
+
+/** 全局日预算上限（B2 / T-6，ledger.mjs 消费）：budget.dailyTokensBillable /
+ *  budget.dailyCostUsd——正数；键缺失 = null = 不设上限（行为与历史一致）；显式非法值
+ *  告警回落（宁少勿滥方向：不猜值、不静默当 0 或 ∞）。 */
+function resolveBudget(raw) {
+  const out = { dailyTokensBillable: null, dailyCostUsd: null };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (raw !== undefined && raw !== null) console.warn('[workflow-config] budget 必须是对象——忽略（不设日上限）');
+    return out;
+  }
+  if (raw.dailyTokensBillable !== undefined) {
+    const v = raw.dailyTokensBillable;
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) out.dailyTokensBillable = v;
+    else console.warn(`[workflow-config] budget.dailyTokensBillable 必须是正数，当前 ${JSON.stringify(v)}——忽略（不设日 token 上限）`);
+  }
+  if (raw.dailyCostUsd !== undefined) {
+    const v = raw.dailyCostUsd;
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) out.dailyCostUsd = v;
+    else console.warn(`[workflow-config] budget.dailyCostUsd 必须是正数，当前 ${JSON.stringify(v)}——忽略（不设日成本上限）`);
   }
   return out;
 }

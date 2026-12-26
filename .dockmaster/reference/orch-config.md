@@ -60,8 +60,10 @@
 
 | 键 | 类型 | 本仓取值 | 语义 |
 |---|---|---|---|
-| `budgetProfiles.<backend>.max_tokens` | number | 未配置（引擎内置缺省） | 该引擎的默认 token 预算（**可计费口径**，剔除缓存读；任务卡 budget 可逐卡覆盖） |
+| `budgetProfiles.<backend>.max_tokens` | number | 未配置（引擎内置缺省） | 该引擎的默认 token 预算（**可计费口径**，剔除缓存读；任务卡 budget 可逐卡覆盖；跨续跑按整卡累计——resume 接事件账最终用量作基线） |
 | `budgetProfiles.<backend>.max_wall_minutes` | number | 未配置（引擎内置缺省） | 该引擎默认 wall-clock 上限（分钟） |
+| `budget.dailyTokensBillable` | number | 未配置（不设上限） | 全局日预算软闸（T-6）：全部任务当日可计费 token 上限——超限只停**新派发**（在途继续），按日去重发通知 + fleet 事件 `budget_gate`；次日自动恢复。数据源 = 事件账 budget_snapshot 增量汇总（ledger.mjs） |
+| `budget.dailyCostUsd` | number | 未配置（不设上限） | 全局日预算软闸：当日成本 USD 上限。口径三通道：网关实测价（measureFuel）→ 事件账 token × 价目粗估 → 都不可测且**只配了本键** = fail-closed 停新派发（量不出就停；配了 dailyTokensBillable 则以它为准） |
 | `scheduling.maxWorkers` | number | 2（代码缺省 1） | drain 并发 worker 数（上限受并发上限约束；调高需实证稳定性） |
 | `gatewayAdmin` | bool | false | 编排器可用网关管理面（燃油账价目、metrics 海况、一次性凭据签发） |
 | `gatewayProvision` | bool | false | 每任务一次性凭据（ephemeral harness，限时限额、用量独立台账；需 gatewayAdmin 同开） |

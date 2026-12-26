@@ -459,6 +459,9 @@ test('autoapprove 超时委托的成功路径：拍板窗口已过的卡按审�
     moveCardFile(port, id, 'running', 'awaiting-human');
     const line = (event) => fs.appendFileSync(path.join(port, '.dockmaster', 'state', 'logs', id, 'events.jsonl'), `${JSON.stringify({ ts: new Date(Date.now() - 5 * 60_000).toISOString(), ...event })}\n`);
     line({ type: 'gate_result', gate: 'npm_test', result: 'pass', head });
+    // B3 分级闸：超时委托合并要过 autoMergeEligible 资格复核——分类/纯度记录是原料，缺了 fail-closed
+    line({ type: 'gate_result', gate: 'scope_purity', result: 'pass' });
+    line({ type: 'gate_result', gate: 'change_classification', result: 'L0' });
     line({ type: 'review_verdict', verdict: 'approve', blockers: 0, suggestions: 1, notes: 0 });
     line({ type: 'awaiting_human', reason: 'human_gate' });
     const r = runOrch(port, ['autoapprove', '--timeout', '1']);

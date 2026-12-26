@@ -335,13 +335,17 @@ test('start 为仓库打开 rerere 与 zdiff3 冲突风格；任何作用域已�
 test('rebase 因非冲突原因停下（提交类 hook 失败）→ 不误报冲突、不当 rerere 已解：现场保留、退出码 1', () => {
   const port = makePort();
   try {
+    // 场景只在 apply 后端成立：CI 的 git ≥2.26 缺省 merge 后端，sequencer 自动 pick 不跑任何
+    // 提交类 hook，rebase 会一路成功（2026-12-25 CI 实证）；钉成 apply（git am 跑 pre-applypatch）
+    // 与本仓 git 2.23 的缺省一致，两侧行为对齐。键 2.22+ 才认识，旧 git 忽略即缺省 apply，无害。
+    gitIn(port, ['config', 'rebase.backend', 'apply']);
     const wt = startAndCommit(port, 'task-hook', 'a.txt');
     const head = gitIn(wt, ['rev-parse', 'HEAD']);
     commitFileOnBase(port, 'up.txt', 'u\n'); // 基准前进（与本卡不冲突）
     // 重放提交时提交类 hook 失败：没有未合并文件，却也不是 rerere 能续的场景
     const hooks = path.join(port, '.git', 'hooks');
     fs.mkdirSync(hooks, { recursive: true });
-    for (const hook of ['pre-commit', 'pre-applypatch']) { // merge 后端走 git commit、apply 后端走 git am，各认各的 hook
+    for (const hook of ['pre-commit', 'pre-applypatch']) { // apply 后端走 git am，认 pre-applypatch；pre-commit 留给未来 merge 后端场景
       fs.writeFileSync(path.join(hooks, hook), '#!/bin/sh\necho "hook rejected" >&2\nexit 1\n');
       fs.chmodSync(path.join(hooks, hook), 0o755);
     }

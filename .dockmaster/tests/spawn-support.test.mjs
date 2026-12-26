@@ -50,7 +50,7 @@ test('各后端的 spawn 实参：环境经 workerEnv 构造，没有 envPatch �
       assert.equal('ORCH_SCHED_LOCK_HELD' in env, false, `${name}：调度锁豁免标记不下传`);
       assert.equal('AGENTS_LARK_VERIFICATION_TOKEN' in env, false, `${name}：审批凭据不下传`);
       assert.equal(env.TIER_TOKEN, 'k', `${name}：tier 凭据照常透传`);
-      assert.ok(env.PATH, `${name}：其余环境保留`);
+      assert.ok(env.PATH ?? env.Path, `${name}：其余环境保留`); // Windows 的 process.env 键是 Path
     }
     // 此前没有 envPatch 时 options.env 不设、整份 process.env 靠继承——现在同样显式构造
     for (const env of [claudeSpawnInvocation('linux', [], { cwd: '/repo' }).options.env, codexSpawnInvocation('linux', 'codex', [], { cwd: '/repo' }).options.env, dshSpawnInvocation('linux', 'dsh', [], { cwd: '/repo' }).options.env]) {

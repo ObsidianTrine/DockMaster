@@ -78,7 +78,8 @@ export function makePort({ workflow = {}, files = {}, initialBranch = 'develop' 
  *     gate-plant-lock.flag 让这一轮门禁结束时在 worktrees/ 下落一把别人的活锁（「验证期间
  *     别的 finish 先拿到整合锁」——整合方等锁超时 die 的路径用）；gate-steal-batch.flag 让这一轮
  *     批验收尾时把批验现场锁换成别人（心跳陈旧）并把现场换成另一棵树（「等整合锁期间现场锁被
- *     接管」的路径用）；
+ *     接管」的路径用）；gate-commit-during.txt 写若干相对 worktree 的文件名，门禁在验证期间
+ *     把它们提交进当前分支（「验证期间 worktree 被推进」——单卡 finish 树校验用）；
  *   - gate-slow.flag 让门禁慢 1.5s（撑开并发窗口）。
  */
 export function writeGate(port) {
@@ -98,6 +99,14 @@ export function writeGate(port) {
       "  process.exit(3);",
       "}",
       "if (flag('gate-fail.flag')) process.exit(1);",
+      // 「验证期间 worktree 被推进」桩：门禁自己在 worktree 里提交一笔（gate 仍可绿）——
+      // 单卡 finish 的树校验（验证前后树必须相等）用
+      "for (const name of lines('gate-commit-during.txt')) {",
+      "  fs.mkdirSync(path.dirname(path.join(wt, name)), { recursive: true });",
+      "  fs.writeFileSync(path.join(wt, name), `committed by gate at ${new Date().toISOString()}\\n`);",
+      "  execFileSync('git', ['add', name], { cwd: wt, stdio: 'pipe' });",
+      "  execFileSync('git', ['commit', '-q', '-m', 'gate: commit during verification'], { cwd: wt, stdio: 'pipe' });",
+      "}",
       "if (flag('gate-fail-once.flag')) {",
       "  fs.rmSync(path.join(root, 'gate-fail-once.flag'));",
       "  console.log('gate: injected one-shot failure');",

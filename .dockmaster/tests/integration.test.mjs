@@ -51,6 +51,56 @@ test('finish：基准未前进时锁外验证后落钩，验证期间不持整�
   }
 });
 
+test('finish 树校验①：验证期间 worktree 被推进（testCmd 自己提交）→ 拒绝合并，基准 tip 未变', () => {
+  const port = makePort();
+  try {
+    const wt = startAndCommit(port, 'task-midcommit', 'a.txt');
+    const baseBefore = gitIn(port, ['rev-parse', 'develop']);
+    const wtHeadBefore = gitIn(wt, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(port, 'gate-commit-during.txt'), 'mid.txt\n');
+    const r = runFb(port, ['finish', 'task-midcommit']);
+    assert.notEqual(r.status, 0, `应当拒绝合并\n${r.out}`);
+    assert.match(r.out, /验证期间 worktree 被推进/);
+    assert.equal(gitIn(port, ['rev-parse', 'develop']), baseBefore, '基准分支 tip 未变');
+    assert.equal(fs.existsSync(path.join(port, 'mid.txt')), false, '验证期间提交的东西没有落基准');
+    assert.equal(fs.existsSync(path.join(port, 'a.txt')), false, '什么都没合入');
+    assert.equal(fs.existsSync(wt), true, 'worktree 保留（现场不销毁）');
+    assert.notEqual(gitIn(wt, ['rev-parse', 'HEAD']), wtHeadBefore, '门禁的提交留在分支上（现场原样）');
+  } finally {
+    cleanupPort(port);
+  }
+});
+
+test('finish 树校验③：合并落下的树与验证过的树不一致 → reset 回合并前基准 tip，未合入', () => {
+  const port = makePort();
+  try {
+    startAndCommit(port, 'task-badtrees', 'a.txt');
+    const baseBefore = gitIn(port, ['rev-parse', 'develop']);
+    // post-merge 钩子在合并提交之上再叠一笔——这是「merge 落下的树 ≠ 分支 tip 的树」唯一的现实途径
+    const hooks = path.join(port, '.git', 'hooks');
+    fs.mkdirSync(hooks, { recursive: true });
+    fs.writeFileSync(path.join(hooks, 'post-merge'), [
+      '#!/bin/sh',
+      'echo extra >> extra.txt',
+      'git add extra.txt',
+      'git commit -q -m "hook: extra commit on top of the merge"',
+      'exit 0',
+      '',
+    ].join('\n'));
+    fs.chmodSync(path.join(hooks, 'post-merge'), 0o755);
+    const r = runFb(port, ['finish', 'task-badtrees']);
+    assert.notEqual(r.status, 0, `应当发现树不一致并 die\n${r.out}`);
+    assert.match(r.out, /与验证过的树.*不一致|不一致——已还原/);
+    assert.match(r.out, /未合入/);
+    assert.equal(gitIn(port, ['rev-parse', 'develop']), baseBefore, '基准分支还原到合并前');
+    assert.equal(fs.existsSync(path.join(port, 'extra.txt')), false, '钩子的额外提交被 reset 丢弃');
+    assert.equal(fs.existsSync(path.join(port, 'a.txt')), false, '产出未合入');
+    assert.equal(fs.existsSync(path.join(port, '.git', 'MERGE_HEAD')), false, '主检出不残留 merge 态');
+  } finally {
+    cleanupPort(port);
+  }
+});
+
 test('finish：宿主只有 main 且未配置 baseBranch——自动创建集成分支 develop，产出落 develop', () => {
   const port = makePort({ initialBranch: 'main', workflow: { baseBranch: undefined } });
   try {

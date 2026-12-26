@@ -53,6 +53,7 @@
 │   ├── state/                     ← 状态面：唯一可写运行期，全 gitignore
 │   │   ├── queue/  logs/  specs/  drafts/  research/
 │   │   ├── release-proposals/  push-review/  notify-digest/
+│   │   ├── backups/                （init --force / migrate / upgrade 覆盖前的副本，按仓库相对路径存放）
 │   │   ├── audit/policy.jsonl  degraded.json
 │   │   └── .scheduler-lock.json  .run-*.lock
 │   │
@@ -118,7 +119,9 @@
 3. **写面收敛**：所有路径经 `scripts/orchestrator/paths.mjs` 解析，布局本身由 manifest 声明；
    搬目录只改声明，不改字面量。
 4. **升级可控**：`init upgrade` 只覆盖 `engine.*`，项目面永不删除；投影按 marker 判归属，
-   用户技能永不覆盖。
+   用户技能永不覆盖。升级是事务（备份到 `state/backups/` → 暂存校验 → 应用 → 新锁校验，失败回滚），
+   引擎删掉/改名的文件按宿主旧锁修剪，不在任何锁里的文件一律不动。
+   **备份只落 `state/backups/`**：`.dockmaster/` 根是契约面（I1），往里写 `*.bak` 会让宿主的引擎自测判红。
 5. **零冲突分发**：宿主已有一整套自己的 `.agents/` 时，DockMaster 安装不覆盖、不删除、
    不重排任何既有条目（唯一的交集是 `.agents/skills/dockmaster/` 这一个子目录）。
 
@@ -136,7 +139,9 @@
 未发行的开发史，不做迁移命令，也不读取旧路径。
 
 - 新项目：整目录拷贝 `.dockmaster/` 后跑 `node .dockmaster/scripts/init.mjs new`。
-- 存量宿主升级：`init upgrade --from <引擎源>` 只覆盖 `engine.*`，`project/` 永不覆盖。
+- 存量宿主升级：`init upgrade --from <引擎源>` 只覆盖 `engine.*`，`project/` 永不覆盖；事务化，
+  失败回滚，升级前副本在 `.dockmaster/state/backups/upgrade-<时间戳>/`（不入库），拒绝降级
+  （详见 [portability.md §6](portability.md)）。
 - 机器级 hook 安装位：`~/.dockmaster/hooks/`（旧 `~/.agents/hooks/` 安装需重跑
   `host-sync --install-machine` 迁移）。
 

@@ -6,7 +6,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "version": { "type": "number" },
+    "version": { "const": 1, "description": "配置版本（init 生成时写当前引擎支持的版本；引擎拒绝加载比它新的配置——那来自更新的引擎）" },
     "projectName": { "type": "string", "description": "展示名（通知/调度任务名）" },
     "baseBranch": { "type": "string", "description": "feature 分支的合并目标" },
     "baseBranches": { "type": "array", "items": { "type": "string" }, "description": "guard 保护的基准分支显式清单" },

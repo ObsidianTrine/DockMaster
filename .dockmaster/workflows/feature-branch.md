@@ -186,12 +186,14 @@ cp -r <Dockmaster 母仓>/.dockmaster .
 node .dockmaster/scripts/init.mjs new   # 四步闭环：项目面重置为骨架 / 清运行期 / 重建 workflow.json / 注册+投影
 node .dockmaster/scripts/init.mjs doctor # 自检（配置/host 漂移/可移植门禁/引擎锁），按提示补 testCmd/protectedPorts
 node .dockmaster/scripts/run-tests.mjs   # 引擎自测（node:test，零依赖）
-# 非交互（agent 代跑）：new 加 --defaults；要按问答重建 workflow.json 加 --force（自动备份 *.bak）
+# 非交互（agent 代跑）：new 加 --defaults；要按问答重建 workflow.json 加 --force（旧配置备份到 .dockmaster/state/backups/）
 ```
 
-已有 `.dockmaster/` 的宿主改用 `init upgrade --from <Dockmaster 母仓>`：只覆盖 `engine.*`，项目面永不删除。`.claude/` 不需要单独拷贝，由 `host-sync` 从 `.dockmaster/hosts/claude.json` 生成。
+已有 `.dockmaster/` 的宿主改用 `init upgrade --from <Dockmaster 母仓>`：只覆盖 `engine.*`，项目面永不删除。`.claude/` 不需要单独拷贝，由 `host-sync` 从 `.dockmaster/hosts/claude.json` 生成。`upgrade` 是**事务**：备份（`.dockmaster/state/backups/upgrade-<时间戳>/`，不入库）→ 暂存并按引擎源的锁校验 → 应用 → 用新锁校验 → 落锁，任一步失败回滚到升级前。旧锁里有、新锁里没有的陈旧引擎文件默认修剪（`--no-prune` 保留），不在任何锁里的文件不动；拒绝降级，`descriptorVersion` / `layout.version` 不同且没有迁移步骤时拒绝；结束自动跑一次 `doctor`（`--skip-doctor` 跳过）。先 `--dry-run` 看计划。
 
-引擎锁的基线规则：`init` / `new` / `upgrade` **只补缺、不重签**——锁文件缺失时才生成，已存在时只校验；漂移会被点名并留给 `doctor` 判红，重签只属于显式的 `refresh-lock`（人工确认引擎面改动之后）。`upgrade` 的基线取自引擎源自己的锁：引擎源改过未重签则拒绝升级，而不是把拷贝结果盖成新基线。
+配置校验是 fail-closed 的：`workflow.json` 里引擎不认识的**顶层键**会让所有引擎命令与 hook 拒绝加载（报错列出近似键），`version` 比引擎支持的新同样拒绝；嵌套对象里的未知键只告警。写错的键名不会被静默忽略——拿不准就先跑 `init doctor`。
+
+引擎锁的基线规则：`init` / `new` / `upgrade` **只补缺、不重签**——锁文件缺失时才生成，已存在时只校验；漂移会被点名并留给 `doctor` 判红，重签只属于显式的 `refresh-lock`（人工确认引擎面改动之后）。`upgrade` 的基线取自引擎源自己的锁：引擎源改过未重签则拒绝升级，而不是把拷贝结果盖成新基线。漂移报告**点名到文件**：`doctor` 对 missing / changed / extra 各列清单，`extra` 多半是引擎旧版本的遗骸（`upgrade` 按旧锁修剪）或宿主放进引擎目录的自有文件。
 
 只补 hook、连 `AGENTS.md` 都不想要时：`node .dockmaster/scripts/init.mjs --hooks-only`。
 
@@ -290,8 +292,9 @@ node .dockmaster/scripts/host-sync.mjs --install-machine
 node .dockmaster/scripts/init.mjs init [--defaults] [--force] [--dry-run]
 node .dockmaster/scripts/init.mjs migrate [--dry-run]   # 只补缺失键，不覆盖红线
 node .dockmaster/scripts/init.mjs profile [--json]      # 只看探测结果
-node .dockmaster/scripts/init.mjs doctor [--json]       # error 退出 1，可接 CI
-node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run]
+node .dockmaster/scripts/init.mjs doctor [--json]       # error 退出 1，可接 CI；锁漂移与配置错误点名
+node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run] [--no-prune] [--skip-doctor]
+                                                        # 事务化（失败回滚）+ 修剪陈旧引擎文件 + 版本门 + 结束自检
 node .dockmaster/scripts/portability-lint.mjs                 # 引擎项目字面量棘轮
 ```
 

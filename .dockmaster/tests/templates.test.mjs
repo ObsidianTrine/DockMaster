@@ -1,10 +1,10 @@
-// templates.test.mjs — 模板落盘与 AGENTS.md 代码格式节单测。
+// templates.test.mjs — 模板落盘、AGENTS.md 骨架与备份原语（scaffold.mjs）单测。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ensureTemplateFile, buildAgentsMd } from '../scripts/lib/scaffold.mjs';
+import { ensureTemplateFile, buildAgentsMd, backupFile } from '../scripts/lib/scaffold.mjs';
 
 function tmpRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'templates-'));
@@ -51,4 +51,29 @@ test('buildAgentsMd：声明 format 时包含代码格式节', () => {
   });
   assert.ok(md.includes('## 代码格式'));
   assert.ok(md.includes('.clang-format'));
+});
+
+test('backupFile：副本落在指定备份目录而不是原文件旁边（契约根不出现 .bak）；同一时间戳不互相覆盖', () => {
+  const repo = tmpRepo();
+  const file = path.join(repo, '.dockmaster', 'workflow.json');
+  const backupDir = path.join(repo, '.dockmaster', 'state', 'backups', 'config');
+  try {
+    assert.equal(backupFile(backupDir, file, 'x'), null, '原文件不存在 → null，且不建备份目录');
+    assert.equal(fs.existsSync(backupDir), false);
+
+    fs.writeFileSync(file, '{"version":1}');
+    const first = backupFile(backupDir, file, '20261226-101112-345');
+    assert.equal(first, path.join(backupDir, 'workflow.json.20261226-101112-345.bak'));
+    assert.equal(fs.readFileSync(first, 'utf8'), '{"version":1}');
+    assert.deepEqual(fs.readdirSync(path.join(repo, '.dockmaster')).sort(), ['state', 'templates', 'workflow.json'], '原文件旁边不得出现 .bak');
+
+    fs.writeFileSync(file, '{"version":2}');
+    const second = backupFile(backupDir, file, '20261226-101112-345');
+    assert.equal(second, path.join(backupDir, 'workflow.json.20261226-101112-345.2.bak'), '同一时间戳的第二次备份追加序号');
+    assert.equal(fs.readFileSync(first, 'utf8'), '{"version":1}', '前一份备份不被覆盖');
+
+    assert.match(path.basename(backupFile(backupDir, file)), /^workflow\.json\.\d{8}-\d{6}-\d{3}(\.\d+)?\.bak$/, '缺省时间戳形态 YYYYMMDD-HHMMSS-mmm');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });

@@ -49,6 +49,8 @@
       ".dockmaster/workflows/orch-ecosystem.md",
       ".dockmaster/workflows/release.md",
       ".dockmaster/conventions/spec-review.md",
+      ".dockmaster/conventions/docs-style.md",
+      ".dockmaster/conventions/docs-writing.md",
       ".dockmaster/skills/dockmaster/",
       ".dockmaster/docs/ai-pipeline-guide.md",
       ".dockmaster/docs/design-orchestrator.md",

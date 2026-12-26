@@ -38,7 +38,7 @@ test('events 域：中文子串命中，行号与任务归属正确', (t) => {
   assert.equal(total, 1);
   assert.equal(hits[0].task, 'fix-a');
   assert.equal(hits[0].lineNo, 2);
-  assert.match(hits[0].file, /logs\/fix-a\/events\.jsonl$/);
+  assert.match(hits[0].file, /logs[\\/]fix-a[\\/]events\.jsonl$/); // Windows 返回反斜杠路径
 });
 
 test('cards 域：队列卡命中（scope=cards 时不扫 events）', (t) => {
@@ -47,7 +47,7 @@ test('cards 域：队列卡命中（scope=cards 时不扫 events）', (t) => {
   fs.writeFileSync(path.join(repo, '.dockmaster', 'state', 'queue', 'merged', 'fix-a.md'), '---\nid: fix-a\n---\n\n# 目标\n修复导出表头问题\n');
   const onlyCards = searchMemory(repo, '表头', { scope: 'cards' });
   assert.equal(onlyCards.total, 1);
-  assert.match(onlyCards.hits[0].file, /queue\/merged\/fix-a\.md$/);
+  assert.match(onlyCards.hits[0].file, /queue[\\/]merged[\\/]fix-a\.md$/);
   const all = searchMemory(repo, '表头');
   assert.equal(all.total, 2); // cards + events 双域
 });
@@ -57,7 +57,7 @@ test('research 域：递归扫描子目录 brief', (t) => {
   fs.writeFileSync(path.join(repo, '.dockmaster', 'state', 'research', 'nested', 'memory-survey.md'), '调研结论：三层记忆范式\n');
   const { hits } = searchMemory(repo, '范式', { scope: 'research' });
   assert.equal(hits.length, 1);
-  assert.match(hits[0].file, /research\/nested\/memory-survey\.md$/);
+  assert.match(hits[0].file, /research[\\/]nested[\\/]memory-survey\.md$/);
 });
 
 test('权重排序：多命中行排前；mtime 新者先', (t) => {

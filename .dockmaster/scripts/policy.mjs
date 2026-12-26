@@ -827,14 +827,24 @@ function isDirectoryUnder(cwd, rel) {
  */
 function scriptBaselineVerdict(head, target, { sessionCwd, top, declared }) {
   const abs = path.isAbsolute(target) ? target : path.resolve(sessionCwd, target);
-  // 路径归属交给 git 自己判，不在 Node 侧做任何字符串比对：脚本目录既当 git 的 -C cwd，又用
-  // `<rev>:./<文件>` 让 git 按它自己的 cwd 解析（解释器对相对路径的解析与此一致）。Windows 上
-  // os.tmpdir() 可能是 8.3 短名而 --show-toplevel 输出长名，Node 侧比对会恒失配。
+  // HEAD 基线查询交给 git 按脚本目录自行解析：`git -C <脚本目录>` + `<rev>:./<文件>`，
+  // 解释器对相对路径的解析与此一致。仓库归属判定用两层，缺一即「仓库外」：
+  //   ① git 自己判——脚本目录的 --show-toplevel 必须命中会话仓（嵌套仓 toplevel 不同 → 外部）；
+  //   ② Node 侧 realpath.native 包含兜底——toplevel 字符串相等可能被运行环境骗过
+  //     （2026-12-25 CI Windows runner 实证：非仓库的 tmpdir 兄弟目录拿到了与会话仓相同的
+  //     toplevel 输出，误入 untracked 分支）；realpath.native 顺带把 8.3 短名 / 分隔符 / 大小写
+  //     形态归一，避开裸字符串比对的恒失配问题。
   const scriptDir = path.dirname(abs);
   const scriptName = path.basename(abs);
   const gitOut = (args) => spawnSync('git', ['-C', scriptDir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const scriptTop = gitOut(['rev-parse', '--show-toplevel']);
-  if (scriptTop.status !== 0 || !scriptTop.stdout.trim() || scriptTop.stdout.trim() !== top) {
+  const realOf = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
+  const sessionRoot = realOf(top);
+  const scriptRoot = scriptTop.status === 0 && scriptTop.stdout.trim() ? realOf(scriptTop.stdout.trim()) : null;
+  const scriptDirReal = realOf(scriptDir);
+  const sameRepo = scriptRoot && sessionRoot && scriptRoot === sessionRoot;
+  const contained = scriptDirReal && sessionRoot && (scriptDirReal === sessionRoot || scriptDirReal.startsWith(`${sessionRoot}${path.sep}`));
+  if (!sameRepo || !contained) {
     // 不在任何仓库，或落在另一个（嵌套的）仓库里——会话仓库的 HEAD 管不到它
     if (declared) return null;
     return scriptDeny(head, target, 'interpreter-script-outside', '不在会话仓库内', '把脚本挪进仓库并提交后再执行');

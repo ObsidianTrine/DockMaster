@@ -32,6 +32,10 @@ export function makePort({ workflow = {}, files = {}, initialBranch = 'develop' 
   gitIn(port, ['symbolic-ref', 'HEAD', `refs/heads/${initialBranch}`]);
   gitIn(port, ['config', 'user.email', 'port@local']);
   gitIn(port, ['config', 'user.name', 'port-test']);
+  // CI 的 Windows runner 全局开 autocrlf，rerere 回放/检出的文件会被行尾污染（LF→CRLF），
+  // 引擎按字节比对断言全挂（2026-12-25 CI 实证）——港口内钉死 LF，与 macOS/Linux 一致。
+  gitIn(port, ['config', 'core.autocrlf', 'false']);
+  gitIn(port, ['config', 'core.eol', 'lf']);
   fs.mkdirSync(path.join(port, '.dockmaster'), { recursive: true });
   fs.cpSync(path.join(REPO, '.dockmaster', 'scripts'), path.join(port, '.dockmaster', 'scripts'), { recursive: true });
   fs.mkdirSync(path.join(port, '.dockmaster', 'workflows'), { recursive: true });

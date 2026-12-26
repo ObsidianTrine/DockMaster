@@ -19,6 +19,7 @@ import { isAlive } from './kill-tree.mjs';
 import { appendFleetEvent } from './weather.mjs';
 import { childEnvForHeldLock } from './run-lock.mjs';
 import { globalStopGatePath } from './stop.mjs';
+import { budgetGateSync } from './ledger.mjs';
 import { scanBlockedCards, pickAutoResumeCandidates, withAutoResumedAt, autoResumedAtNow, lifetimeCapRejections, scanRunningCards, partitionRunningOrphans, classifyOrphan, pickOrphanResumeCandidates } from './autoresume.mjs';
 import { log, engineArgs, worktreeCommitsAhead, worktreePath, cleanupOrphanWorker } from '../orchestrator.mjs';
 
@@ -62,6 +63,14 @@ export function autoResumePass(repoRoot, root, cfg, opts) {
   }
   if (readDegraded(repoRoot)) {
     log('⏸ drift 降级期间自动续暂停（降级 = 全人工）——blocked 卡等人工 resume。');
+    return [];
+  }
+  // ---- B2 日预算闸（sync 派发点）：自动续 spawn resume 子进程 = 派发——超限即暂停。
+  // 成本口径吃 30s 内 async budgetGate 缓存（调度入口都在紧邻的派发前跑过），无新鲜缓存
+  // 且配了成本上限 = fail-closed（宁停勿烧）。
+  const bgAutoResume = budgetGateSync(repoRoot, cfg);
+  if (!bgAutoResume.ok) {
+    log(`⛔ 每日预算闸：${bgAutoResume.reason}——自动续暂停（在途任务不受影响）。`);
     return [];
   }
   const { candidates, unreadable, total } = scanBlockedCards(repoRoot, root);
@@ -131,6 +140,12 @@ export function orphanHealPass(repoRoot, root, cfg, opts) {
     return empty;
   }
   if (readDegraded(repoRoot)) return empty; // 降级 = 全人工：状态归位也一并等人工（现场保持原样）
+  // ---- B2 日预算闸（sync 派发点）：自动续与落位归位同通道——超限即暂停（口径同 autoResumePass）。
+  const bgHeal = budgetGateSync(repoRoot, cfg);
+  if (!bgHeal.ok) {
+    log(`⛔ 每日预算闸：${bgHeal.reason}——孤儿自愈暂停（在途任务不受影响）。`);
+    return empty;
+  }
   const { candidates, unreadable, total } = scanRunningCards(repoRoot, root);
   if (total === 0) return empty;
   if (unreadable.length) {

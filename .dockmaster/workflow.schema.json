@@ -101,6 +101,15 @@
     "review": { "$ref": "#/$defs/engine" },
     "tiers": { "type": "object", "additionalProperties": { "type": "object" }, "description": "任务等级 → tokenEnv/workerModel；键名即卡面 tier 值" },
     "budgetProfiles": { "type": "object", "additionalProperties": { "type": "object" }, "description": "按引擎的预算校准表（只认 max_* 正整数键）" },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dailyTokensBillable": { "type": "number", "exclusiveMinimum": 0, "description": "全局日预算软闸：全部任务当日可计费 token 上限（超限只停新派发、在途继续；缺省不设上限）" },
+        "dailyCostUsd": { "type": "number", "exclusiveMinimum": 0, "description": "全局日预算软闸：当日成本 USD 上限（网关实测价优先，事件账×价目估算回落；都不可测 = fail-closed 停新派发；缺省不设上限）" }
+      },
+      "description": "全局日预算闸（T-6）：软闸——超限只停新派发，按日去重通报 + fleet 事件 budget_gate"
+    },
     "scheduling": { "type": "object", "description": "调度并发（maxWorkers 等）" },
     "watchdog": { "type": "object", "description": "看门狗模式/模型（mode: observe|actuate）" },
     "autopilot": { "type": "object", "description": "自动提交闸门（enabled 等）" },

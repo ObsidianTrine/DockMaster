@@ -73,6 +73,24 @@ function readPricingCache(repoRoot) {
   return null;
 }
 
+/** 价目缓存直读（ledger.mjs 的事件账成本估算通道用）：无缓存/损坏返回 null。 */
+export function readPricingTable(repoRoot) {
+  const cached = readPricingCache(repoRoot);
+  return cached ? cached.prices : null;
+}
+
+/**
+ * 价目表的粗混合单价（USD / 百万 token）：各模型 (input+output)/2 的均值。事件账的
+ * budget_snapshot 没有模型归属，逐模型精确计价不可得——粗估只用于日预算软闸的回落通道，
+ * 方向偏保守（均值含输出价，通常高于以输入为主的实际混合价 → 更早触闸 = 宁可高估）。
+ * 空表/无有效条目返回 null（不可估算，调用方 fail-closed）。
+ */
+export function blendedPricePerMillion(prices) {
+  const vals = Object.values(prices ?? {}).filter((p) => p && Number.isFinite(p.input) && Number.isFinite(p.output));
+  if (!vals.length) return null;
+  return vals.reduce((s, p) => s + (p.input + p.output) / 2, 0) / vals.length;
+}
+
 function writePricingCache(repoRoot, fetchedAt, prices) {
   try {
     fs.mkdirSync(path.dirname(pricingCachePath(repoRoot)), { recursive: true });

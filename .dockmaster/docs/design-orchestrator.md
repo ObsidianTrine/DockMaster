@@ -226,7 +226,9 @@ pending/ ──run──► running/ ──worker完成──► reviewing/ ─�
 - **调试子循环与审查修复子循环计数独立**：测试失败重跑计 `debug_iteration`（上限 `max_test_iterations`），审查阻塞返工计 `review_iteration`（上限 `max_review_iterations`）——两者语义不同，混用一个计数会把"代码没写对"和"审查标准没满足"搅在一起，且熔断原因无法区分。
 - **崩溃恢复（两个方向都覆盖）**：
   - *worker 死了*（编排器在、worker PID 不存活）：读 `events.jsonl` + worktree `NOTES.md` 生成恢复摘要，提示操作者选择 `resume`（新 worker 带恢复上下文续做）或 `abandon`（按 worktree-rescue 流程清理，不自动删 worktree）。
-  - *编排器死了、worker 还活着*（孤儿 worker）：孤儿会继续烧预算——`resume`/`run` 启动时先按 `events.jsonl` 里 `worker_spawned` 记录的 PID 检查进程是否仍存活，存活则**先杀掉整棵进程树**（见 6.9 killTree）再走恢复流程，绝不带着旧 worker 并行开新 worker。
+  - *编排器死了、worker 还活着*（孤儿 worker）：孤儿会继续烧预算——`resume`/`run` 启动时先按 `events.jsonl` 里 `worker_spawned` 记录的 PID 检查进程是否仍存活，存活则**先杀掉整棵进程树**（见 6.9 killTree）再走恢复流程，绝不带着旧 worker 并行开新 worker。孤儿自愈的扫描范围含 `reviewing/`（审查段硬崩的卡同源自愈），落位 blocked 前先杀仍存活的孤儿进程树。
+
+**急停（stop 命令）**：单卡闸 `state/.stop-<task-id>`、全局闸 `state/.stop`。不变量：**全局闸存在 ⇒ 引擎不派发任何 worker**（run / run --next / drain / watch / sail / nightly --auto / scan --run / autoresume / orphan-heal 全派发点检查，显式人工 run 也先解除）。run 进程靠闸文件轮询（≤5s，Windows 可用）+ POSIX 信号（SIGINT/SIGTERM/SIGHUP，win32 另有 SIGBREAK）双通路收敛：`stopped` 事件（带 by/signal）→ 卡迁 `blocked/`（reason=stopped，autoresume 永不自动续跑）→ 通知一次；在跑 worker 进程树一并终止，父进程死亡不再留下烧钱的孤儿。`stop --all` 对 running/ 与 reviewing/ 的每张卡发 SIGTERM 或直接 killTree 孤儿。
 
 ### 6.3 事件日志
 
@@ -397,7 +399,9 @@ worker 报告 done
 | 审查返工 | review_iteration 计数 > max_review_iterations | blocked |
 | 权限墙 | worker 会话权限拒绝满 2 次 | 判 stuck → blocked |
 
-所有熔断写 `circuit_breaker` 事件（计数器/状态迁移类事件逐条 fsync，崩溃不丢熔断依据），任务卡转 `blocked/` 并附原因，**永不静默重试烧钱**。
+所有熔断写 `circuit_breaker` 事件（计数器/状态迁移类事件逐条 fsync，崩溃不丢熔断依据），任务卡转 `blocked/` 并附原因，**永不静默重试烧钱**。熔断在**循环顶、worker close 后、审查 spawn 前、合并闸前**四处检查——wall 在门禁/审查段到期不再白烧 reviewer、不再审查完就自动合并；审查段被熔断杀掉的 reviewer 记 `circuit_breaker`，不误报 `review_engine_failed`。轮次用尽（claude stream-json `result.subtype=error_max_turns`）= `circuit_breaker {reason:'max_turns'}` 确定性终态，不进瞬时故障自动续跑通道。卡面 `max_tokens` 是**整张卡**的上限：resume 以事件账最终用量作基线（Budget.seedBaseline 跨续跑累计）。
+
+**全局日预算软闸（ledger.mjs）**：`workflow.json` 的 `budget.dailyTokensBillable / budget.dailyCostUsd` 按本地日汇总全部任务事件账的可计费 token（budget_snapshot 增量游走，跨 run 重锚全记），超限只停**新派发**（在途继续）、按日去重发通知 + fleet 事件 `budget_gate`。成本口径三通道：网关实测价（measureFuel）→ 事件账 token × 价目粗估 → 都不可测且只配了成本上限 = fail-closed 停新派发（不变量：配置了每日上限就一定量得出、量不出就停）；配了 `dailyTokensBillable` 则以 token 为准。无人值守命令默认有界：`watch --max-cycles` 缺省 96，`inf` 仅在配置了任一每日上限时允许。
 
 **token 口径（双轨）**：stream-json 的 usage 含 `input_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` / `output_tokens`（anthropic 语义：三输入字段不相交，总输入 = 前三者之和）。**旧口径** `tokensIn` = 前三者之和 + `tokensOut`，字段与历史事件兼容、继续落盘（stats / 交接油量回落路径仍用）。**可计费口径** `billable` = (tokensIn − 缓存读) + `tokensOut`：max_tokens 熔断与低油量告警改用它——网关缓存读占大头，旧口径下预算虚胖（熔断形同虚设）；缓存写与输出是真实成本、保留在 billable 内。`budget_snapshot` 事件另发 `tokens_billable` 与 `tokens_cache_read`（缓存读单列观测）；旧事件无拆分字段时 billable 退化为旧口径（熔断不放松也不误伤）。`budgetProfiles.max_tokens` 的语义为可计费口径。Budget 会话级记账（committed + sessionMax）修跨 fixup 会话的漏计。
 
@@ -525,7 +529,7 @@ worker 报告 done
 
 **注入面三重防线**：
 1. **内容消毒**：`sanitize()` 把扫描到的文本压平——控制字符删除、空白折叠、命令/模板结构字符（反引号、`<>|;${}`）替换、截断 200 字符——信号内容进任务卡（→ worker prompt）时无法携带指令结构；
-2. **巡检不自动 run**：scan 只生成卡（created_by: scanner），是否 run 由人工决定——注入内容最多躺在 pending 里，永远到不了 worker（例外：`scan --run` 只对机器信号卡（audit/testfail）立即发起闭环，合并仍人工——自动 run 的风险被分级闸门兜住；TODO 类语义信号易误判，仍留人工）；
+2. **巡检不自动 run**：scan 只生成卡（created_by: scanner），是否 run 由人工决定——注入内容最多躺在 pending 里，永远到不了 worker（例外：`scan --run` 只对机器信号卡（audit/testfail）立即发起闭环，合并仍人工——自动 run 的风险被分级闸门兜住；TODO 类语义信号易误判，仍留人工；急停闸与每日预算闸生效时不自动 run，提案留 drafts 等人工/次日）；
 3. **gate 缺省 L3**：巡检卡一律走人工合并闸门。
 
 卡 id 按内容哈希稳定：信号不变 → 重复巡检自然去重；信号变化（新增/修改）→ 新卡。nightly 定时由外部 cron 调用，orchestrator 不引入常驻进程。
@@ -611,6 +615,7 @@ CLI 面（`node .dockmaster/scripts/orchestrator.mjs <cmd>`，完整子命令速
 | `stats` / `follow <task-id>` | 观测汇总 / 跟踪任务时间线 |
 | `release-propose` | 发版提案（盘点 + semver 定档 + CHANGELOG 草稿） |
 | `sail` / `watch` / `nightly` / `schedule` | 自主航行族（见 orch-autonomy.md） |
+| `stop <task-id>` / `stop --all` / `stop --clear` | 急停：单卡 / 全局闸 + 解除（见 §6.2「急停」） |
 
 ---
 

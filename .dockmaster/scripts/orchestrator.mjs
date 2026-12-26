@@ -1001,6 +1001,7 @@ export async function cmdRun(repoRoot, taskId, opts) {
       // 心跳被判定失联（本进程真死过/挂起超阈值）或锁文件换主时，taskLockLost 置位。任何
       // continue/重试路径都先过这里，按既有 blocked 口径收敛（此时卡必在 running/）。
       if (taskLockLost(repoRoot, taskId)) {
+        moveCard(root, taskId, 'running', 'blocked');
         appendEvent(qdir, 'blocked', { reason: 'task_lock_lost' });
         archiveIncident(repoRoot, taskId, root, qdir, '任务锁被接管（本进程心跳失联或锁已易主）');
         await settleNotify(repoRoot, taskId, 'blocked', '任务锁被接管——本进程停止驱动，避免双写');

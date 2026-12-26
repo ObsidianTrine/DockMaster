@@ -7,6 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
 import {
   evaluateCommand,
   shellWords,
@@ -32,9 +34,10 @@ import {
   escapeHatchEnvNames,
   isEscapeHatchName,
   worktreesDirRel,
+  hookIntegrityVerdict,
 } from '../scripts/policy.mjs';
 import { releaseHatches } from '../scripts/workflow-config.mjs';
-import { makePort, cleanupPort } from './helpers/port.mjs';
+import { makePort, cleanupPort, gitIn } from './helpers/port.mjs';
 
 /** 临时 git 仓库（可指定哪些文件已提交）。 */
 function gitRepo(files = {}) {
@@ -1668,5 +1671,32 @@ test('不传会话上下文 = 既有行为逐字不变：相对路径写目标�
     assert.equal(evaluateCommand('npm test > out.log 2>&1', { autonomous: true, sessionCwd: fx.wt }).allowed, true);
   } finally {
     fx.dispose();
+  }
+});
+
+test('hookIntegrityVerdict：hook 以 worktree 副本运行时以主仓副本为基线（不再比 worktree 自己的 git HEAD——worker 可先提交再自证）', () => {
+  const port = makePort();
+  try {
+    // 港里没有装 hooks（makePort 只拷 scripts）：先补上并提交进主检出，再建 worktree（worktree 里才有同名副本）
+    fs.cpSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hooks'), path.join(port, '.dockmaster', 'hooks'), { recursive: true });
+    gitIn(port, ['add', '-A']);
+    gitIn(port, ['commit', '-q', '-m', 'install hooks']);
+    const wt = path.join(port, '.dockmaster', 'worktrees', 'hi-1');
+    const added = spawnSync('git', ['worktree', 'add', '-q', '-b', 'feature/hi-1', wt], { cwd: port, encoding: 'utf8' });
+    assert.equal(added.status, 0, added.stderr);
+    const hookInWt = path.join(wt, '.dockmaster', 'hooks', 'policy-worker.mjs');
+    assert.equal(hookIntegrityVerdict(hookInWt, wt), null, '与主仓副本逐字节一致：放行');
+    // worktree 里改掉 policy.mjs 并提交：按 worktree 的 git HEAD 它是「干净」的，按主仓副本它不一致 → 拦
+    const policyInWt = path.join(wt, '.dockmaster', 'scripts', 'policy.mjs');
+    fs.appendFileSync(policyInWt, '\n// tampered in worktree\n');
+    gitIn(wt, ['add', '-A']);
+    gitIn(wt, ['commit', '-q', '-m', 'tamper policy in worktree']);
+    const v = hookIntegrityVerdict(hookInWt, wt);
+    assert.equal(v?.rule, 'hook-tamper');
+    assert.match(v.reason, /与会话主仓里的副本不一致/);
+    // 主仓锚定的 hook（claude / dsh 的正常路径）无需自检
+    assert.equal(hookIntegrityVerdict(path.join(port, '.dockmaster', 'hooks', 'policy-worker.mjs'), wt), null);
+  } finally {
+    cleanupPort(port);
   }
 });

@@ -127,6 +127,10 @@ function hatchAssignment({ seg, words, from, to, envPrefix }) {
   return null;
 }
 
+/** hook 事件里的 shell 工具名（Claude Code 的 Bash / PowerShell，zcode 的 Bash，dsh 桥的 bash / pwsh）：
+ *  这些工具的事件缺 tool_input.command 即畸形事件，fail-closed；别的事件名不归 shell 红线管。 */
+export const SHELL_TOOL_RE = /^(?:Bash|PowerShell|Shell|bash|pwsh)$/i;
+
 /** 自治会话里逃生口的裁决（hatch-in-autonomous）。 */
 function hatchInAutonomousVerdict(name) {
   return {
@@ -163,8 +167,18 @@ export function worktreesDirRel() {
  * @param {{ cwd?: string, env?: Record<string, string|undefined>, envPrefix?: string, worktreesDir?: string }} [p]
  */
 export function sessionIsAutonomous({ cwd, env = process.env, envPrefix, worktreesDir } = {}) {
-  const prefix = envPrefix ?? loadWorkflowConfig().envPrefix;
-  if (env?.[autonomousSessionEnvName(prefix)] === '1') return true;
+  // workflow.json 损坏时 loadWorkflowConfig 会抛——hook 里抛出去就是以崩溃码退出（= 放行）。这里自己兜住：
+  // 前缀取不到就按任意前缀认标记（标记的后缀是固定的），cwd 信号不依赖配置。
+  let prefix = envPrefix;
+  if (!prefix) {
+    try {
+      prefix = loadWorkflowConfig().envPrefix;
+    } catch {
+      prefix = null;
+    }
+  }
+  const marker = autonomousSessionEnvName(prefix ?? 'AGENTS');
+  if (prefix ? env?.[marker] === '1' : Object.entries(env ?? {}).some(([k, v]) => k.endsWith('_AUTONOMOUS_SESSION') && v === '1')) return true;
   const dir = String(cwd ?? '').trim();
   if (!dir) return false;
   const rel = String(worktreesDir ?? worktreesDirRel()).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -847,7 +861,7 @@ export function interpreterInlineVerdict(seg) {
  * 会话不在 git 仓库（无基线）时整体跳过——与 scriptsTamperVerdict 同口径（测试临时目录零回归）。
  * @returns {null | {allowed:false, rule:string, reason:string, advice:string}}
  */
-export function interpreterScriptVerdict(cmd, sessionCwd, cfg = loadWorkflowConfig()) {
+export function interpreterScriptVerdict(cmd, sessionCwd, cfg = loadWorkflowConfig(), { autonomous = false } = {}) {
   const { words } = shellWords(cmd);
   if (!words.length) return null;
   const { i } = envPrefixSpan(words, 0);
@@ -871,16 +885,19 @@ export function interpreterScriptVerdict(cmd, sessionCwd, cfg = loadWorkflowConf
     .map((e) => String(e).trim());
   const whole = String(cmd ?? '').trim();
   const isDeclared = declared.some((e) => whole === e || whole.startsWith(`${e} `));
+  // 会话仓库（脚本基线的锚）：非自治会话里定位不到就跳过校验（测试临时目录零回归）；自治会话里
+  // 定位不到 = 建立不了基线，fail-closed
+  if (!sessionCwd) return autonomous ? noScriptBaselineVerdict('会话 cwd 未知') : null;
+  const topProbe = gitToplevelProbe(sessionCwd);
+  if (!topProbe.top) return autonomous ? noScriptBaselineVerdict(topProbe.error ?? '会话 cwd 不在 git 仓库内') : null;
+  const top = topProbe.top;
   if (isNpx) {
     // 声明的验证命令（如 `npx vitest run`）包名由配置担保；其余 npx 的目标包必须是已声明依赖
-    return isDeclared ? null : npxPackageVerdict(head, rest, sessionCwd);
+    return isDeclared ? null : npxPackageVerdict(head, rest, top);
   }
   // -m/--module（python -m pytest 等）：跑的是已安装模块，worker 在 worktree 里装不了模块
   // （npm install 会被 scriptsTamperVerdict 与网络面挡住），不构成「现写现跑」旁路 → 放行。
   if (rest.some((t) => t === '-m' || t === '--module')) return null;
-  if (!sessionCwd) return null;
-  const top = gitToplevel(sessionCwd);
-  if (!top) return null; // 非仓库会话：无基线可校验，跳过（测试临时目录零回归）
   if (shellLike) {
     // shell：第一个位置参数就是要执行的脚本（-c <文本> 的载荷由文本层递归评估，这里不管）
     if (rest[0] !== undefined && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(rest[0])) return null;
@@ -904,11 +921,9 @@ export function interpreterScriptVerdict(cmd, sessionCwd, cfg = loadWorkflowConf
 }
 
 /** npx / bunx / pnpmx 的目标包必须是会话仓库 package.json 里声明的依赖；无 package.json → deny。 */
-function npxPackageVerdict(head, rest, sessionCwd) {
+function npxPackageVerdict(head, rest, top) {
   const pkg = rest.find((t) => !t.startsWith('-'));
   if (!pkg) return null; // npx --version 等
-  const top = sessionCwd ? gitToplevel(sessionCwd) : null;
-  if (!top) return null; // 非仓库会话：无基线可校验，跳过
   const pkgJsonPath = path.join(top, 'package.json');
   if (!fs.existsSync(pkgJsonPath)) {
     return {
@@ -972,7 +987,7 @@ function scriptBaselineVerdict(head, target, { sessionCwd, top, declared }) {
   //     形态归一，避开裸字符串比对的恒失配问题。
   const scriptDir = path.dirname(abs);
   const scriptName = path.basename(abs);
-  const gitOut = (args) => spawnSync('git', ['-C', scriptDir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const gitOut = (args) => spawnSync('git', ['-C', scriptDir, ...args], { encoding: 'utf8', timeout: GIT_EVIDENCE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
   const scriptTop = gitOut(['rev-parse', '--show-toplevel']);
   const realOf = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
   const sessionRoot = realOf(top);
@@ -1055,11 +1070,13 @@ export function triggersScriptExecGuard(cmd, cfg = loadWorkflowConfig()) {
 function headDiffState(repoDir, pathspecs) {
   const probe = spawnSync('git', ['-C', repoDir, 'rev-parse', '--verify', 'HEAD'], {
     encoding: 'utf8',
+    timeout: GIT_EVIDENCE_TIMEOUT_MS,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (probe.status !== 0) return 'no-baseline';
   const r = spawnSync('git', ['-C', repoDir, 'diff', '--quiet', 'HEAD', '--', ...pathspecs], {
     encoding: 'utf8',
+    timeout: GIT_EVIDENCE_TIMEOUT_MS,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (r.status === 0) return 'clean';
@@ -1067,18 +1084,37 @@ function headDiffState(repoDir, pathspecs) {
   return 'error';
 }
 
-/** 会话 cwd 所属仓库的 toplevel；不在 git 仓库返回 null。 */
-function gitToplevel(cwd) {
+/** hook 内全部 git 取证的超时：hook 卡死不能堵死会话；超时按取证失败处理（自治会话 fail-closed，非自治保持既有容错）。 */
+const GIT_EVIDENCE_TIMEOUT_MS = 5000;
+
+/** 会话 cwd 所属仓库的 toplevel：{ top, error }——top 为 null 时 error 说明原因（git 不可用 / 超时 /
+ *  不在仓库内）。非自治调用方只要 top（gitToplevel），自治会话据 error fail-closed。 */
+function gitToplevelProbe(cwd) {
+  if (!cwd) return { top: null, error: '会话 cwd 未知' };
+  let r;
   try {
-    const r = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const top = (r.stdout ?? '').trim();
-    return r.status === 0 && top ? top : null;
-  } catch {
-    return null;
+    r = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: GIT_EVIDENCE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    return { top: null, error: `git 取证失败（${e?.message ?? e}）` };
   }
+  if (r.error) return { top: null, error: r.error.code === 'ETIMEDOUT' ? `git rev-parse 超时（${GIT_EVIDENCE_TIMEOUT_MS}ms）` : `git 不可用（${r.error.code ?? r.error.message}）` };
+  const top = (r.stdout ?? '').trim();
+  return r.status === 0 && top ? { top, error: null } : { top: null, error: '会话 cwd 不在 git 仓库内' };
+}
+
+/** 会话 cwd 所属仓库的 toplevel；定位不到（不在 git 仓库 / git 不可用 / 超时）返回 null。 */
+function gitToplevel(cwd) {
+  return gitToplevelProbe(cwd).top;
+}
+
+/** 自治会话里建立不了脚本基线（cwd 未知 / git 不可用或超时 / 不在仓库内）的 fail-closed 裁决。 */
+function noScriptBaselineVerdict(why) {
+  return {
+    allowed: false,
+    rule: 'script-baseline-unavailable',
+    reason: `${why}——建立不了「脚本已提交进 HEAD 且未被再改动」的基线，自治会话按 fail-closed 拒绝执行（非自治会话跳过基线校验）`,
+    advice: '确认 git 可用、会话 cwd 在仓库内之后重试。',
+  };
 }
 
 /** 会话 cwd 所在仓库的「主仓根」：linked worktree 经 --git-common-dir 解析到主 .git；
@@ -1087,6 +1123,7 @@ export function mainRepoRootOf(cwd) {
   try {
     const r = spawnSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'], {
       encoding: 'utf8',
+      timeout: GIT_EVIDENCE_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const common = (r.stdout ?? '').trim();
@@ -1110,11 +1147,13 @@ const sameDir = (a, b) => {
  * 按 blob 比对而不走 `git diff`：后者依赖 index 的 stat 缓存，`git update-index --assume-unchanged |
  * --skip-worktree` 能让改过的文件看起来没变。
  */
-export function scriptsTamperVerdict(sessionCwd) {
-  if (!sessionCwd) return null;
-  const top = gitToplevel(sessionCwd);
-  if (!top) return null; // 非仓库会话（测试临时目录等）：无基线可校验，跳过
-  if (gitStr(top, ['rev-parse', '--verify', '--quiet', 'HEAD']) === null) return null; // 未出生 HEAD：无基线
+export function scriptsTamperVerdict(sessionCwd, { autonomous = false } = {}) {
+  // 非自治会话：定位不到会话仓库 / 未出生 HEAD 就跳过（测试临时目录零回归）；自治会话：建立不了基线即拒
+  if (!sessionCwd) return autonomous ? noScriptBaselineVerdict('会话 cwd 未知') : null;
+  const topProbe = gitToplevelProbe(sessionCwd);
+  if (!topProbe.top) return autonomous ? noScriptBaselineVerdict(topProbe.error ?? '会话 cwd 不在 git 仓库内') : null;
+  const top = topProbe.top;
+  if (gitStr(top, ['rev-parse', '--verify', '--quiet', 'HEAD']) === null) return autonomous ? noScriptBaselineVerdict('无法读取会话仓库的 HEAD') : null;
   const tampered = ['package.json', '.npmrc'].find((rel) => {
     if (!fs.existsSync(path.join(top, rel))) return false;
     const committed = gitStr(top, ['rev-parse', '--verify', '--quiet', `HEAD:./${rel}`]);
@@ -1131,7 +1170,7 @@ export function scriptsTamperVerdict(sessionCwd) {
 /** git 命令的 stdout（trim）；非 0 退出返回 null。 */
 function gitStr(repoDir, args) {
   try {
-    const r = spawnSync('git', ['-C', repoDir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const r = spawnSync('git', ['-C', repoDir, ...args], { encoding: 'utf8', timeout: GIT_EVIDENCE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
     return r.status === 0 ? r.stdout.trim() : null;
   } catch {
     return null;
@@ -1139,10 +1178,12 @@ function gitStr(repoDir, args) {
 }
 
 /**
- * policy hook 自身完整性校验（结构层的兜底）：hook 命令已锚定主仓时（writeWorkerSettings
- * 的正常路径）hook 副本 worker 写不到，直接放行；当 hook 以 worktree 相对路径运行（回退
- * 形态/旧版 settings）时，对 hook 文件与其 import 的 policy.mjs 相对 git HEAD 做完整性
- * 校验，未提交改动即拒。已提交的守护器改动由 classifyChange 的 GUARD_SELF L2 人工门禁兜底。
+ * policy hook 自身完整性校验（结构层的兜底）：hook 命令已锚定主仓时（writeWorkerSettings 的正常
+ * 路径）hook 副本 worker 写不到，直接放行；当 hook 以 linked worktree 的副本运行（回退形态：相对
+ * 路径、旧 settings）时，把 hook 文件与它 import 的 policy.mjs **逐字节对比主仓里的同名副本**——
+ * 不再比 worktree 自己的 git HEAD：worker 可以先 `git commit` 再自证（2026-12 信任边界加固）。
+ * 已提交的守护器改动由 classifyChange 的 GUARD_SELF L2 人工门禁兜底。主仓没有对应副本（非标准
+ * 拓扑、测试临时港）时回落到 worktree 自身相对 git HEAD 的校验。
  */
 export function hookIntegrityVerdict(hookFile, sessionCwd) {
   if (!hookFile || !sessionCwd) return null;
@@ -1151,17 +1192,28 @@ export function hookIntegrityVerdict(hookFile, sessionCwd) {
   const sessionMain = mainRepoRootOf(sessionCwd);
   if (!sessionMain) return null; // 会话不在 git 仓库：无锚点（测试临时目录），跳过
   if (sameDir(hookRepo, sessionMain)) return null; // hook 已是主仓锚定副本（worker 写不到），无需自检
+  const deny = (baseline) => ({
+    rule: 'hook-tamper',
+    reason: `policy hook 自身或其策略文件（.dockmaster/hooks/${path.basename(hookFile)} / .dockmaster/scripts/policy.mjs）与${baseline}不一致——worktree 里的副本可能被篡改，脚本执行类命令先拦（fail-closed）`,
+    advice: '恢复办法：还原 worktree 里的 .dockmaster/hooks 与 .dockmaster/scripts/policy.mjs；守护器改动确属本任务时，让 hook 以主仓绝对路径运行（writeWorkerSettings 的正常路径），或先合并再跑。',
+  });
+  const hookName = path.basename(hookFile);
+  const mainHook = path.join(sessionMain, '.dockmaster', 'hooks', hookName);
+  const mainPolicy = path.join(sessionMain, '.dockmaster', 'scripts', 'policy.mjs');
+  if (fs.existsSync(mainHook) && fs.existsSync(mainPolicy)) {
+    const bytes = (f) => { try { return fs.readFileSync(f); } catch { return null; } };
+    const hookBytes = bytes(hookFile);
+    const policyBytes = bytes(path.join(hookDir, '..', 'scripts', 'policy.mjs'));
+    if (hookBytes && policyBytes && hookBytes.equals(bytes(mainHook)) && policyBytes.equals(bytes(mainPolicy))) return null;
+    return deny('会话主仓里的副本');
+  }
   const rel = (p) => {
     const r = path.relative(hookRepo, path.resolve(p));
     return r.split(path.sep).join('/');
   };
   const state = headDiffState(hookRepo, [rel(hookFile), rel(path.join(hookDir, '..', 'scripts', 'policy.mjs'))]);
   if (state === 'clean' || state === 'no-baseline') return null;
-  return {
-    rule: 'hook-tamper',
-    reason: 'policy hook 自身或其策略文件（.dockmaster/hooks/policy-worker.mjs / .dockmaster/scripts/policy.mjs）相对 git HEAD 有未提交改动——hook 可能被篡改，脚本执行类命令先拦（fail-closed）',
-    advice: '恢复办法：改动确属本任务 → 先提交（git add -A && git commit）再重跑；非本意改动 → git checkout -- .dockmaster/hooks/policy-worker.mjs .dockmaster/scripts/policy.mjs 还原。',
-  };
+  return deny('本检出的 git HEAD');
 }
 
 /** 段内嵌套载荷：命令替换 `$(…)`（括号深度配对）、反引号 `` `…` ``、子壳 `(…)`（段首 '('
@@ -1392,8 +1444,6 @@ export function evaluateCommand(cmd, opts = {}) {
 // 文本策略的边界不变：它判定的是命令文本，追不上完整 shell 语义（awk 程序里的 print > 文件、
 // 各 CLI 自带的 -o 取值等不在表内）——那是设计文档如实记下的残余面，不是本节的回归。
 
-const GIT_EVIDENCE_TIMEOUT_MS = 5000;
-
 /** Windows 的 \\?\ 扩展前缀：realpath.native 可能返回它，比较前剥掉（UNC 形式补回 \\）。 */
 function stripWinExt(p) {
   if (typeof p !== 'string' || process.platform !== 'win32') return p;
@@ -1549,6 +1599,23 @@ function createWriteJudge(ctx) {
     ctx.baseUnknown = false;
   };
   return { judge, noteCd, unresolved };
+}
+
+/**
+ * 单个写路径的检出内判定（自治会话）：Edit / Write 这类工具的 file_path 走同一条口径——Bash 侧拦得住的
+ * `cp a ../../x`，不应能换成 Write 工具写到同一个地方（主仓检出、用户主目录）。与 Bash 侧同一套
+ * 临时目录例外；cwd 未知 / git 不可用同样 fail-closed。返回 null（可写）或拒绝裁决。
+ * @param {string} target 工具给出的文件路径（绝对或相对会话 cwd）
+ * @param {{ sessionCwd?: string }} [opts]
+ */
+export function evaluateWriteTarget(target, { sessionCwd = null } = {}) {
+  const ctx = {
+    probe: { done: false, root: null, tmp: null, error: null },
+    sessionCwd,
+    base: sessionCwd ? physicalPath(sessionCwd) : null,
+    baseUnknown: !sessionCwd,
+  };
+  return createWriteJudge(ctx).judge(String(target ?? ''), 'write-outside');
 }
 
 // ── 带写入目标操作数的写类命令 ──

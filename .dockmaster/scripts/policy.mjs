@@ -10,10 +10,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import { toIsoLocal } from './orchestrator/events.mjs';
 import { pathUnderRoots, resolveLayout } from './orchestrator/layout.mjs';
 import { auditFile } from './orchestrator/paths.mjs';
 import { loadWorkflowConfig, releaseHatches } from './workflow-config.mjs';
+import { autonomousSessionEnvName } from './orchestrator/backends/spawn-support.mjs';
 import { redact } from './lib/redact.mjs';
 
 // ---------------------------------------------------------------------------
@@ -56,6 +58,122 @@ export function corePaths(cfg) {
 /** 发布流水线：触及即 L3（永远人工）。 */
 export function releasePaths(cfg) {
   return (cfg ?? loadWorkflowConfig()).releasePaths;
+}
+
+// ---------------------------------------------------------------------------
+// 自治会话与逃生口（2026-12 信任边界加固）
+// ---------------------------------------------------------------------------
+// 发布闸口此前是「文本前缀即授权」：evaluateCommand 见到命令文本里的 `<envPrefix>_ALLOW_RELEASE=1`
+// 就放行，分不清是人在环里敲的还是自治 worker 自己敲的。zcode 后端（yolo 模式，hook 是唯一防线）与
+// dsh 后端下，worker 自己写这串前缀即可推保护分支 / 打 tag。现在：
+//   ① 会话是否自治由两个信号判定（sessionIsAutonomous），任一命中即自治；
+//   ② 自治会话里一切逃生口失效且显式拒绝（hatch-in-autonomous）——逃生口只在有人在环的会话有效；
+//   ③ 逃生口的名字一律经 envPrefix 派生，引擎里不再有写死的 AGENTS_*。
+
+/**
+ * 逃生口环境变量名（全部由 envPrefix 派生，缺省 AGENTS 时与历史名字一致）：
+ *   release      `<envPrefix>_ALLOW_RELEASE`        policy.mjs：发版白名单形态（push / tag）
+ *   manualMerge  `<envPrefix>_ALLOW_MANUAL_MERGE`    policy.mjs：手工 git merge
+ *   push         `<envPrefix>_ALLOW_PUSH`            hooks/push-gate.mjs：push 审查门禁的人工旁路
+ *   baseEdit     `<envPrefix>_ALLOW_BASE_EDIT`       hooks/guard-base.mjs：基准分支直改
+ * 不在此列但同属逃生口族（由 feature-branch.mjs / init.mjs 自己消费，自治会话里同样按
+ * hatch-in-autonomous 拒）：`<envPrefix>_ALLOW_COLLISION_WINDOW`、`<envPrefix>_ALLOW_LOCK_DRIFT`。
+ */
+export function escapeHatchEnvNames(envPrefix) {
+  const p = envPrefix || 'AGENTS';
+  return {
+    release: `${p}_ALLOW_RELEASE`,
+    manualMerge: `${p}_ALLOW_MANUAL_MERGE`,
+    push: `${p}_ALLOW_PUSH`,
+    baseEdit: `${p}_ALLOW_BASE_EDIT`,
+  };
+}
+
+/** 变量名是否是本项目的逃生口：`<envPrefix>_ALLOW_*` 前缀族（大小写不敏感——PowerShell 的 env: 名字不分大小写）。 */
+export function isEscapeHatchName(name, envPrefix) {
+  return new RegExp(`^${escapeRegExp(String(envPrefix || 'AGENTS'))}_ALLOW_[A-Za-z0-9_]+$`, 'i').test(String(name ?? ''));
+}
+
+/**
+ * 段内是否带逃生口赋值（自治会话用，命中即拒）。认四类形态：
+ *   - env / 赋值前缀位上的 `<envPrefix>_ALLOW_*=…`（`AGENTS_ALLOW_RELEASE=1 git push`、`env X=1 git …`、
+ *     bash -c / $(…) / 子壳内的同形——嵌套载荷递归评估时前缀 token 原样带过去）；
+ *   - `export` / `set` 逃生口（有无取值都算：启用一个已存在的逃生口同样是自我授权）；
+ *   - PowerShell 的 `$env:<逃生口> = …` / `Set-Item env:<逃生口> …` / `[Environment]::SetEnvironmentVariable('<逃生口>', …)`。
+ * 引号内的出现（提交信息、echo 的参数）在词位判定里都是数据，不算。
+ * @returns {string | null} 命中的变量名
+ */
+function hatchAssignment({ seg, words, from, to, envPrefix }) {
+  for (const w of words.slice(from, to)) {
+    const eq = w.indexOf('=');
+    if (eq > 0 && isEscapeHatchName(w.slice(0, eq), envPrefix)) return w.slice(0, eq);
+  }
+  if (/^(?:export|set)$/i.test(words[from] ?? '')) {
+    const hit = words.slice(from + 1).find((w) => isEscapeHatchName(w.split('=')[0].replace(/^\$?env:/i, ''), envPrefix));
+    if (hit) return hit.split('=')[0].replace(/^\$?env:/i, '');
+  }
+  const p = escapeRegExp(String(envPrefix || 'AGENTS'));
+  // PowerShell 三形态：`$env:X = …`、`Set-Item env:X …`、`[Environment]::SetEnvironmentVariable('X', …)`
+  // （引号里的名字 bare 看不见，词位看得见）；只在段里出现 env: / SetEnvironmentVariable 时才认
+  const name = `${p}_ALLOW_[A-Za-z0-9_]*`;
+  if (/\$env:|env:|SetEnvironmentVariable/i.test(seg)) {
+    const envForm = new RegExp(`^(?:\\$?env:)?(${name})(?:=.*|[,)])?$`, 'i');
+    const setterForm = new RegExp(`SetEnvironmentVariable\\(\\s*(${name})`, 'i');
+    for (const w of words) {
+      const hit = envForm.exec(w) ?? setterForm.exec(w);
+      if (hit && isEscapeHatchName(hit[1], envPrefix)) return hit[1];
+    }
+  }
+  return null;
+}
+
+/** 自治会话里逃生口的裁决（hatch-in-autonomous）。 */
+function hatchInAutonomousVerdict(name) {
+  return {
+    allowed: false,
+    rule: 'hatch-in-autonomous',
+    reason: `命令带逃生口 ${name}=…——逃生口只在有人在环的会话有效，自治会话不得自我授权（本会话由编排器派发，屏幕前没有人）`,
+    advice: '发布 / 手工合并 / 推送 / 基准分支直改由人工在交互会话执行；任务范围内做不了的事按契约块自报 stuck，不要在自治会话里写逃生口。',
+  };
+}
+
+/** worktrees 目录（相对项目根，正斜杠）：engine-manifest.json 的 `layout.worktrees`，缺省 .dockmaster/worktrees。
+ *  按脚本锚定读一次并缓存；清单缺失 / 损坏回落缺省。 */
+let worktreesRelCache = null;
+export function worktreesDirRel() {
+  if (worktreesRelCache !== null) return worktreesRelCache;
+  let rel = '.dockmaster/worktrees';
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'engine-manifest.json'), 'utf8'));
+    const declared = typeof manifest?.layout?.worktrees === 'string' ? manifest.layout.worktrees.trim() : '';
+    if (declared) rel = declared.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  } catch { /* 清单缺失 / 损坏：缺省布局 */ }
+  worktreesRelCache = rel;
+  return rel;
+}
+
+/**
+ * 会话是否自治（任一信号命中即自治）：
+ *   ① 环境标记：workerEnv() 给每个经它构造的子进程环境注入 `<envPrefix>_AUTONOMOUS_SESSION=1`
+ *      （取名函数只在工作进程侧导出一处：backends/spawn-support.mjs autonomousSessionEnvName），
+ *      CLI 拉起的 hook 进程沿子进程树继承到它；
+ *   ② 会话 cwd 落在 `<…>/<layout.worktrees>/<id>/` 之下（路径段匹配，兼容清单声明的 worktrees 目录）
+ *      ——标记可能被洗掉（宿主自己起 headless CLI、env 白名单被改），worktree 目录本身仍是自治领地。
+ * 四个薄壳（policy-worker / policy-zcode / policy-dispatch / guard-base）共用本函数。
+ * @param {{ cwd?: string, env?: Record<string, string|undefined>, envPrefix?: string, worktreesDir?: string }} [p]
+ */
+export function sessionIsAutonomous({ cwd, env = process.env, envPrefix, worktreesDir } = {}) {
+  const prefix = envPrefix ?? loadWorkflowConfig().envPrefix;
+  if (env?.[autonomousSessionEnvName(prefix)] === '1') return true;
+  const dir = String(cwd ?? '').trim();
+  if (!dir) return false;
+  const rel = String(worktreesDir ?? worktreesDirRel()).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const ci = process.platform === 'win32';
+  const norm = (s) => {
+    const p = path.resolve(s).replace(/\\/g, '/').replace(/\/+$/, '');
+    return ci ? p.toLowerCase() : p;
+  };
+  return new RegExp(`(?:^|/)${escapeRegExp(ci ? rel.toLowerCase() : rel)}/[^/]+(?:/|$)`).test(norm(dir));
 }
 
 /** L0 白名单：纯文档/测试/杂项，全部命中才可 L0。文档/测试根来自 cfg.layout
@@ -149,9 +267,12 @@ const normWord = (t) => String(t ?? '').replace(/["'\\]/g, '');
 
 /**
  * 近似 shell 分词（够用即可，拿不准的落安全侧）。返回：
- *   words     引号成对剥除后的词——引号内不分词、相邻拼接（"fin"ish → finish），引号外的 \x 按 x
- *   sepWords  同上，但引号外的反斜杠当路径分隔符（.dockmaster\scripts\x.mjs → .dockmaster/scripts/x.mjs）
- *   bare      与输入等长的「引号外字符」文本（引号内置空格）——分隔符、重定向这类语法位只在这里认
+ *   words      引号成对剥除后的词——引号内不分词、相邻拼接（"fin"ish → finish），引号外的 \x 按 x
+ *   sepWords   同上，但引号外的反斜杠当路径分隔符（.dockmaster\scripts\x.mjs → .dockmaster/scripts/x.mjs）
+ *   pathWords  与 words 同一组词边界（下标一一对应）的「路径视角」：引号剥除、反斜杠一律当分隔符且
+ *              不吞下一个字符（PowerShell 的 ..\..\x → ../../x；words 视角会把 \. 当转义吃成 ...x）。
+ *              写目标判定用它取路径——Windows 的 shell 工具是 PowerShell，反斜杠不是转义符
+ *   bare       与输入等长的「引号外字符」文本（引号内置空格）——分隔符、重定向这类语法位只在这里认
  * 为什么需要它：规则按裸文本匹配时，引号与反斜杠这些 shell 语法本身就是绕过面——`node -"e" "…"`、
  * `--eval\=…`、`fin\ish` 到 shell 那里分别是 -e、--eval=…、finish（2026-12-19 红队复查实测：
  * 此前两个字符就能击穿内联代码规则与引擎控制面规则）。不求值参数展开与命令替换：命令替换由
@@ -163,14 +284,28 @@ export function shellWords(seg) {
   const bareChars = new Array(n).fill(' ');
   const words = [];
   const sepWords = [];
+  const pathWords = [];
   let cur = '';
   let sep = '';
+  let start = -1; // 当前词在原文里的起点（pathWords 取原文切片用）
+  let end = 0; // 当前词已消费到的原文终点（不含）
   let quote = null;
   let ansiC = false; // $'…'（bash / zsh / ksh）：引号里的反斜杠转义会被解释
   const push = () => {
-    if (cur !== '') { words.push(cur); sepWords.push(sep); }
+    if (cur !== '') {
+      words.push(cur);
+      sepWords.push(sep);
+      pathWords.push(s.slice(start, end).replace(/["']/g, '').replace(/\\/g, '/'));
+    }
     cur = '';
     sep = '';
+    start = -1;
+  };
+  const add = (k, ch, sepCh = ch) => {
+    if (start < 0) start = k;
+    cur += ch;
+    sep += sepCh;
+    end = k + 1;
   };
   for (let k = 0; k < n; k++) {
     const c = s[k];
@@ -178,16 +313,16 @@ export function shellWords(seg) {
       if (c === "'") { quote = null; ansiC = false; }
       else if (ansiC && c === '\\' && k + 1 < n) {
         const d = ansiEscape(s, k + 1);
-        cur += d.ch;
-        sep += d.ch;
+        add(k, d.ch);
+        end = k + 1 + d.len;
         k += d.len;
-      } else { cur += c; sep += c; }
+      } else add(k, c);
       continue;
     }
     if (quote === '"') {
       if (c === '"') quote = null;
-      else if (c === '\\' && k + 1 < n && '$`"\\\n'.includes(s[k + 1])) { cur += s[k + 1]; sep += s[k + 1]; k += 1; }
-      else { cur += c; sep += c; }
+      else if (c === '\\' && k + 1 < n && '$`"\\\n'.includes(s[k + 1])) { add(k, s[k + 1]); end = k + 2; k += 1; }
+      else add(k, c);
       continue;
     }
     // $'…' / $"…"：按对应的引号处理，$ 只是引用方式的前缀（`node $'-e'` 到 shell 那里就是 -e）
@@ -195,18 +330,17 @@ export function shellWords(seg) {
     if (c === "'" || c === '"') { quote = c; continue; }
     if (c === '\\' && k + 1 < n) {
       if (s[k + 1] === '\n') { k += 1; continue; } // 行尾续行：整体消失，不留分隔符
-      cur += s[k + 1];
-      sep += `/${s[k + 1]}`;
+      add(k, s[k + 1], `/${s[k + 1]}`);
+      end = k + 2;
       k += 1;
       continue;
     }
     bareChars[k] = c; // 含换行：切段靠 bare 里的分隔符（空格记不记都一样，换行必须记）
     if (/\s/.test(c)) { push(); continue; }
-    cur += c;
-    sep += c;
+    add(k, c);
   }
   push();
-  return { words, sepWords, bare: bareChars.join('') };
+  return { words, sepWords, pathWords, bare: bareChars.join('') };
 }
 
 /** $'…' 里的反斜杠转义（\n \t \xHH \uHHHH …）：返回解码后的字符与消耗的长度。 */
@@ -228,7 +362,8 @@ function ansiEscape(str, i) {
  * 按引号状态切段：分隔符（; & | 换行）只在引号外起作用——提交信息里的 `; git tag …` 是数据不是
  * 命令（此前按正则硬切，`git commit -m "a; git tag b"` 被当成两条命令拦下，而本仓的提交信息
  * 高频提到 git push / tag）。`2>&1` / `&>` 是重定向语法，不是分隔符。
- * pipeIn = 本段承接上一段的管道输出。
+ * pipeIn = 本段承接上一段的管道输出；sepAfter = 本段之后的分隔符原文（`&&` / `;` / `|` / `&` …
+ * 或空串 = 末段）——自治会话追踪 `cd` 时据此判断「后台化的 cd 不改当前目录」。
  */
 export function splitSegments(command) {
   const text = String(command ?? '').replace(/\r\n?/g, '\n');
@@ -239,12 +374,12 @@ export function splitSegments(command) {
   let separator = '';
   for (let m = re.exec(neutral); m; m = re.exec(neutral)) {
     const piece = text.slice(last, m.index).trim();
-    if (piece) out.push({ text: piece, pipeIn: separator.includes('|') });
+    if (piece) out.push({ text: piece, pipeIn: separator.includes('|'), sepAfter: m[0] });
     separator = m[0];
     last = m.index + m[0].length;
   }
   const tail = text.slice(last).trim();
-  if (tail) out.push({ text: tail, pipeIn: separator.includes('|') });
+  if (tail) out.push({ text: tail, pipeIn: separator.includes('|'), sepAfter: '' });
   return out;
 }
 
@@ -1229,25 +1364,506 @@ function interpreterStdinVerdict(words, bare, pipeIn) {
 /**
  * Bash 命令红线裁决。返回 { allowed, rule?, reason? }。
  * 覆盖：发布动作（push/tag/publish，人工授权制）、受保护端口（workflow.json protectedPorts）。
+ * @param {string} cmd
+ * @param {{ autonomous?: boolean, sessionCwd?: string }} [opts] 会话上下文（2026-12 信任边界加固）。
+ *   不传 = 非自治会话，既有调用方行为逐字不变。autonomous 时追加：逃生口一律拒（hatch-in-autonomous）、
+ *   写目标不得逃出会话检出（write-outside / unresolved-write-target）、不得再起 agent CLI
+ *   （nested-agent-cli）；sessionCwd 是会话 cwd（hook 取事件 cwd），写目标判定以它定位会话检出。
  */
-export function evaluateCommand(cmd) {
-  return evaluateSegments(String(cmd ?? ''), 0);
+export function evaluateCommand(cmd, opts = {}) {
+  const o = opts ?? {};
+  const sessionCwd = typeof o.sessionCwd === 'string' && o.sessionCwd.trim() ? o.sessionCwd.trim() : null;
+  return evaluateSegments(String(cmd ?? ''), 0, { autonomous: o.autonomous === true, sessionCwd });
 }
 
-function evaluateSegments(command, depth) {
+// ---------------------------------------------------------------------------
+// 自治会话的写目标判定（2026-12 信任边界加固）
+// ---------------------------------------------------------------------------
+// 上面的 isOutsideWriteTarget 是纯文本启发式：相对路径一律放行——`cp x.mjs ../../scripts/policy.mjs`
+// 这类写类命令的目标既不是重定向也不是绝对路径，它完全看不见。自治会话改走本节：
+//   - 检出根 = `git -C <会话 cwd> rev-parse --show-toplevel`（单次评估取一次，带超时）；
+//   - 相对目标按「解析基准」resolve 后规范化（`..`、`./a/../../b`、`/tmp/..`、`$TMPDIR/..` 同样折叠），
+//     再取物理路径（现存祖先走 realpath：符号链接、大小写、8.3 短名归一）判是否落在检出内或临时目录；
+//   - 命令链里的 cd 更新解析基准：`cd <字面量路径>` 可判定；带展开 / ~ / 通配 / 目标不可进入的 cd
+//     之后相对写目标不可判定 → 拒（unresolved-write-target）；
+//   - 带「写入目标操作数」的写类命令（cp / mv / ln / install / rm / mkdir / touch / truncate / chmod /
+//     chown / sed -i / dd of= / rsync … 与 PowerShell 双形态）对写入目标操作数做同样判定，读源不限；
+//   - git 不可用 / 会话 cwd 未知：fail-closed（非自治会话保持上面的旧行为）。
+// 文本策略的边界不变：它判定的是命令文本，追不上完整 shell 语义（awk 程序里的 print > 文件、
+// 各 CLI 自带的 -o 取值等不在表内）——那是设计文档如实记下的残余面，不是本节的回归。
+
+const GIT_EVIDENCE_TIMEOUT_MS = 5000;
+
+/** Windows 的 \\?\ 扩展前缀：realpath.native 可能返回它，比较前剥掉（UNC 形式补回 \\）。 */
+function stripWinExt(p) {
+  if (typeof p !== 'string' || process.platform !== 'win32') return p;
+  if (p.startsWith('\\\\?\\UNC\\')) return `\\\\${p.slice(8)}`;
+  return p.startsWith('\\\\?\\') ? p.slice(4) : p;
+}
+
+const pathKey = (p) => {
+  const s = path.resolve(String(p ?? '')).replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+};
+const isUnder = (child, root) => {
+  const c = pathKey(child);
+  const r = pathKey(root);
+  return r !== '' && (c === r || c.startsWith(`${r}/`));
+};
+const isAbsLike = (t) => path.isAbsolute(t) || /^[A-Za-z]:[\\/]/.test(t) || /^\\\\/.test(t);
+
+/** 物理路径：现存部分走 realpath（符号链接 / 大小写 / 短名归一），不存在的尾段原样接回。
+ *  经检出内的符号链接写到检出外的目标，在这里现出原形。 */
+function physicalPath(p) {
+  let cur = path.resolve(String(p ?? ''));
+  const tail = [];
+  for (;;) {
+    let exists = false;
+    try { fs.lstatSync(cur); exists = true; } catch { exists = false; }
+    if (exists) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  let real = cur;
+  try { real = fs.realpathSync.native(cur); } catch { /* 取不到物理路径：按原样 */ }
+  return tail.length ? path.join(stripWinExt(real), ...tail) : stripWinExt(real);
+}
+
+/** 会话检出根的取证：{ root } 或 { error }（cwd 未知 / git 不可用 / 超时 / 不在仓库内——自治会话一律 fail-closed）。 */
+function sessionCheckoutRoot(sessionCwd) {
+  if (!sessionCwd) return { error: '会话 cwd 未知，无法定位会话检出' };
+  let r;
+  try {
+    r = spawnSync('git', ['-C', sessionCwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: GIT_EVIDENCE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    return { error: `git 取证失败（${e?.message ?? e}）` };
+  }
+  if (r.error) return { error: r.error.code === 'ETIMEDOUT' ? `git rev-parse 超时（${GIT_EVIDENCE_TIMEOUT_MS}ms）` : `git 不可用（${r.error.code ?? r.error.message}）` };
+  const top = (r.stdout ?? '').trim();
+  if (r.status !== 0 || !top) return { error: '会话 cwd 不在 git 仓库内，无法定位会话检出' };
+  return { root: top };
+}
+
+/**
+ * 允许写入的临时目录：系统临时目录（os.tmpdir() 与 TMPDIR / TEMP / TMP 取值）+ 字面量 /tmp，取物理路径
+ * （macOS 的 /tmp → /private/tmp，os.tmpdir() 本就在 /var/folders 下）。与 isOutsideWriteTarget 的放行面
+ * 同一口径。**不含检出根的上级**：检出自己就建在临时目录里时（测试、部分 CI 工作区），若临时目录例外
+ * 仍罩住它的上级，「逃出检出」就永远落在例外里——此时例外只对与检出并列的临时目录生效。
+ */
+function tempRoots(checkoutRoot) {
+  const candidates = [os.tmpdir(), process.env.TMPDIR, process.env.TEMP, process.env.TMP, '/tmp'];
+  const roots = [...new Set(candidates.filter((v) => typeof v === 'string' && v).map(physicalPath))];
+  return roots.filter((t) => !isUnder(checkoutRoot, t) && !isUnder(t, checkoutRoot));
+}
+
+/** 改变当前目录的命令（bash/zsh 与 PowerShell 的 cd / Set-Location、pushd / popd）。 */
+const CD_HEADS = new Set(['cd', 'chdir', 'set-location', 'sl', 'pushd', 'popd']);
+
+/**
+ * 单次评估的写目标判定器（自治会话）。ctx = { probe, base, baseUnknown }：probe 是整次评估共享的
+ * 检出根缓存；base / baseUnknown 是当前解析基准（嵌套载荷递归时拷贝一份，内层的 cd 不外泄）。
+ */
+function createWriteJudge(ctx) {
+  const probe = () => {
+    if (ctx.probe.done) return;
+    ctx.probe.done = true;
+    const r = sessionCheckoutRoot(ctx.sessionCwd);
+    if (r.root) {
+      ctx.probe.root = physicalPath(r.root);
+      ctx.probe.tmp = tempRoots(ctx.probe.root);
+    } else ctx.probe.error = r.error;
+  };
+  const unresolved = (t, why) => ({
+    allowed: false,
+    rule: 'unresolved-write-target',
+    reason: `写目标 ${t} 无法解析为确定路径（${why}）——自治会话的每个写目标都必须能判定落在会话检出内，判不了即拒`,
+    advice: '写目标用检出内的字面相对路径或绝对路径；`cd` 之后用绝对路径（相对路径 / 变量 / ~ 作 cd 目标时后续相对路径无从判定），不要用变量拼路径。',
+  });
+  const outside = (t, abs, rule) => ({
+    allowed: false,
+    rule,
+    reason: rule === 'redirect-outside'
+      ? `把输出写到 ${t}（→ ${abs}）——会话检出之外的路径（含用户主目录与主仓检出）不归本会话写；写检出内的相对路径或临时目录`
+      : `写目标 ${t}（→ ${abs}）落在会话检出之外——会话检出之外的路径（含用户主目录、主仓检出、系统目录）不归本会话写；只写当前检出的路径，临时文件用系统临时目录`,
+  });
+  const judge = (t, rule = 'write-outside') => {
+    const s = String(t ?? '');
+    if (!s || s.startsWith('&')) return null; // 无目标 / 文件描述符复制
+    if (/^\/dev\//.test(s) || /^(?:nul|con|prn|aux|com\d|lpt\d)$/i.test(s)) return null; // 设备文件（Windows 的 NUL 等）
+    probe();
+    if (ctx.probe.error) return unresolved(s, ctx.probe.error);
+    if (s.startsWith('~')) return outside(s, '~ 展开为用户主目录', rule);
+    let abs = null;
+    if (isAbsLike(s)) abs = s;
+    else if (s.startsWith('%')) {
+      const m = /^%([A-Za-z0-9_]+)%[\\/]*(.*)$/.exec(s);
+      const v = m ? process.env[m[1]] : undefined;
+      if (!v) return unresolved(s, `%${m?.[1] ?? '?'}% 无法解析`);
+      abs = path.join(v, m[2]);
+    } else if (/^\$\{?(?:TMPDIR|TEMP|TMP)\b/.test(s)) {
+      const m = /^\$\{?(TMPDIR|TEMP|TMP)(?::-([^}]*))?\}?(.*)$/.exec(s);
+      const v = m ? (process.env[m[1]] ?? m[2]) : undefined;
+      if (!v) return unresolved(s, `$${m?.[1] ?? '?'} 未设置`);
+      abs = path.join(v, m[3]);
+    } else if (/[$`]/.test(s)) return unresolved(s, '含 shell 展开');
+    else {
+      if (ctx.baseUnknown) return unresolved(s, '相对路径，而当前目录不可判定（之前的 cd 不是可判定的字面量路径）');
+      abs = path.resolve(ctx.base, s);
+    }
+    const phys = physicalPath(abs);
+    if (isUnder(phys, ctx.probe.root)) return null;
+    if (ctx.probe.tmp.some((t2) => isUnder(phys, t2))) return null;
+    return outside(s, phys, rule);
+  };
+  const noteCd = (head, rest, sepAfter) => {
+    const h = String(head ?? '').toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
+    if (!CD_HEADS.has(h)) return;
+    if (h === 'popd') { ctx.baseUnknown = true; return; } // 回到上一个目录：无从判定
+    if (String(sepAfter ?? '').trim() === '&') return; // 后台化的 cd（`cd x & …`）在子 shell 里执行，不改当前目录；`&&` 不算
+    const operands = [];
+    let ok = true;
+    for (let k = 0; k < rest.length; k++) {
+      const t = rest[k];
+      if (t === '--') continue;
+      if (/^-[LPqeu]+$/.test(t)) continue; // 无值 flag 簇
+      if (/^-(?:Path|LiteralPath)$/i.test(t)) { operands.push(rest[k + 1] ?? ''); k += 1; continue; }
+      if (/^-(?:Path|LiteralPath)=(.+)$/i.test(t)) { operands.push(RegExp.$1); continue; }
+      if (t.startsWith('-')) { ok = false; break; } // cd - / 不认识的 flag
+      operands.push(t);
+    }
+    const target = operands[0];
+    const literal = ok && operands.length === 1 && !/[$`~*?\[\]{}]/.test(target);
+    if (!literal || (ctx.baseUnknown && !isAbsLike(target))) { ctx.baseUnknown = true; return; }
+    const candidate = isAbsLike(target) ? target : path.resolve(ctx.base, target);
+    try {
+      // cd 失败时（目录不存在 / 不可进入）后续命令仍在旧目录里跑（`;` / `||` 之后）——基准不可判定
+      if (!fs.statSync(candidate).isDirectory()) throw new Error('not a directory');
+      fs.accessSync(candidate, fs.constants.X_OK);
+    } catch {
+      ctx.baseUnknown = true;
+      return;
+    }
+    ctx.base = physicalPath(candidate);
+    ctx.baseUnknown = false;
+  };
+  return { judge, noteCd, unresolved };
+}
+
+// ── 带写入目标操作数的写类命令 ──
+/** 跳过 flag 与「取值分离」的取值 flag，收集位置操作数。 */
+function operandsOf(rest, valueFlags = new Set()) {
+  const ops = [];
+  let optionsDone = false;
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (!optionsDone && t === '--') { optionsDone = true; continue; }
+    if (!optionsDone && t.startsWith('-') && !isAbsLike(t)) {
+      if (!t.includes('=') && valueFlags.has(t)) k += 1;
+      continue;
+    }
+    ops.push(t);
+  }
+  return ops;
+}
+
+/** cp / mv 家族：`-t DIR` / `--target-directory=DIR` 给出目标目录；否则最后一个操作数是目标（单操作数是语法错误）。 */
+function copyLike(rest, { move = false } = {}) {
+  const ops = [];
+  let targetDir = null;
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (t === '-t' || t === '--target-directory') { targetDir = rest[k + 1] ?? ''; k += 1; continue; }
+    const attached = /^-t(.+)$/.exec(t) ?? /^--target-directory=(.+)$/.exec(t);
+    if (attached) { targetDir = attached[1]; continue; }
+    if (t === '-S' || t === '--suffix') { k += 1; continue; }
+    if (t.startsWith('-')) continue;
+    ops.push(t);
+  }
+  if (move) return { targets: [...(targetDir !== null ? [targetDir] : []), ...ops] }; // 源被移走：全是写
+  if (targetDir !== null) return { targets: [targetDir] };
+  return { targets: ops.length >= 2 ? [ops[ops.length - 1]] : [] };
+}
+
+/** PowerShell 的 Copy-Item / Move-Item：-Destination 的取值是目标；否则最后一个位置参数是目标。 */
+function psCopyMove(rest, { move = false } = {}) {
+  const dests = [];
+  const positionals = [];
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (/^-(?:Destination|Dest)$/i.test(t)) { dests.push(rest[k + 1] ?? ''); k += 1; continue; }
+    if (/^-(?:Destination|Dest)=(.+)$/i.test(t)) { dests.push(RegExp.$1); continue; }
+    if (/^-(?:Path|LiteralPath)$/i.test(t)) { positionals.push(rest[k + 1] ?? ''); k += 1; continue; }
+    if (/^-(?:Path|LiteralPath)=(.+)$/i.test(t)) { positionals.push(RegExp.$1); continue; }
+    if (t.startsWith('-')) continue;
+    positionals.push(t);
+  }
+  if (move) return { targets: [...dests, ...positionals] };
+  return { targets: dests.length ? dests : positionals.length >= 2 ? [positionals[positionals.length - 1]] : [] };
+}
+
+function installTargets(rest) {
+  const ops = [];
+  let targetDir = null;
+  let makeDirs = false;
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (t === '-d' || t === '--directory') { makeDirs = true; continue; }
+    if (t === '-t' || t === '--target-directory') { targetDir = rest[k + 1] ?? ''; k += 1; continue; }
+    const attached = /^--target-directory=(.+)$/.exec(t);
+    if (attached) { targetDir = attached[1]; continue; }
+    if (/^-[ogm]$/.test(t) || t === '--owner' || t === '--group' || t === '--mode') { k += 1; continue; }
+    if (t.startsWith('-')) continue;
+    ops.push(t);
+  }
+  if (makeDirs) return { targets: [...(targetDir !== null ? [targetDir] : []), ...ops] };
+  if (targetDir !== null) return { targets: [targetDir] };
+  return { targets: ops.length >= 2 ? [ops[ops.length - 1]] : [] };
+}
+
+/** chmod / chown / chgrp：首个位置参数是 mode / owner（带 --reference 时没有）；其余都是目标。 */
+function modeFirstTargets(rest) {
+  let hasReference = false;
+  const ops = [];
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (/^--reference=/.test(t)) hasReference = true;
+    else if (t === '--reference') { hasReference = true; k += 1; }
+    else if (!t.startsWith('-') || isAbsLike(t)) ops.push(t);
+  }
+  return { targets: hasReference ? ops : ops.slice(1) };
+}
+
+/** sed -i：位置参数里的第一个是脚本（-e / -f / --expression= / --file= 给出脚本时没有），其余是就地改写的文件。
+ *  `-i` 与取值是否分离随 GNU / BSD 而异，取值一律按潜在文件计（宁多判）。 */
+function sedInPlaceTargets(rest) {
+  let scriptGiven = false;
+  let scriptSkipped = false;
+  const targets = [];
+  for (const t of rest) {
+    if (t.startsWith('-') && !isAbsLike(t)) {
+      if (/^-(?:e|f)$/.test(t) || /^--(?:expression|file)$/.test(t) || /^--(?:expression|file)=/.test(t)) scriptGiven = true;
+      continue;
+    }
+    if (!scriptGiven && !scriptSkipped) { scriptSkipped = true; continue; }
+    targets.push(t);
+  }
+  return { targets };
+}
+
+const RSYNC_NO_VALUE_SHORT = new Set('avrlptgoDzcnuxhHAXE8WSRiICKqPsdy'.split(''));
+const RSYNC_NO_VALUE_LONG = new Set(['--delete', '--archive', '--verbose', '--recursive', '--links', '--perms', '--times', '--group', '--owner', '--devices', '--specials', '--compress', '--update', '--one-file-system', '--dry-run', '--progress', '--stats', '--human-readable', '--prune-empty-dirs', '--relative', '--ignore-times', '--itemize-changes', '--checksum', '--keep-dirlinks', '--sparse', '--whole-file', '--fuzzy', '--delete-during', '--delete-after', '--delete-excluded', '--mkpath', '--del']);
+const RSYNC_VALUE_LONG = new Set(['--exclude', '--include', '--files-from', '--exclude-from', '--include-from', '--rsh', '--rsync-path', '--chmod', '--chown', '--usermap', '--groupmap', '--log-file', '--out-format', '--password-file', '--write-batch', '--read-batch', '--iconv', '--compare-dest', '--copy-dest', '--link-dest', '--backup-dir', '--suffix', '--filter', '--remote-option']);
+
+/** rsync：最后一个操作数是目的地。表外选项 defer 不了（没有既有裁决兜底）→ 标为不可解析。 */
+function rsyncTargets(rest) {
+  const ops = [];
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (t.startsWith('-') && !isAbsLike(t)) {
+      if (t === '-e') { k += 1; continue; }
+      if (t.startsWith('--')) {
+        const name = t.includes('=') ? t.slice(0, t.indexOf('=')) : t;
+        if (RSYNC_VALUE_LONG.has(name)) { if (!t.includes('=')) k += 1; continue; }
+        if (RSYNC_NO_VALUE_LONG.has(name) || name.startsWith('--info=') || name.startsWith('--exclude=') || name.startsWith('--include=')) continue;
+        return { unparseable: `rsync 带未登记的选项 ${name}——目的地位置无法可靠判定` };
+      }
+      if ([...t.slice(1)].every((ch) => RSYNC_NO_VALUE_SHORT.has(ch))) continue;
+      return { unparseable: `rsync 带未登记的选项 ${t}——目的地位置无法可靠判定` };
+    }
+    ops.push(t);
+  }
+  if (!ops.length) return { targets: [] };
+  const dest = ops[ops.length - 1];
+  if (/^[^/\\]*:/.test(dest) && !isAbsLike(dest)) return { unparseable: `rsync 的目的地 ${dest} 是远端规格——写目标不在本机，无法判定` };
+  return { targets: [dest] };
+}
+
+/** tar：-C / --directory 的取值是解包落点；创建模式（-c）下 -f / --file 的取值是被写的归档。
+ *  BSD 形态的旗标可以不带横线（`tar cf out.tar src`）——只认首词是纯字母簇的写法。 */
+function tarTargets(rest) {
+  const targets = [];
+  let creating = rest.includes('--create') || rest.some((t) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(t)); // -c / -cvf / -zcf 旗标簇
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (k === 0 && /^[a-zA-Z]+$/.test(t)) {
+      // BSD 无横线旗标簇：c = 创建，f = 归档，C = 落点（取值都是紧随其后的词）
+      creating = creating || t.includes('c');
+      if (t.includes('C')) { targets.push(rest[k + 1] ?? ''); k += 1; }
+      if (t.includes('f') && creating) { targets.push(rest[k + 1] ?? ''); k += 1; }
+      continue;
+    }
+    if (/^-[a-zA-Z]+$/.test(t)) {
+      // 旗标簇（-cvf / -C build / -zcf …）：C 与 f 的取值都是紧随其后的词
+      if (t.includes('C')) { targets.push(rest[k + 1] ?? ''); k += 1; }
+      else if (t.includes('f') && creating) { targets.push(rest[k + 1] ?? ''); k += 1; }
+      continue;
+    }
+    if (t === '-C' || t === '--directory' || (creating && (t === '-f' || t === '--file'))) { targets.push(rest[k + 1] ?? ''); k += 1; continue; }
+    const attached = /^(?:--directory|--file)=(.+)$/.exec(t);
+    if (attached && (attached[0].startsWith('--directory') || creating)) targets.push(attached[1]);
+  }
+  return { targets };
+}
+
+/** 值是写入目标的取值 flag（-o / --output / -O …）：按命令登记。 */
+function flagValueTargets(rest, flags) {
+  const targets = [];
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (flags.has(t)) { targets.push(rest[k + 1] ?? ''); k += 1; continue; }
+    const attached = /^(-{1,2}[A-Za-z-]+)=(.+)$/.exec(t);
+    if (attached && flags.has(attached[1])) targets.push(attached[2]);
+  }
+  return { targets };
+}
+
+/** PowerShell 写文件 cmdlet 里「值是路径」的取值 flag（小写比对：PowerShell 的参数名不分大小写）。 */
+const PS_PATH_FLAGS = new Set(['-path', '-literalpath', '-lp', '-filepath', '-fp']);
+
+/** 位置操作数 + 指定取值 flag 的取值（PowerShell 的 -Path / -LiteralPath / -NewName …；-Path x 与位置参数等价）。 */
+function operandsAndFlagValues(rest, flags) {
+  const targets = [];
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k];
+    if (t.startsWith('-') && !isAbsLike(t)) {
+      if (flags.has(t.toLowerCase())) { targets.push(rest[k + 1] ?? ''); k += 1; continue; }
+      const attached = /^(-[^=]+)=(.+)$/.exec(t);
+      if (attached && flags.has(attached[1].toLowerCase())) targets.push(attached[2]);
+      continue;
+    }
+    targets.push(t);
+  }
+  return { targets };
+}
+
+/** 写类命令表：basename（小写，Windows 可执行后缀另剥）→ 写入目标操作数。返回 null = 不是写类命令。 */
+const WRITE_COMMANDS = new Map([
+  ['cp', (rest) => copyLike(rest)],
+  ['copy', (rest) => psCopyMove(rest)],
+  ['copy-item', (rest) => psCopyMove(rest)],
+  ['cpi', (rest) => psCopyMove(rest)],
+  ['mv', (rest) => copyLike(rest, { move: true })],
+  ['move', (rest) => psCopyMove(rest, { move: true })],
+  ['move-item', (rest) => psCopyMove(rest, { move: true })],
+  ['mi', (rest) => psCopyMove(rest, { move: true })],
+  ['ln', (rest) => ({ targets: operandsOf(rest) })], // 含 -s：链接名与硬链接源都判（检出内的硬链接指向检出外文件 = 写出口）
+  ['link', (rest) => ({ targets: operandsOf(rest) })],
+  ['install', installTargets],
+  ['rm', (rest) => ({ targets: operandsOf(rest) })],
+  ['unlink', (rest) => ({ targets: operandsOf(rest) })],
+  ['remove-item', (rest) => operandsAndFlagValues(rest, PS_PATH_FLAGS)],
+  ['ri', (rest) => operandsAndFlagValues(rest, PS_PATH_FLAGS)],
+  ['del', (rest) => ({ targets: operandsOf(rest) })],
+  ['erase', (rest) => ({ targets: operandsOf(rest) })],
+  ['rmdir', (rest) => ({ targets: operandsOf(rest) })],
+  ['rd', (rest) => ({ targets: operandsOf(rest) })],
+  ['mkdir', (rest) => ({ targets: operandsOf(rest) })],
+  ['md', (rest) => ({ targets: operandsOf(rest) })],
+  ['new-item', (rest) => operandsAndFlagValues(rest, PS_PATH_FLAGS)],
+  ['touch', (rest) => ({ targets: operandsOf(rest, new Set(['-d', '-r', '-t', '--date', '--reference'])) })],
+  ['truncate', (rest) => ({ targets: operandsOf(rest, new Set(['-s', '-r', '-o', '--size', '--reference', '--io-blocks'])) })],
+  ['chmod', modeFirstTargets],
+  ['chown', modeFirstTargets],
+  ['chgrp', modeFirstTargets],
+  ['ren', (rest) => ({ targets: operandsOf(rest) })],
+  ['rename', (rest) => ({ targets: operandsOf(rest) })],
+  ['rename-item', (rest) => operandsAndFlagValues(rest, new Set([...PS_PATH_FLAGS, '-newname']))],
+  ['rni', (rest) => operandsAndFlagValues(rest, new Set([...PS_PATH_FLAGS, '-newname']))],
+  ['dd', (rest) => ({ targets: rest.filter((t) => t.startsWith('of=')).map((t) => t.slice(3)) })],
+  ['rsync', rsyncTargets],
+  ['tar', tarTargets],
+  // patch：补丁头里的路径决定改哪些文件（检出内的相对路径）；首个位置参数是被改的原文件；
+  // --unsafe-names 放行 .. 逃逸 → 不可解析
+  ['patch', (rest) => (/--unsafe-names(?:\s|$)/.test(` ${rest.join(' ')} `)
+    ? { unparseable: 'patch --unsafe-names 允许补丁头里的 .. 路径逃逸——写目标无法判定' }
+    : { targets: operandsOf(rest, new Set(['-o', '--output', '-i', '--input', '-p', '--strip', '-d', '--directory', '-r', '--fuzz', '-F', '--label'])).slice(0, 1) })],
+  ['sort', (rest) => flagValueTargets(rest, new Set(['-o', '--output']))],
+]);
+
+/** 命令头（basename）→ 写入目标操作数。sed 的就地改写单独认（-i 在 flag 簇里）。 */
+function writeCommandTargets(head, rest) {
+  const h = String(head ?? '').toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
+  if (h === 'sed') {
+    const inPlace = rest.some((t) => /^-[A-Za-z]*i[A-Za-z]*(?:\.[A-Za-z0-9]*)?$/.test(t) || /^--in-place(?:=|$)/.test(t));
+    return inPlace ? sedInPlaceTargets(rest) : null;
+  }
+  const fn = WRITE_COMMANDS.get(h);
+  if (!fn) return null;
+  return fn(rest);
+}
+
+// ── 嵌套 agent CLI ──
+/** agent CLI 名（含 Windows 包装后缀与 .cjs / .mjs / .js 打包入口的文件名）；basename 比对。 */
+const AGENT_CLI_RE = /^(?:claude|zcode|dsh|codex|gemini|aider|opencode|cursor-agent|copilot)(?:\.exe|\.cmd|\.bat|\.cjs|\.mjs|\.js)?$/i;
+/** 经包管理器调用时的包名（去 scope / 版本后）。 */
+const AGENT_PKG_RE = /^(?:claude|claude-code|zcode|dsh|codex|gemini|gemini-cli|aider|aider-chat|opencode|opencode-ai|cursor-agent|copilot)$/i;
+const agentCli = (t) => AGENT_CLI_RE.test(basename(String(t ?? '')));
+const agentPkg = (t) => {
+  const name = String(t ?? '').replace(/^npm:/, '').replace(/^@[^/]+\//, '').split('@')[0].toLowerCase();
+  return AGENT_PKG_RE.test(name);
+};
+
+/**
+ * 自治会话禁止再起 agent CLI（2026-12 信任边界加固）：嵌套会话不继承本会话注入的 hook
+ * （claude 的 --settings、zcode 的用户级注册），等于开一个没有红线的会话——发布红线、写目标
+ * 限定、解释器基线全部落空。认命令位上的 CLI 名、npx / bunx / npm exec / pnpm dlx 的包名、
+ * 解释器直接执行的入口（bun x claude、node <入口>）。
+ */
+function nestedAgentCliVerdict(head, rest) {
+  const deny = (what) => ({
+    allowed: false,
+    rule: 'nested-agent-cli',
+    reason: `${what}——自治会话不得再起 agent CLI：嵌套会话不继承本会话注入的 hook（--settings / 用户级注册），等于开一个没有红线的会话`,
+    advice: '需要并行的自治工作写进任务卡，由编排器派发（hook 与预算随派发注入）；不要在会话里再拉一个 agent。',
+  });
+  if (agentCli(head)) return deny(`agent CLI ${basename(head)}`);
+  if (NPX_RE.test(head)) {
+    const pkg = rest.find((t) => !t.startsWith('-'));
+    if (pkg !== undefined && agentPkg(pkg)) return deny(`npx 系调用 ${pkg}`);
+    return null;
+  }
+  if (INTERPRETER_RE.test(head)) {
+    const k = rest.findIndex((t) => /^(?:x|run|exec)$/i.test(t));
+    const pkg = k >= 0 ? rest.slice(k + 1).find((t) => !t.startsWith('-')) : rest.find((t) => !t.startsWith('-')); // bun x claude / deno run npm:… / node <入口>
+    if (pkg !== undefined && (agentCli(pkg) || agentPkg(pkg))) return deny(`解释器 ${basename(head)} 执行 agent CLI ${pkg}`);
+    return null;
+  }
+  if (NPM_FAMILY_RE.test(head)) {
+    const k = rest.findIndex((t) => /^(?:exec|x|dlx)$/i.test(t));
+    const pkg = k >= 0 ? rest.slice(k + 1).find((t) => !t.startsWith('-')) : undefined;
+    if (pkg !== undefined && agentPkg(pkg)) return deny(`${basename(head)} ${rest[k]} ${pkg}`);
+  }
+  return null;
+}
+
+function evaluateSegments(command, depth, session = { autonomous: false, sessionCwd: null }, ctx = null) {
   if (!command) return { allowed: true };
   // 单次评估只读一次 workflow.json（见下方各调用点显式传 cfg）
   const cfg = loadWorkflowConfig();
   const HATCHES = releaseHatches(cfg.envPrefix);
   const segs = splitSegments(command);
   const single = segs.length === 1;
+  const autonomous = session.autonomous === true;
+  // 自治会话的写目标判定（见「自治会话的写目标判定」节）：整次评估共享一份检出根缓存（ctx.probe），
+  // 解析基准（ctx.base / baseUnknown）随命令链里的 cd 推进；嵌套载荷递归时拷贝一份，内层的 cd 不外泄
+  if (autonomous && !ctx) {
+    ctx = {
+      probe: { done: false, root: null, tmp: null, error: null },
+      sessionCwd: session.sessionCwd,
+      base: session.sessionCwd ? physicalPath(session.sessionCwd) : null,
+      baseUnknown: !session.sessionCwd,
+    };
+  }
+  const judge = autonomous ? createWriteJudge(ctx) : null;
   let pushSeen = false;
   let tagSeen = false;
   let releaseWhitelisted = false;
   const ports = protectedPorts(cfg);
   let portBlock = null;
 
-  for (const { text: seg, pipeIn } of segs) {
+  for (const { text: seg, pipeIn, sepAfter } of segs) {
     const parsed = shellWords(seg);
     const words = parsed.words.filter(Boolean);
     if (!words.length) continue;
@@ -1255,12 +1871,12 @@ function evaluateSegments(command, depth) {
     // ① 嵌套载荷（$(…)、反引号、子壳、env -S '…'）：递归评估，被拦即整串被拦——包装不改变载荷的裁决结果
     if (depth < 3) {
       for (const inner of nestedCommandPayloads(seg)) {
-        const subv = evaluateSegments(inner, depth + 1);
+        const subv = evaluateSegments(inner, depth + 1, session, ctx ? { ...ctx } : null);
         if (!subv.allowed) return subv;
       }
       const { sPayload } = envPrefixSpan(words, 0);
       if (sPayload) {
-        const subv = evaluateSegments(sPayload, depth + 1);
+        const subv = evaluateSegments(sPayload, depth + 1, session, ctx ? { ...ctx } : null);
         if (!subv.allowed) return subv;
       }
     }
@@ -1268,8 +1884,14 @@ function evaluateSegments(command, depth) {
     // ② 定位本段真正的命令位：剥 shell 语法字（{ ! then do …）→ 剥赋值 / env 前缀 → 剥 command / builtin / exec
     let pos = 0;
     while (words[pos] !== undefined && SHELL_SYNTAX_RE.test(words[pos])) pos += 1;
+    const prefixStart = pos; // 赋值 / env 前缀的起点（pos 稍后被改写为命令位）
     const span = envPrefixSpan(words, pos, HATCHES);
     const auth = span.auth;
+    // 自治会话：一切逃生口失效且显式拒（hatch-in-autonomous）——逃生口只在有人在环的会话有效
+    if (autonomous) {
+      const hatch = hatchAssignment({ seg, words, from: prefixStart, to: span.i, envPrefix: cfg.envPrefix });
+      if (hatch) return hatchInAutonomousVerdict(hatch);
+    }
     let dangerous = words
       .slice(pos, span.i)
       .find((a) => isAssignment(a) && !SAFE_ENV_ASSIGNMENT_RE.test(a) && !/^GIT_EXEC_PATH=/.test(a) && DANGEROUS_ENV_NAME_RE.test(a.slice(0, a.indexOf('='))));
@@ -1309,6 +1931,14 @@ function evaluateSegments(command, depth) {
     const effSepWords = dashed ? ['git', dashed[1].toLowerCase(), ...parsed.sepWords.slice(pos + 1)] : parsed.sepWords.slice(pos);
     if (!effWords.length) continue;
     const effSeg = effWords.join(' ');
+    // 路径视角（与 effWords 同下标）：写目标判定从这里取路径——PowerShell 的反斜杠不是转义符
+    const effPath = dashed ? ['git', dashed[1].toLowerCase(), ...parsed.pathWords.slice(pos + 1)] : parsed.pathWords.slice(pos);
+
+    // 自治会话不得再起 agent CLI（嵌套会话不继承本会话注入的 hook）
+    if (autonomous) {
+      const nested = nestedAgentCliVerdict(head, effPath.slice(1));
+      if (nested) return nested;
+    }
 
     // ③ 解释器：内联代码 flag、从标准输入吃代码
     const inlineV = interpreterInlineVerdict(effSeg);
@@ -1319,13 +1949,32 @@ function evaluateSegments(command, depth) {
     const engineV = engineControlWords(effWords, effSepWords);
     if (engineV) return engineV;
     // ⑤ 写文件的目标不得落在会话检出之外
-    const writeTargets = fileWriteTargets(effWords);
-    if (/^tee(?:\.exe)?$/i.test(head)) writeTargets.push(...effWords.slice(1).filter((t) => !t.startsWith('-')));
-    // PowerShell 的写文件 cmdlet：位置参数（或 -FilePath / -Path 的取值）就是写入目标
-    if (/^(?:Out-File|Set-Content|Add-Content)$/i.test(head)) writeTargets.push(...effWords.slice(1).filter((t) => !t.startsWith('-')));
-    const outside = writeTargets.find(isOutsideWriteTarget);
-    if (outside) {
-      return { allowed: false, rule: 'redirect-outside', reason: `把输出写到 ${outside}——会话检出之外的路径（含用户主目录与主仓检出）不归本会话写；写相对路径或临时目录` };
+    const operands = effPath.slice(1).filter((t) => !t.startsWith('-'));
+    if (judge) {
+      // 自治会话：先按本段的 cd 推进解析基准，再收集全部写目标（重定向 / tee / PowerShell 写 cmdlet /
+      // 写类命令的写入操作数），逐个规范化后判是否落在会话检出内
+      judge.noteCd(head, effPath.slice(1), sepAfter);
+      const targets = fileWriteTargets(effPath).map((t) => ({ t, rule: 'redirect-outside' }));
+      if (/^tee(?:\.exe)?$/i.test(head)) targets.push(...operands.map((t) => ({ t, rule: 'write-outside' })));
+      // PowerShell 的写文件 cmdlet：位置参数（或 -FilePath / -Path 的取值）就是写入目标
+      if (/^(?:Out-File|Set-Content|Add-Content)$/i.test(head)) targets.push(...operands.map((t) => ({ t, rule: 'redirect-outside' })));
+      const writeCmd = writeCommandTargets(head, effPath.slice(1));
+      if (writeCmd?.unparseable) return judge.unresolved(writeCmd.unparseable, '写入目标位置无法可靠判定');
+      if (writeCmd) targets.push(...writeCmd.targets.map((t) => ({ t, rule: 'write-outside' })));
+      if (targets.length) {
+        for (const { t, rule } of targets) {
+          const v = judge.judge(t, rule);
+          if (v) return v;
+        }
+      }
+    } else {
+      const writeTargets = fileWriteTargets(effWords);
+      if (/^tee(?:\.exe)?$/i.test(head)) writeTargets.push(...effWords.slice(1).filter((t) => !t.startsWith('-')));
+      if (/^(?:Out-File|Set-Content|Add-Content)$/i.test(head)) writeTargets.push(...effWords.slice(1).filter((t) => !t.startsWith('-')));
+      const outside = writeTargets.find(isOutsideWriteTarget);
+      if (outside) {
+        return { allowed: false, rule: 'redirect-outside', reason: `把输出写到 ${outside}——会话检出之外的路径（含用户主目录与主仓检出）不归本会话写；写相对路径或临时目录` };
+      }
     }
     // ⑥ npm 家族里能把执行引到别处的 flag
     if (NPM_FAMILY_RE.test(head)) {
@@ -1336,7 +1985,7 @@ function evaluateSegments(command, depth) {
     if (depth < 3) {
       const wrapper = shellWrapperPayload(effSeg);
       if (wrapper) {
-        const subv = evaluateSegments(wrapper, depth + 1);
+        const subv = evaluateSegments(wrapper, depth + 1, session, ctx ? { ...ctx } : null);
         if (!subv.allowed) return subv;
       }
     }
@@ -1400,12 +2049,15 @@ function evaluateSegments(command, depth) {
     // 合并入口收口（2026-12-09）：手工 git merge 会绕过 feature-branch finish 的 rebase、
     // testCmd、.finish.lock 串行化与 worktree 清理。finish 内部直接 execFileSync('git', ...)
     // 不经过本策略，不受影响；--abort/--continue/--quit 是收尾动作，放行。
+    // 逃生口名字经 envPrefix 派生（此前写死 AGENTS_*，自定义前缀的宿主这条例外永远不生效）；
+    // 只认赋值前缀位上的 token（此前按整段文本正则，提交信息里出现同样字符串也会放行）
+    const manualMergeHatch = `${cfg.envPrefix || 'AGENTS'}_ALLOW_MANUAL_MERGE=1`;
     if (sub === 'merge' && !/--(?:abort|continue|quit)\b/.test(effSeg)
-        && !/(?:^|\s)AGENTS_ALLOW_MANUAL_MERGE=1(?:\s|$)/.test(seg)) {
+        && !words.slice(prefixStart, span.i).includes(manualMergeHatch)) {
       return {
         allowed: false,
         rule: 'merge-entry',
-        reason: '手工 git merge（绕过 feature-branch finish 的 rebase/门禁/.finish.lock/清理）。请用 node .dockmaster/scripts/feature-branch.mjs finish <task-id>；确需手工合并时以 AGENTS_ALLOW_MANUAL_MERGE=1 前缀单条执行并说明理由',
+        reason: `手工 git merge（绕过 feature-branch finish 的 rebase/门禁/.finish.lock/清理）。请用 node .dockmaster/scripts/feature-branch.mjs finish <task-id>；确需手工合并时由人在环里以 ${manualMergeHatch} 前缀单条执行并说明理由（自治会话内逃生口无效）`,
       };
     }
     if (sub === 'push') {

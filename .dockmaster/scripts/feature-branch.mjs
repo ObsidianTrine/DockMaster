@@ -1197,6 +1197,9 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
       }
 
       // 2) verification (testCmd from .dockmaster/workflow.json) inside the worktree — all green before delivery
+      // 树校验①：验证前记下 worktree 的树。门禁验证的就是这棵——验证期间被推进（testCmd 自己提交、
+      // 并发 agent 误入）则验证结论不覆盖即将合入的树，宁可不合入（与批路径「回放前复查现场」同口径）。
+      const verifiedTree = gitInDir(wtPath, ['rev-parse', 'HEAD^{tree}']).trim();
       let verification = { ok: true, attempts: 0, verifyMs: 0, quietWaitMs: 0 };
       if (!skip) {
         if (!loadWorkflowConfig().testCmd) {
@@ -1206,6 +1209,10 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
           verification = await runVerification(taskId, wtPath, { capture });
           if (!verification.ok) return { ...ctx, status: 'verification_failed', behind, ...verification };
           if (inLock) dieUnlessFinishLockOwned('验证', `finish ${taskId}`);
+          const postVerifyTree = gitInDir(wtPath, ['rev-parse', 'HEAD^{tree}']).trim();
+          if (postVerifyTree !== verifiedTree) {
+            die(`验证期间 worktree 被推进（树 ${verifiedTree.slice(0, 7)} → ${postVerifyTree.slice(0, 7)}）——门禁验证的不是即将合入的树。未合入；确认没有别的进程在驱动这个 worktree（查 testCmd 是否有提交行为）后重跑。`);
+          }
         }
       }
       const verifiedHead = gitInDir(wtPath, ['rev-parse', 'HEAD']).trim();
@@ -1224,6 +1231,12 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
       const nowHead = gitInDir(wtPath, ['rev-parse', 'HEAD']).trim();
       if (nowHead !== verifiedHead) {
         die(`branch ${branch} was advanced during verification (${verifiedHead.slice(0, 7)} -> ${nowHead.slice(0, 7)}) — the verified tree is not the one about to merge. Nothing was merged; make sure nobody else is driving this worktree, then re-run.`);
+      }
+      // 树校验②：等锁窗口里分支也可能被推进到另一棵树（新提交 + revert 的树恰好绕过 tip 对比）。
+      // 落下的必须是验证过的那棵树——比 commit 更硬的口径。
+      const nowTree = gitInDir(wtPath, ['rev-parse', 'HEAD^{tree}']).trim();
+      if (nowTree !== verifiedTree) {
+        die(`验证期间 worktree 被推进（树 ${verifiedTree.slice(0, 7)} → ${nowTree.slice(0, 7)}）——门禁验证的不是即将合入的树。未合入；确认没有别的进程在驱动这个 worktree 后重跑。`);
       }
       dieIfMidMerge(`finish ${taskId}`);
       if (currentBranch() !== base) {
@@ -1255,6 +1268,18 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
           `  ${[String(e.message).trim(), String(e.stderr ?? '').trim()].filter(Boolean).join(CRLF_N + '  ')}`);
       }
       const mergeCommit = git(['rev-parse', base]);
+      // 树校验③（终局兜底，与批路径回放同口径）：合并提交落下的树必须就是验证过的那棵。
+      // 不一致说明落钩窗口里有树级别的意外（合并产物不是分支 tip 的树）——还原到合并前的基准
+      // tip 再 die，绝不留半截，输出里写明未合入。
+      const mergedTree = git(['rev-parse', 'HEAD^{tree}']);
+      if (mergedTree !== verifiedTree) {
+        try {
+          git(['reset', '--hard', baseTip]);
+        } catch (e) {
+          die(`merge of ${branch} 落到 ${base} 的树（${mergedTree.slice(0, 7)}）与验证过的树（${verifiedTree.slice(0, 7)}）不一致，且自动还原失败（${String(e.message).trim()}）——主检出可能停在异常状态，请人工核对：git reset --hard ${baseTip.slice(0, 7)}。`);
+        }
+        die(`merge of ${branch} 落到 ${base} 的树（${mergedTree.slice(0, 7)}）与验证过的树（${verifiedTree.slice(0, 7)}）不一致——已还原，${base} 回到合并前的 ${baseTip.slice(0, 7)}，未合入。核对合并产物（git show --stat ${mergeCommit.slice(0, 7)}）后重跑。`);
+      }
       console.log(`Merged ${branch} into ${base} (--no-ff).`);
 
       // 3b) hotfix 车道：修复已落主干，但生产分支还没有——落一张回合并欠条（TBD 主干先行

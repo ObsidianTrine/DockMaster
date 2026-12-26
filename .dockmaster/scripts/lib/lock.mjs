@@ -114,3 +114,26 @@ export function verifyLock(repoRoot, manifest) {
   const extra = Object.keys(current.files).filter((rel) => !(rel in (lock.files ?? {})));
   return { ok: !missing.length && !changed.length && !extra.length, missing, changed, extra, lock };
 }
+
+const DRIFT_HINTS = {
+  missing: '锁里有、盘上没有（引擎文件被删）',
+  changed: '内容与锁不符（引擎文件被改）',
+  extra: '不在锁里：引擎旧版本的遗骸（重跑 init upgrade 会按旧锁修剪），或宿主自有文件（移出引擎目录或登记进 manifest）',
+};
+
+/** 锁漂移点名：每类一行标题 + 文件名（最多 limit 个，超出给计数）。只报计数不点名时，
+ *  「extra=37」没人知道该删哪个文件——doctor 与 init 的漂移报告共用这一份。 */
+export function lockDriftLines(v, limit = 20) {
+  const lines = [];
+  for (const kind of ['missing', 'changed', 'extra']) {
+    const list = [...v[kind]].sort();
+    if (!list.length) continue;
+    lines.push(`  ${kind}（${list.length}；${DRIFT_HINTS[kind]}）：`);
+    for (const rel of list.slice(0, limit)) lines.push(`    ${rel}`);
+    if (list.length > limit) lines.push(`    …（另 ${list.length - limit} 个未列出）`);
+  }
+  return lines;
+}
+
+/** 漂移计数摘要（首行用；文件名见 lockDriftLines）。 */
+export const lockDriftSummary = (v) => `missing=${v.missing.length} changed=${v.changed.length} extra=${v.extra.length}`;

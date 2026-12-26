@@ -144,6 +144,51 @@ test('doctor：version 比引擎新判 error（指路 upgrade）；嵌套未知�
   }
 });
 
+// ---- doctor：锁漂移点名到文件 ----
+
+test('doctor 对锁漂移点名：missing / changed / extra 各列文件名，--json 带完整文件清单', () => {
+  const dir = makeHost();
+  try {
+    assert.equal(runInit(dir, ['refresh-lock']).status, 0);
+    fs.unlinkSync(path.join(dir, DM, 'hooks', 'h.mjs')); // missing：锁里有、盘上没有
+    write(dir, `${DM}/scripts/a.mjs`, 'tampered\n'); // changed：内容与锁不符
+    write(dir, `${DM}/scripts/host-own.mjs`, 'host owned\n'); // extra：不在任何锁里
+    const text = runInit(dir, ['doctor']);
+    assert.notEqual(text.status, 0, '漂移下 doctor 非 0');
+    assert.match(text.out, /✗ \[engine\.lock\] 引擎锁漂移：missing=1 changed=1 extra=1/);
+    const block = text.out.slice(text.out.indexOf('[engine.lock]'));
+    assert.match(block, /missing（1；[^\n]*\n\s+\.dockmaster\/hooks\/h\.mjs\n/, 'missing 点名');
+    assert.match(block, /changed（1；[^\n]*\n\s+\.dockmaster\/scripts\/a\.mjs\n/, 'changed 点名');
+    assert.match(block, /extra（1；[^\n]*\n\s+\.dockmaster\/scripts\/host-own\.mjs/, 'extra 点名');
+
+    const json = runInit(dir, ['doctor', '--json']);
+    assert.equal(json.status, 1);
+    assert.deepEqual(doctorCheck(json, 'engine.lock').files, {
+      missing: ['.dockmaster/hooks/h.mjs'],
+      changed: ['.dockmaster/scripts/a.mjs'],
+      extra: ['.dockmaster/scripts/host-own.mjs'],
+    });
+  } finally {
+    rmRf(dir);
+  }
+});
+
+test('doctor 点名每类最多 20 个 + 计数；--json 仍是完整清单', () => {
+  const dir = makeHost();
+  try {
+    assert.equal(runInit(dir, ['refresh-lock']).status, 0);
+    for (let i = 1; i <= 25; i += 1) write(dir, `${DM}/hooks/extra-${String(i).padStart(2, '0')}.mjs`, 'x\n');
+    const text = runInit(dir, ['doctor']);
+    const block = text.out.slice(text.out.indexOf('[engine.lock]'));
+    assert.match(block, /extra（25；/);
+    assert.equal((block.match(/\.dockmaster\/hooks\/extra-\d+\.mjs/g) ?? []).length, 20, '文本只列 20 个');
+    assert.match(block, /另 5 个未列出/);
+    assert.equal(doctorCheck(runInit(dir, ['doctor', '--json']), 'engine.lock').files.extra.length, 25, 'JSON 列全');
+  } finally {
+    rmRf(dir);
+  }
+});
+
 // ---- 备份不落契约根（repo-layout I1）：init --force / migrate ----
 
 const listConfigBackups = (root) => {

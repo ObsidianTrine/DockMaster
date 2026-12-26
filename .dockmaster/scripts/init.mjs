@@ -50,7 +50,7 @@ import { loadProfileDefs, detectProfiles, detectRepo } from './lib/detect.mjs';
 import { ensureDevelopBranch, INTEGRATION_BRANCH } from './lib/branches.mjs';
 import { mergeProfiles, suggestConfig } from './lib/profiles.mjs';
 import { atomicWriteText, backupFile, buildAgentsMd, ensureGitignore, gitignoreMissing, ensureTemplateFile } from './lib/scaffold.mjs';
-import { computeEngineLock, writeLock, verifyLock, readLock } from './lib/lock.mjs';
+import { computeEngineLock, writeLock, verifyLock, readLock, lockDriftLines, lockDriftSummary } from './lib/lock.mjs';
 import { WORKFLOW_CONFIG_VERSION, loadWorkflowConfig } from './workflow-config.mjs';
 import { checkAgainstBaseline } from './portability-lint.mjs';
 import { loadLayout, projectPath, statePath } from './orchestrator/paths.mjs';
@@ -365,7 +365,7 @@ function writeEngineLock(repoRoot, { dryRun = false } = {}) {
  * 基线可被洗白）；锁已在时只校验、不重签——重签是「人工确认引擎面改动」的动作，只属于显式的
  * refresh-lock（见 cmdRefreshLock 的注释：刻意不做成 init 的副作用）。此前这三条路径都顺手
  * writeEngineLock，任何一次 init 都会把引擎面漂移洗成新基线，doctor 的漂移判红形同虚设。
- * 返回 { status: 'none' | 'written' | 'ok' | 'drift', lock?, detail? }。
+ * 返回 { status: 'none' | 'written' | 'ok' | 'drift', lock?, drift? }。
  */
 function ensureEngineLock(repoRoot, { dryRun = false } = {}) {
   const manifestPath = path.join(repoRoot, '.dockmaster', 'engine-manifest.json');
@@ -380,7 +380,7 @@ function ensureEngineLock(repoRoot, { dryRun = false } = {}) {
     const v = verifyLock(repoRoot, manifest);
     return v.ok
       ? { status: 'ok', lock: v.lock }
-      : { status: 'drift', detail: `missing=${v.missing.length} changed=${v.changed.length} extra=${v.extra.length}` };
+      : { status: 'drift', drift: v };
   }
   const lock = computeEngineLock(repoRoot, manifest);
   if (!dryRun) writeLock(repoRoot, lock);
@@ -395,7 +395,9 @@ function reportEngineLock(result, dryRun) {
   } else if (result.status === 'ok') {
     console.log(`✓ 引擎锁与引擎文件一致（${n} 个文件；未重签——重签只属于 refresh-lock）`);
   } else {
-    console.warn(`⚠ 引擎锁漂移（${result.detail}）：未重签——确认引擎面 diff 无误后跑 node .dockmaster/scripts/init.mjs refresh-lock；doctor 会把漂移判红`);
+    const v = result.drift;
+    console.warn(`⚠ 引擎锁漂移（${lockDriftSummary(v)}）：未重签——确认引擎面 diff 无误后跑 node .dockmaster/scripts/init.mjs refresh-lock；doctor 会把漂移判红`);
+    for (const line of lockDriftLines(v)) console.warn(line);
   }
 }
 
@@ -628,7 +630,8 @@ function cmdProfile(repoRoot, flags) {
 
 function cmdDoctor(repoRoot, flags) {
   const checks = [];
-  const add = (id, level, message) => checks.push({ id, level, message });
+  // details（可选）：随检查项进 --json 的结构化明细，如锁漂移的文件清单
+  const add = (id, level, message, details) => checks.push({ id, level, message, ...details });
   const json = flags.get('json') === true;
 
   // 1) manifest
@@ -751,11 +754,16 @@ function cmdDoctor(repoRoot, flags) {
       if (v.ok) {
         add('engine.lock', 'ok', `引擎锁与文件一致（${lock.engine?.version ?? '?'}）`);
       } else {
-        const detail = `missing=${v.missing.length} changed=${v.changed.length} extra=${v.extra.length}`;
         const tail = allowDrift
           ? '（AGENTS_ALLOW_LOCK_DRIFT=1 已降级为 warn）'
           : '——引擎面（hooks/ 与 scripts/policy.mjs 是红线本体）被改动即视为授权面被改：确认 diff 无误后跑 node .dockmaster/scripts/init.mjs refresh-lock 重签；开发期临时放行 AGENTS_ALLOW_LOCK_DRIFT=1';
-        add('engine.lock', allowDrift ? 'warn' : 'error', `引擎锁漂移：${detail}${tail}`);
+        // 点名到文件：只报计数时「extra=37」没人知道该删哪个
+        add(
+          'engine.lock',
+          allowDrift ? 'warn' : 'error',
+          [`引擎锁漂移：${lockDriftSummary(v)}`, ...lockDriftLines(v), tail].join('\n'),
+          { files: { missing: v.missing, changed: v.changed, extra: v.extra } },
+        );
       }
     }
   }

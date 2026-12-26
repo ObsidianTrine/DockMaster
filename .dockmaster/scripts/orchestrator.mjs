@@ -1841,6 +1841,12 @@ export async function cmdRun(repoRoot, taskId, opts) {
             });
             blockersCriteria = (n) => `审查降级（双 critic 单侧幸存）判定存在 ${n} 条阻塞项（阻塞项 > 0 即返工；逐条意见见下方失败输出）`;
           } else if ((primary.spawnFailed || (primary.exitCode ?? 0) !== 0)) {
+            // B1 急停口径（与 worker close 后同款）：reviewer 是被急停 killTree 杀掉的——
+            // 按 stopped 语义收敛，不记 review_engine_failed（双 critic 同款，2026-12 独立审查补）
+            if (pollStopGate()) {
+              await convergeStopped();
+              return;
+            }
             // B4 熔断口径（双 critic 同款）：reviewer 被 budget.onTrip killTree 杀掉——
             // 按熔断口径留痕收敛，不记 review_engine_failed
             if (budget.tripped) {
@@ -1905,6 +1911,14 @@ export async function cmdRun(repoRoot, taskId, opts) {
           // CLI 凭据失效时 result 事件携带 "Not logged in" 错误文本）。与 worker stuck 同等
           // 处置：可操作报错 + 留痕 + 通知，修复引擎后 resume。
           if (!verdict && (review.exitCode ?? 0) !== 0) {
+            // B1 急停口径（与 worker close 后同款，2026-12 独立审查补）：reviewer 是被急停
+            // （信号/闸文件）killTree 杀掉的——引擎"死亡"是急停的结果，不是引擎故障：按
+            // stopped 语义收敛，不记 review_engine_failed（否则急停被误报成审查引擎坏，
+            // 人工被引去修引擎）。
+            if (pollStopGate()) {
+              await convergeStopped();
+              return;
+            }
             // B4 熔断口径：reviewer 是被 budget.onTrip killTree 杀掉的（wall/token 熔断在
             // 审查段触发）——引擎"死亡"是熔断的结果，不是引擎故障：按熔断口径留痕收敛，
             // 不记 review_engine_failed（否则熔断被误报成审查引擎坏，人工去修引擎）。
@@ -1980,10 +1994,14 @@ export async function cmdRun(repoRoot, taskId, opts) {
       }
       // ---- B4 熔断口径（合并闸之前）：wall 熔断在审查段触发时 trip() 已杀 reviewer 并
       // 停挂 timer，但既有检查只在循环顶/worker close 后——不在审查完就自动合并。
-      //（审查通过路径已把卡从 reviewing 移回 running；fastlane 全程 running。）
+      // 卡态自省（2026-12 独立审查补）：非 fastlane 的审查通过路径卡仍在 reviewing/
+      //（gateFrom 才把它移走），返工路径才回 running——按活态落位，不假设 running。
       if (budget.tripped) {
         appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
-        moveCard(root, taskId, 'running', 'blocked');
+        const liveState = findCard(root, taskId)?.state;
+        if (liveState === 'running' || liveState === 'reviewing') {
+          moveCard(root, taskId, liveState, 'blocked');
+        }
         appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
         archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
         await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);

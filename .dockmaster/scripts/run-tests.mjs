@@ -115,7 +115,10 @@ function collectCoverage(covDir) {
       } catch {
         continue;
       }
-      const at = p.indexOf('/.dockmaster/');
+      // 取**最后**一段 /.dockmaster/：worktree 内的引擎副本物理路径是
+      // <主仓>/.dockmaster/worktrees/<task>/.dockmaster/scripts/...，取第一段会把
+      // rel 折算成 worktrees/<task>/... 而被引擎面正则整批丢弃（2026-12 独立审查）
+      const at = p.lastIndexOf('/.dockmaster/');
       if (at < 0) continue;
       const rel = p.slice(at + '/.dockmaster/'.length).replaceAll('\\', '/');
       // 只统计引擎面（scripts/**、hooks/**）——测试文件/门禁桩/宿主面不在棘轮范围

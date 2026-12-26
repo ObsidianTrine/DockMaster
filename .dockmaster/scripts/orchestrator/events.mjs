@@ -201,8 +201,11 @@ function faultHook(type) {
 }
 
 /**
- * 追加一个事件（seq 自动单调递增；同步 append 一整行，避免交错）。seq 跨进程不回跳、不重复的
- * 口径：以盘上文件大小探知别的进程写过，写过就对齐到全账最大 seq 再续。
+ * 追加一个事件（seq 自动递增；同步 append 一整行，避免交错）。seq 跨进程**尽力**单调：
+ * 以盘上文件大小探知别的进程写过，写过就对齐到全账最大 seq 再续。如实记（2026-12 独立审查）：
+ * 两个进程在同一瞬间双双 miss 缓存仍会各取同一 max seq——毫秒级重号窗口存在；闭环的
+ * 单驱动者约束（任务锁）把实际写者收敛为单进程，并行短窗口写者（follow/orphan-heal/
+ * sweep）只影响观测排序，不影响崩溃恢复语义。
  */
 export function appendEvent(dir, type, fields = {}) {
   fs.mkdirSync(dir, { recursive: true });

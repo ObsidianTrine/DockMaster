@@ -194,3 +194,30 @@ test('B1-⑤ 被停止的卡不被 autoresume 自动续跑（drain 的自动续�
     cleanupPort(port);
   }
 });
+
+test('B1-⑥ 审查段急停（2026-12 独立审查补）：reviewer 被急停收敛为 stopped，绝不误报 review_engine_failed', async () => {
+  // worker 快（共享延时 800ms）、reviewer 慢（REVIEW_DELAY 6s）+ REVIEW_FAIL（引擎级失败形态）
+  // ——急停闸在 reviewer 窗口内落地（review spawn 检查已过），reviewer close 进故障分支时
+  // pollStopGate 已置位：按 stopped 语义收敛（修复前这里记 review_engine_failed，人工被引去修引擎）。
+  const port = makePort();
+  try {
+    const id = 'aa-review-stop';
+    submitCard(port, { id, hints: `docs/notes-${id}.md` });
+    const env = { ...mockEnv(800), ORCH_MOCK_REVIEW_DELAY_MS: '6000', ORCH_MOCK_REVIEW_FAIL: '1' };
+    const running = spawnOrch(port, ['run', id, '--backend', 'mock'], env);
+    await waitFor(() => of(readEventsOf(port, id), 'worker_spawned').some((e) => e.pid), 'worker 会话开工');
+    await new Promise((r) => setTimeout(r, 1500)); // worker 会话（800ms）已过、reviewer 窗口（~1s–7s）内
+    const stopped = runOrch(port, ['stop', id]);
+    assert.equal(stopped.status, 0, stopped.out);
+    const r = await running;
+    assert.equal(r.status, 0, `审查段急停应收敛退出（exit=${r.status}）\n${r.out}`);
+    // stop 命令在 POSIX 上先给锁属主发 SIGTERM——signal 与 stop-file 谁先锁存都算收敛（B1-③ 同口径）
+    assertConverged(port, id, { by: process.platform === 'win32' ? 'stop-file' : 'signal' });
+    const events = readEventsOf(port, id);
+    assert.equal(of(events, 'review_engine_failed').length, 0, '审查段急停不得记 review_engine_failed');
+    assert.ok(of(events, 'review_spawned').length >= 1, '审查会话确实到过（覆盖故障分支，而非审查 spawn 前收敛）');
+    assert.equal(of(events, 'circuit_breaker').length, 0, '不是预算熔断（急停与熔断口径分立）');
+  } finally {
+    cleanupPort(port);
+  }
+});

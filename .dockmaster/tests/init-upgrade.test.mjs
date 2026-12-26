@@ -143,3 +143,42 @@ test('doctor：version 比引擎新判 error（指路 upgrade）；嵌套未知�
     rmRf(dir);
   }
 });
+
+// ---- 备份不落契约根（repo-layout I1）：init --force / migrate ----
+
+const listConfigBackups = (root) => {
+  const d = path.join(root, DM, 'state', 'backups', 'config');
+  return fs.existsSync(d) ? fs.readdirSync(d).sort() : [];
+};
+
+test('init --force / migrate：配置备份落 .dockmaster/state/backups/ 并打印路径；契约根不出现 .bak；dry-run 不落盘', () => {
+  const dir = makeHost();
+  try {
+    const original = fs.readFileSync(path.join(dir, WORKFLOW), 'utf8');
+    const forced = runInit(dir, ['init', '--force', '--defaults']);
+    assert.equal(forced.status, 0, `init --force 应成功：${forced.out.slice(-600)}`);
+    assert.match(forced.out, /原 workflow\.json 已备份: .*\.dockmaster[/\\]state[/\\]backups[/\\]config[/\\]workflow\.json\.\d{8}-\d{6}-\d{3}.*\.bak/, '输出打印备份路径');
+    const backups = listConfigBackups(dir);
+    assert.equal(backups.length, 1);
+    assert.equal(fs.readFileSync(path.join(dir, DM, 'state', 'backups', 'config', backups[0]), 'utf8'), original, '备份是覆盖前的原文');
+    assert.notEqual(fs.readFileSync(path.join(dir, WORKFLOW), 'utf8'), original, '配置已重建');
+    assert.deepEqual(contractRootStrays(dir), [], '契约根不得出现 .bak（宿主引擎自测的 I1 不变量）');
+
+    // migrate：补键前同样只往 state/backups/ 写备份；--dry-run 一个字节都不落
+    writeWorkflow(dir, { version: 1, projectName: 'demo-project', baseBranch: 'main' });
+    const before = listConfigBackups(dir);
+    const dry = runInit(dir, ['migrate', '--dry-run']);
+    assert.equal(dry.status, 0, dry.out);
+    assert.match(dry.out, /\[dry-run\] 将补齐/);
+    assert.deepEqual(listConfigBackups(dir), before, 'dry-run 不写备份');
+    const mig = runInit(dir, ['migrate']);
+    assert.equal(mig.status, 0, mig.out);
+    assert.match(mig.out, /已补齐：.*（备份 .*\.dockmaster[/\\]state[/\\]backups[/\\]config[/\\]/);
+    assert.equal(listConfigBackups(dir).length, before.length + 1);
+    assert.deepEqual(contractRootStrays(dir), []);
+    // 运行态目录不入库：migrate 自己兜了 .gitignore 的托管段
+    assert.match(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), /\.dockmaster\/state\//);
+  } finally {
+    rmRf(dir);
+  }
+});

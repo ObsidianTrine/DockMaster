@@ -5,7 +5,7 @@
 //   node .dockmaster/scripts/init.mjs [init] [--defaults] [--force] [--dry-run]
 //       幂等初始化：探测技术栈 → 生成或**增量补齐** workflow.json → 注册宿主 hook →
 //       补 AGENTS.md / .gitignore / 引擎锁。已存在的 workflow.json 默认原样保留，
-//       只补缺失的可移植键；--force 才按问答重建（覆盖前写 .bak）。
+//       只补缺失的可移植键；--force 才按问答重建（覆盖前把旧配置备份到 .dockmaster/state/backups/）。
 //       检测到外来配置（projectName ≠ 目录名，即整目录拷来的母仓配置）时提示改用 new。
 //   node .dockmaster/scripts/init.mjs new [--defaults] [--dry-run]
 //       **新项目接入**（把整个 .dockmaster/ 拷进项目后的唯一入口）：项目面重置为骨架
@@ -53,7 +53,7 @@ import { atomicWriteText, backupFile, buildAgentsMd, ensureGitignore, gitignoreM
 import { computeEngineLock, writeLock, verifyLock, readLock } from './lib/lock.mjs';
 import { WORKFLOW_CONFIG_VERSION, loadWorkflowConfig } from './workflow-config.mjs';
 import { checkAgainstBaseline } from './portability-lint.mjs';
-import { loadLayout, resetLayoutCache, stateRoot, projectPath } from './orchestrator/paths.mjs';
+import { loadLayout, projectPath, statePath } from './orchestrator/paths.mjs';
 
 function die(msg, code = 1) {
   console.error(`✗ ${msg}`);
@@ -248,7 +248,7 @@ async function cmdNew(repoRoot, flags) {
   console.log('── 3/4 重建 workflow.json（探测链 + 问答）──');
   const newFlags = new Map(flags);
   newFlags.set('force', true);
-  await cmdInit(repoRoot, newFlags);
+  await cmdInit(repoRoot, newFlags, { backupConfig: false });
 
   console.log('── 4/4 收尾 ──');
   // 引擎锁已在上一步 cmdInit 里落位（只补缺、不重签，见 ensureEngineLock）
@@ -293,8 +293,13 @@ function deriveEngineGuard(cfg) {
   };
 }
 
+/** 备份根：状态面下的 backups/（运行态，永不入库）。init --force / migrate / upgrade 覆盖前的副本都落这里——
+ *  契约根（.dockmaster/ 根）只许有契约文件，此前写在那里的 workflow.json.bak 会让宿主引擎自测判红。 */
+const backupsRoot = (repoRoot) => statePath(repoRoot, 'backups');
+const configBackupDir = (repoRoot) => path.join(backupsRoot(repoRoot), 'config');
+
 /** 增量迁移：只补缺失的可移植键，不覆盖任何既有值。 */
-function migrateConfig(repoRoot, { dryRun = false } = {}) {
+function migrateConfig(repoRoot, { dryRun = false, backupDir = configBackupDir(repoRoot) } = {}) {
   const wfPath = path.join(repoRoot, '.dockmaster', 'workflow.json');
   if (!fs.existsSync(wfPath)) return { ok: false, reason: 'workflow.json 不存在（先跑 init）', added: [] };
   let cfg;
@@ -336,7 +341,7 @@ function migrateConfig(repoRoot, { dryRun = false } = {}) {
   }
 
   if (!added.length) return { ok: true, added: [] };
-  const bak = dryRun ? null : backupFile(wfPath);
+  const bak = dryRun ? null : backupFile(backupDir, wfPath);
   if (!dryRun) atomicWriteText(wfPath, `${JSON.stringify(cfg, null, 2)}\n`);
   return { ok: true, added, backup: bak, dryRun };
 }
@@ -491,7 +496,10 @@ function printHandoff() {
   console.log('6. nightly 定时巡检（可选）：node .dockmaster/scripts/orchestrator.mjs schedule install --dry-run');
 }
 
-function cmdInit(repoRoot, flags) {
+/** @param {Map} flags 解析后的命令行开关
+ *  @param {{backupConfig?: boolean}} [opts] backupConfig=false：重建配置前不备份旧 workflow.json（new 专用——
+ *      被替换的是整目录拷来的母仓配置，以 git 历史为备份，且 new 刚清空 state/，不再往里写） */
+function cmdInit(repoRoot, flags, opts = {}) {
   const hooksOnly = flags.get('hooks-only') === true;
   const force = flags.get('force') === true;
   const skipAgentsMd = flags.get('skip-agents-md') === true;
@@ -509,7 +517,7 @@ function cmdInit(repoRoot, flags) {
   const exists = fs.existsSync(wfPath);
 
   if (exists && !force) {
-    console.log(`· ${wfPath} 已存在，原样保留（要按问答重建请加 --force，覆盖前会写 .bak 备份）`);
+    console.log(`· ${wfPath} 已存在，原样保留（要按问答重建请加 --force，覆盖前会备份到 ${path.relative(repoRoot, configBackupDir(repoRoot)).replace(/\\/g, '/')}/）`);
     warnForeignConfig(repoRoot, wfPath);
     const m = migrateConfig(repoRoot, { dryRun });
     if (m.ok && m.added.length) console.log(`${dryRun ? '· [dry-run] 将补齐' : '✓ 已补齐'}可移植配置键：${m.added.join(', ')}${m.backup ? `（备份 ${m.backup}）` : ''}`);
@@ -547,8 +555,8 @@ function cmdInit(repoRoot, flags) {
 
   // 生成路径：无 workflow.json，或显式 --force
   return generateConfig(repoRoot, flags).then((cfg) => {
-    if (exists && !dryRun) {
-      const bak = backupFile(wfPath);
+    if (exists && !dryRun && opts.backupConfig !== false) {
+      const bak = backupFile(configBackupDir(repoRoot), wfPath);
       console.log(`✓ 原 workflow.json 已备份: ${bak}`);
     }
     if (!dryRun) atomicWriteText(wfPath, `${JSON.stringify(cfg, null, 2)}\n`);
@@ -590,6 +598,11 @@ function cmdMigrate(repoRoot, flags) {
   const dryRun = flags.get('dry-run') === true;
   const r = migrateConfig(repoRoot, { dryRun });
   if (!r.ok) die(r.reason);
+  // 备份落在运行态目录：migrate 单独跑时不经过 init 的 .gitignore 补齐，这里兜一次「状态面永不入库」
+  if (r.backup) {
+    const gi = ensureGitignore(repoRoot, undefined, { dryRun });
+    if (gi.changed) console.log(`✓ 已补 .gitignore：${gi.added.join(', ')}（备份在运行态目录，不入库）`);
+  }
   if (!r.added.length) console.log('· 无需迁移：可移植配置键已齐备');
   else console.log(`${dryRun ? '· [dry-run] 将补齐' : '✓ 已补齐'}：${r.added.join(', ')}${r.backup ? `（备份 ${r.backup}）` : ''}`);
 }

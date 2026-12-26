@@ -123,3 +123,23 @@ test('seedBaseline：跨续跑基线入账 committed——卡面 max_tokens 是�
   assert.equal(b.tripped, true, '基线 + 新用量超卡面上限即熔断（不再是每进程上限）');
   assert.equal(b.tripReason.reason, 'max_tokens');
 });
+
+test('wall-clock：max_wall_minutes 到期自动 trip（mock 定时器）——熔断不可关闭红线的 wall 面；软告警先于硬熔断且只发一次', (t) => {
+  // max_wall_minutes 校验为正整数（≥1 分钟），e2e 会烧真钟——wall 面在 Budget 单测用假钟钉住；
+  // cmdRun 对 tripped 的收敛落位由 max_tokens 的 e2e 共用同一路径覆盖（cmdrun-matrix）。
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const emits = [];
+  const b = mkBudget(1_000_000, 2, (e) => emits.push(e)); // wall 预算 2 分钟
+  let trips = 0;
+  b.onTrip = () => { trips += 1; };
+  t.mock.timers.tick(90_000); // 1.5 分钟：未到
+  assert.equal(b.tripped, false);
+  t.mock.timers.tick(30_000); // 2 分钟整：到期
+  assert.equal(b.tripped, true);
+  assert.equal(b.tripReason.reason, 'max_wall_minutes');
+  assert.match(b.tripReason.detail, /2 分钟 wall-clock 到期/);
+  assert.equal(trips, 1, 'onTrip 恰好一次');
+  assert.deepEqual(emits.filter((e) => e.kind === 'wall'), [{ kind: 'wall', pct: 80 }], 'wall 软告警在 80% 触发恰一次');
+  t.mock.timers.tick(10 * 60_000);
+  assert.equal(trips, 1, 'trip 幂等：超时不再重复');
+});

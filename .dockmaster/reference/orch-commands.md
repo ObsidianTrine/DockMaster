@@ -102,6 +102,7 @@
 | `node .dockmaster/scripts/init.mjs --hooks-only` | 只补项目级宿主 hook 注册，连 `AGENTS.md` 也不碰 |
 | `node .dockmaster/scripts/portability-lint.mjs [--update-baseline]` | 引擎代码项目字面量棘轮：新增违规即 exit 1；修复后下调基线 |
 | `node .dockmaster/scripts/run-tests.mjs` | 引擎自测（node:test，零第三方依赖） |
+| `node .dockmaster/scripts/run-tests.mjs --coverage [--check\|--update-baseline]` | 跨进程覆盖率并集（NODE_V8_COVERAGE 注入测试子进程树，按引擎源文件 scripts/**、hooks/** 统计行/函数覆盖）；`--check` 与 `.dockmaster/project/coverage-baseline.json` 棘轮比较（0.5pt 容差，降即 exit 1，CI coverage job 阻断）；`--update-baseline` 重写基线（两者隐含 --coverage） |
 | `node .dockmaster/scripts/host-sync.mjs [--host all\|auto\|claude,zcode,dsh]` | 按 `.dockmaster/hosts/*.json` 同步宿主配置（JSON 宿主合并式；DSH 插件型只校验目录） |
 | `node .dockmaster/scripts/host-sync.mjs --check` | 只校验不落盘，漂移即 exit 1（已接入 `test-gate.mjs`） |
 | `node .dockmaster/scripts/host-sync.mjs --print` | 打印合并后的期望内容，用于 review |

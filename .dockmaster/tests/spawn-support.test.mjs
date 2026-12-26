@@ -11,8 +11,8 @@ import { Writable, PassThrough } from 'node:stream';
 import { workerEnv, writePrompt, controlPlaneEnvNames, autonomousSessionEnvName, workerEnvPassthrough, WORKER_ENV_ALLOWLIST, WORKER_ENV_ALLOW_PREFIX } from '../scripts/orchestrator/backends/spawn-support.mjs';
 import { claudeSpawnInvocation, buildClaudeArgs, RESEARCH_TOOLS } from '../scripts/orchestrator/backends/claude-headless.mjs';
 import { codexSpawnInvocation, buildCodexArgs } from '../scripts/orchestrator/backends/codex-headless.mjs';
-import { dshSpawnInvocation } from '../scripts/orchestrator/backends/dsh-headless.mjs';
-import { zcodeWorkerEnv } from '../scripts/orchestrator/backends/zcode-headless.mjs';
+import { dshSpawnInvocation, buildDshArgs } from '../scripts/orchestrator/backends/dsh-headless.mjs';
+import { zcodeWorkerEnv, buildZcodeArgs } from '../scripts/orchestrator/backends/zcode-headless.mjs';
 import { loadWorkflowConfig } from '../scripts/workflow-config.mjs';
 
 const CONTROL_PLANE = [
@@ -216,6 +216,38 @@ test('zcodeWorkerEnv：zcode worker 的环境——剔控制面变量、强制�
   } finally {
     if (saved === undefined) delete process.env.ORCH_SCHED_LOCK_HELD; else process.env.ORCH_SCHED_LOCK_HELD = saved;
   }
+});
+
+test('只读档参数构造（不变量 d）：四个后端 readonly: true 时写/命令类工具被禁——权限层 fail-closed，不靠 prompt 自觉', () => {
+  // claude（reviewer 档）：白名单收敛为只读三件套——无 acceptEdits、无 Edit/Bash 工具族
+  const claude = buildClaudeArgs({ maxTurns: 3, readonly: true });
+  const at = claude.indexOf('--allowedTools');
+  assert.deepEqual(claude.slice(at + 1, at + 4), ['Read', 'Glob', 'Grep']);
+  assert.equal(claude.includes('acceptEdits'), false);
+  assert.equal(claude.includes('Edit'), false);
+  assert.equal(claude.includes('Bash'), false);
+  assert.equal(claude.includes('--disallowedTools'), false, '只读档靠白名单收敛，不靠禁用清单');
+  // zcode（reviewer 档）：--mode plan（只读），不是 yolo
+  const zc = buildZcodeArgs({ prompt: 'p', mode: 'plan' });
+  const zm = zc.indexOf('--mode');
+  assert.deepEqual(zc.slice(zm, zm + 2), ['--mode', 'plan']);
+  assert.equal(zc.includes('yolo'), false);
+  const zSrc = fs.readFileSync(new URL('../scripts/orchestrator/backends/zcode-headless.mjs', import.meta.url), 'utf8');
+  assert.match(zSrc, /readonly \? 'plan' : 'yolo'/, 'zcode readonly 必须落 plan 只读档（整工具禁用双保险见 REVIEWER_DISALLOWED）');
+  assert.match(zSrc, /REVIEWER_DISALLOWED = \[.*'Edit'.*'Write'.*'Bash'/s, 'zcode 只读会话的整工具禁用清单必须含写与命令类工具');
+  // codex（reviewer 档）：read-only 沙箱，不放开 workspace-write；没要 web 就不放开联网
+  const cx = buildCodexArgs({ readonly: true, lastMessageFile: '/tmp/last.md' });
+  const cs = cx.indexOf('-s');
+  assert.deepEqual(cx.slice(cs, cs + 2), ['-s', 'read-only']);
+  assert.equal(cx.includes('workspace-write'), false);
+  assert.equal(cx.includes('tools.web_search=true'), false);
+  // dsh（reviewer 档）：--patch 排在 --json 之前（launcher 只认自己的旗标，顺序红线）；权限档映射 read-only
+  const dsh = buildDshArgs({ patchFile: '/tmp/p.yml' });
+  assert.deepEqual(dsh.slice(0, 2), ['--profile', 'headless']);
+  assert.ok(dsh.indexOf('--patch') < dsh.indexOf('--json'), '--patch 必须排在 --json 之前（否则 app 报 unknown option）');
+  assert.deepEqual(dsh.slice(-1), ['-']);
+  const dSrc = fs.readFileSync(new URL('../scripts/orchestrator/backends/dsh-headless.mjs', import.meta.url), 'utf8');
+  assert.match(dSrc, /readonly \? 'read-only' : 'workspace-write'/, 'dsh readonly 必须落 read-only 权限档');
 });
 
 test('writePrompt：正常管道不报错；没有 stdin 的子进程不抛', async () => {

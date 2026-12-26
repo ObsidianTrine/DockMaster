@@ -156,7 +156,8 @@ worker / reviewer / researcher 子进程拿到的环境变量是一份白名单�
 临时目录、Windows 的 `SystemRoot` / `APPDATA` 等）、locale 与终端（`LANG`、`LC_*`、`TZ`、`TERM`、`CI`）、
 网络代理与 CA（`HTTP(S)_PROXY` / `NO_PROXY` 及小写形态、`SSL_CERT_*`、`NODE_EXTRA_CA_CERTS`、
 `CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE`）、`XDG_*`，以及各 headless CLI 的认证与定位变量
-（`ANTHROPIC_*` 的凭据 / 路由项、`OPENAI_API_KEY` / `OPENAI_BASE_URL` / `CODEX_HOME`、`ORCH_*_CLI`；
+（`ANTHROPIC_*` 的凭据 / 路由项、`OPENAI_API_KEY` / `OPENAI_BASE_URL` / `CODEX_HOME`、zcode CLI 的路由与
+provider 配置定位项（`ZCODE_BASE_URL` / `ZCODE_OFFICIAL_ENDPOINT` / `ZCODE_*_PROVIDER_CONFIG_FILE` / `ZAI_*`）、`ORCH_*_CLI`；
 逐项理由见 `scripts/orchestrator/backends/spawn-support.mjs`）。清单之外一律不下传——`SSH_AUTH_SOCK`、
 `GPG_*`、`GITHUB_TOKEN`、`NPM_TOKEN`、`DOCKER_*`、`KUBECONFIG`、各档位 token 的原始变量名都不在其中。
 

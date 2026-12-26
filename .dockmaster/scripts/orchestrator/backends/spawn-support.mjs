@@ -97,6 +97,12 @@ export function autonomousSessionEnvName(envPrefix = loadWorkflowConfig().envPre
  *                                   CLI 定位 seam：编排器父进程读它决定 spawn 哪个可执行；桩脚本型
  *                                   CLI（.cjs/.mjs）被当前 node 直跑后若再拉同类子进程仍按同一定位。
  *                                   不含凭据
+ *   ZCODE_BASE_URL / ZCODE_OFFICIAL_ENDPOINT / ZCODE_BUILTIN_PROVIDER_CONFIG_FILE /
+ *   ZCODE_PERSONAL_PROVIDER_CONFIG_FILE / ZAI_BUSINESS_BASE_URL / ZAI_OAUTH_CLIENT_ID / ZAI_OAUTH_ORIGIN
+ *                                   zcode CLI 的路由与 provider 配置定位：桌面版环境里 PATH 上的 zcode
+ *                                   靠它们找到内置 / 个人 provider 配置，缺任一即「无法定位 CLI ZCode
+ *                                   Built-in Provider Config」起不来（2026-12 真实 CLI 冒烟实测）。配置文件
+ *                                   路径不是凭据本身（凭据在 HOME 下的文件里，Read 本就够得着）
  *
  * 刻意**不**在表里（宿主确需时写 `worker.envPassthrough`，含义见 workflow-config.mjs）：
  *   SSH_AUTH_SOCK / GPG_* / *_TOKEN / GITHUB_TOKEN / NPM_TOKEN / KUBECONFIG / DOCKER_* / 云凭据 /
@@ -129,6 +135,9 @@ export const WORKER_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_HOME',
   'CLAUDE_CODE_GIT_BASH_PATH',
+  'ZCODE_BASE_URL', 'ZCODE_OFFICIAL_ENDPOINT',
+  'ZCODE_BUILTIN_PROVIDER_CONFIG_FILE', 'ZCODE_PERSONAL_PROVIDER_CONFIG_FILE',
+  'ZAI_BUSINESS_BASE_URL', 'ZAI_OAUTH_CLIENT_ID', 'ZAI_OAUTH_ORIGIN',
   'ORCH_CLAUDE_CLI', 'ORCH_ZCODE_CLI', 'ORCH_CODEX_CLI', 'ORCH_DSH_CLI',
 ];
 

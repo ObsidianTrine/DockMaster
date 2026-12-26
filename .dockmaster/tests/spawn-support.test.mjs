@@ -29,6 +29,10 @@ const SAMPLE_ALLOWED = {
   XDG_CONFIG_HOME: '/xdg', XDG_RUNTIME_DIR: '/run',
   ANTHROPIC_BASE_URL: 'https://gateway.invalid', ANTHROPIC_MODEL: 'm', OPENAI_API_KEY: 'oai', CODEX_HOME: '/codex-home', CLAUDE_CODE_GIT_BASH_PATH: 'C:\\git\\bash.exe',
   ORCH_ZCODE_CLI: '/opt/zcode.cjs',
+  // zcode CLI 的路由与 provider 配置定位（真实 CLI 冒烟实测：缺这些 zcode 起不来）
+  ZCODE_BASE_URL: 'https://zcode.invalid', ZCODE_OFFICIAL_ENDPOINT: 'https://zcode.invalid/api',
+  ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/builtin.json', ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: '/personal.json',
+  ZAI_BUSINESS_BASE_URL: 'https://zai.invalid', ZAI_OAUTH_CLIENT_ID: 'cid', ZAI_OAUTH_ORIGIN: 'https://zai.invalid/oauth',
 };
 const SAMPLE_DENIED = {
   SSH_AUTH_SOCK: '/tmp/agent.sock', SSH_AGENT_PID: '42', GPG_TTY: 'tty', GPG_AGENT_INFO: 'g',

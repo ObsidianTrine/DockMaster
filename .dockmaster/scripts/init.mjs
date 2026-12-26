@@ -24,8 +24,12 @@
 //       只重签引擎锁（.dockmaster/engine.lock.json），不碰任何其它文件。引擎面（hooks/ 与
 //       scripts/policy.mjs 等红线本体）被**有意**改动并经人工确认后，用它把新指纹落盘；
 //       日常开发期临时放行用环境变量 AGENTS_ALLOW_LOCK_DRIFT=1（doctor 把漂移降级为 warn）。
-//   node .dockmaster/scripts/init.mjs upgrade --from <引擎源根或 .dockmaster 目录> [--dry-run]
+//   node .dockmaster/scripts/init.mjs upgrade --from <引擎源根或 .dockmaster 目录> [--dry-run] [--no-prune] [--skip-doctor]
 //       用引擎源的引擎面覆盖本仓引擎面；项目面（workflow.json、project/ 等）永不删除。
+//       事务化：备份（.dockmaster/state/backups/upgrade-<时间戳>/）→ 暂存并按源锁校验 → 应用 →
+//       用新锁校验 → 落锁；提交前失败即回滚到升级前。版本门：拒绝降级；descriptorVersion /
+//       layout.version 不同且无迁移步骤时拒绝。旧锁有、新锁没有的陈旧引擎文件默认修剪
+//       （逐个打印；--no-prune 保留）；不在任何锁里的文件不动。结束后自动跑一次 doctor（--skip-doctor 跳过）。
 //
 // 其它开关：
 //   --hooks-only       只补宿主 hook 注册，不碰 workflow.json / AGENTS.md
@@ -49,8 +53,11 @@ import { HOSTS, loadDescriptor, syncTarget, syncProjectSkills } from './host-syn
 import { loadProfileDefs, detectProfiles, detectRepo } from './lib/detect.mjs';
 import { ensureDevelopBranch, INTEGRATION_BRANCH } from './lib/branches.mjs';
 import { mergeProfiles, suggestConfig } from './lib/profiles.mjs';
-import { atomicWriteText, backupFile, buildAgentsMd, ensureGitignore, gitignoreMissing, ensureTemplateFile } from './lib/scaffold.mjs';
-import { computeEngineLock, writeLock, verifyLock, readLock, lockDriftLines, lockDriftSummary } from './lib/lock.mjs';
+import { atomicWriteText, backupFile, buildAgentsMd, ensureGitignore, gitignoreMissing, ensureTemplateFile, stampNow } from './lib/scaffold.mjs';
+import {
+  LOCK_FILE, computeEngineLock, writeLock, verifyLock, readLock, lockDriftLines, lockDriftSummary,
+  hashEngineText, isSafeRel, parseSemver, compareSemver,
+} from './lib/lock.mjs';
 import { WORKFLOW_CONFIG_VERSION, loadWorkflowConfig } from './workflow-config.mjs';
 import { checkAgainstBaseline } from './portability-lint.mjs';
 import { loadLayout, projectPath, statePath } from './orchestrator/paths.mjs';
@@ -628,11 +635,12 @@ function cmdProfile(repoRoot, flags) {
   console.log(JSON.stringify(out.suggestions, null, 2));
 }
 
-function cmdDoctor(repoRoot, flags) {
+/** doctor 的全部检查项（只读，不打印不退出）。upgrade 结束时原地复用做自检。
+ *  @returns {{id: string, level: 'ok'|'warn'|'skip'|'error', message: string, [k: string]: unknown}[]} */
+function doctorChecks(repoRoot) {
   const checks = [];
   // details（可选）：随检查项进 --json 的结构化明细，如锁漂移的文件清单
   const add = (id, level, message, details) => checks.push({ id, level, message, ...details });
-  const json = flags.get('json') === true;
 
   // 1) manifest
   let manifest = null;
@@ -850,6 +858,11 @@ function cmdDoctor(repoRoot, flags) {
     add('profiles', 'warn', `画像探测失败：${e.message}`);
   }
 
+  return checks;
+}
+
+/** 输出 doctor 结果（文本或 --json）；返回 error 数，退出码由调用方决定。 */
+function reportDoctor(checks, { json = false } = {}) {
   const errors = checks.filter((c) => c.level === 'error');
   if (json) {
     console.log(JSON.stringify({ ok: errors.length === 0, checks }, null, 2));
@@ -857,7 +870,11 @@ function cmdDoctor(repoRoot, flags) {
     for (const c of checks) console.log(`${c.level === 'ok' ? '✓' : c.level === 'warn' ? '⚠' : c.level === 'skip' ? '·' : '✗'} [${c.id}] ${c.message}`);
     console.log(errors.length ? `\n✗ doctor 失败：${errors.length} 个 error` : '\n✓ doctor 通过');
   }
-  process.exit(errors.length ? 1 : 0);
+  return errors.length;
+}
+
+function cmdDoctor(repoRoot, flags) {
+  process.exit(reportDoctor(doctorChecks(repoRoot), { json: flags.get('json') === true }) ? 1 : 0);
 }
 
 function copyRecursive(src, dest, dryRun, copied, root) {
@@ -882,15 +899,164 @@ function copyRecursive(src, dest, dryRun, copied, root) {
   copied.push(path.relative(root, dest).replace(/\\/g, '/'));
 }
 
+const MANIFEST_REL = '.dockmaster/engine-manifest.json';
+const WORKFLOW_REL = '.dockmaster/workflow.json';
+
+/** 版本门（升级的任何写入之前）。同版本允许重跑（幂等）。
+ *  descriptorVersion / layout.version 与目标不同、且本引擎没有对应迁移步骤时拒绝：upgrade 只换引擎面
+ *  文件，不迁移配置、不搬迁目录——硬升会让宿主的 workflow.json / state/ / project/ 与新引擎对不上。 */
+function gateUpgradeVersions(src, dst) {
+  if (!dst) return; // 目标没有 manifest：全新安装，没有可比的基线
+  if (!parseSemver(src.version) || !parseSemver(dst.version)) {
+    die(`无法比较引擎版本（引擎源 ${JSON.stringify(src.version)} / 本仓 ${JSON.stringify(dst.version)}；应为 semver，如 1.2.3）——拒绝升级。请修正 engine-manifest.json 的 version 后重试`);
+  }
+  if (compareSemver(src.version, dst.version) < 0) {
+    die(`拒绝降级：引擎源 ${src.version} 低于本仓 ${dst.version}。要回到旧版本请从升级前副本（.dockmaster/state/backups/upgrade-<时间戳>/）或 git 历史恢复，不要用 upgrade`);
+  }
+  const v = (x) => (Number.isInteger(x) ? `v${x}` : '未声明');
+  if (src.descriptorVersion !== dst.descriptorVersion) {
+    die(`descriptorVersion 不同（引擎源 ${v(src.descriptorVersion)} / 本仓 ${v(dst.descriptorVersion)}），而本版本的 upgrade 没有对应的配置迁移步骤——拒绝升级。请等带迁移步骤的引擎版本，或按该版本的发行说明手工迁移 workflow.json 与 engine-manifest.json 后再升级`);
+  }
+  if (src.layout?.version !== dst.layout?.version) {
+    die(`layout.version 不同（引擎源 ${v(src.layout?.version)} / 本仓 ${v(dst.layout?.version)}），而本版本的 upgrade 没有对应的目录布局迁移步骤——拒绝升级（upgrade 只替换引擎面文件，不搬迁 state/ 与 project/）。请按该版本的发行说明手工迁移后再升级`);
+  }
+}
+
+/** 升级事务日志（落备份目录）：进程中途被杀时，接手者据此知道哪些文件被覆盖/新建、该从哪恢复。 */
+function writeTransaction(backupDir, journal) {
+  atomicWriteText(path.join(backupDir, 'transaction.json'), `${JSON.stringify(journal, null, 2)}\n`);
+}
+
+/** 上次没跑完的升级（日志状态停在 applying = 进程在应用阶段被杀，回滚没来得及执行）。 */
+function incompleteUpgrades(repoRoot) {
+  const root = backupsRoot(repoRoot);
+  let entries = [];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const e of entries) {
+    if (!e.isDirectory() || !e.name.startsWith('upgrade-')) continue;
+    const dir = path.join(root, e.name);
+    try {
+      if (readJson(path.join(dir, 'transaction.json'))?.status === 'applying') out.push(dir);
+    } catch {
+      /* 没有可读日志的目录不是升级事务 */
+    }
+  }
+  return out;
+}
+
+/** 逐级建目录，记录**新建**的各级目录（仓库相对路径，供回滚删除）。中途撞上同名文件即报错。 */
+function mkdirTracked(repoRoot, absDir, createdDirs) {
+  let cur = repoRoot;
+  for (const seg of path.relative(repoRoot, absDir).split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, seg);
+    if (fs.existsSync(cur)) {
+      if (!fs.statSync(cur).isDirectory()) throw new Error(`${path.relative(repoRoot, cur).replace(/\\/g, '/')} 被一个同名文件占用，无法创建目录`);
+      continue;
+    }
+    fs.mkdirSync(cur);
+    createdDirs.push(path.relative(repoRoot, cur).replace(/\\/g, '/'));
+  }
+}
+
+/** 删除 files 后会变空的目录（子目录在前；只看到二级目录为止，.dockmaster/scripts 这类顶层引擎目录不删）。 */
+function dirsEmptiedBy(repoRoot, files) {
+  const doomed = new Set(files);
+  const out = [];
+  const visit = (abs, rel) => {
+    let allGone = true;
+    for (const name of fs.readdirSync(abs)) {
+      const childRel = `${rel}/${name}`;
+      if (doomed.has(childRel)) continue;
+      if (fs.statSync(path.join(abs, name)).isDirectory()) {
+        if (visit(path.join(abs, name), childRel)) out.push(childRel);
+        else allGone = false;
+      } else allGone = false;
+    }
+    return allGone;
+  };
+  for (const rootRel of new Set(files.map((f) => f.split('/').slice(0, 2).join('/')))) {
+    if (fs.existsSync(path.join(repoRoot, rootRel))) visit(path.join(repoRoot, rootRel), rootRel);
+  }
+  return out;
+}
+
+/** 回滚：删除事务新建的文件与目录，把备份拷回被覆盖/删除的文件（先删再拷：目标可能是只读位）。逐项尽力，
+ *  不因单项失败中断。@returns {string[]} 未能恢复的项（空 = 已回到升级前）。 */
+function rollbackUpgrade(repoRoot, backupDir, journal) {
+  const failed = [];
+  for (const rel of journal.created) {
+    try {
+      // 清单是「计划新建」（先于写入落盘），其中可能有从未创建的：按不存在处理，不要让
+      // rmSync 在「父路径是普通文件」等场景抛 ENOTDIR 把一次完整回滚误报成未完成
+      const target = path.join(repoRoot, rel);
+      if (fs.existsSync(target)) fs.rmSync(target, { force: true });
+    } catch (e) {
+      failed.push(`${rel}（新建文件删除失败：${e.message}）`);
+    }
+  }
+  for (const [rel, meta] of Object.entries(journal.backedUp)) {
+    const target = path.join(repoRoot, rel);
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.rmSync(target, { force: true });
+      fs.copyFileSync(path.join(backupDir, rel), target);
+      if (Number.isInteger(meta.mode)) {
+        try {
+          fs.chmodSync(target, meta.mode & 0o777);
+        } catch {
+          /* 平台不认权限位时按缺省权限落盘 */
+        }
+      }
+    } catch (e) {
+      failed.push(`${rel}（恢复失败：${e.message}）`);
+    }
+  }
+  for (const rel of [...journal.createdDirs].reverse()) {
+    try {
+      fs.rmdirSync(path.join(repoRoot, rel));
+    } catch {
+      /* 非空 = 里面有没能删掉的新文件，已在 failed 里 */
+    }
+  }
+  return failed;
+}
+
+const relOf = (repoRoot, abs) => path.relative(repoRoot, abs).replace(/\\/g, '/');
+
+/**
+ * upgrade：事务化升级引擎面。
+ *   版本门（不写盘）→ 计划 → 备份 → 暂存并按源锁校验 → 应用 → 用新锁对目标校验 → 落锁提交；
+ *   提交前任一步失败 → 从备份回滚到升级前，任何失败路径下目标不会停在半新半旧。
+ * 修剪：「旧锁（宿主升级前的 engine.lock.json）里有、新锁（引擎源）里没有」= 引擎删掉/改名的陈旧文件，
+ *   默认删除并逐个打印；--dry-run 只列；--no-prune 保留。不在任何锁里的文件不动（可能是宿主自有）：
+ *   结尾提示、doctor 点名。
+ */
 function cmdUpgrade(repoRoot, flags) {
   const from = typeof flags.get('from') === 'string' ? flags.get('from').trim() : '';
   if (!from) die('缺少 --from <引擎源根或 .dockmaster 目录>');
   const dryRun = flags.get('dry-run') === true;
+  const prune = flags.get('no-prune') !== true;
+
+  for (const dir of incompleteUpgrades(repoRoot)) {
+    console.warn(`⚠ 发现未完成的升级事务：${relOf(repoRoot, dir)}（上次升级在应用阶段被中断，目标可能半新半旧）。它的 transaction.json 记录了被覆盖/新建的文件与升级前副本——先恢复再升级；重跑会以当前状态为新的回滚基线。`);
+  }
+
+  // ── 1. 预检：以下任何一步拒绝都不写盘 ──
   const fromAbs = path.resolve(repoRoot, from);
   const srcAgents = fromAbs.endsWith('.dockmaster') ? fromAbs : path.join(fromAbs, '.dockmaster');
   if (!fs.existsSync(path.join(srcAgents, 'engine-manifest.json'))) die(`${srcAgents} 不是引擎模板（缺 engine-manifest.json）`);
-
-  const srcManifest = readJson(path.join(srcAgents, 'engine-manifest.json'));
+  let srcManifest;
+  try {
+    srcManifest = readJson(path.join(srcAgents, 'engine-manifest.json'));
+  } catch (e) {
+    die(`${srcAgents}/engine-manifest.json 不可解析：${e.message}`);
+  }
+  if (!isPlainObject(srcManifest)) die(`${srcAgents}/engine-manifest.json 顶层不是对象`);
 
   // 引擎源的锁先过校验，再动目标的任何文件（2026-12-19 审查：此前「拒绝升级」发生在所有写入之后，
   // 目标已被改成半完成状态）：
@@ -899,21 +1065,27 @@ function cmdUpgrade(repoRoot, flags) {
   //     把任意改动盖成新基线的通道。
   const srcRoot = path.dirname(srcAgents);
   const srcLock = readLock(srcRoot);
-  if (!srcLock) {
-    die(`${srcAgents} 没有 engine.lock.json——不是完整的引擎发行面，拒绝升级。先在引擎源里生成锁（node .dockmaster/scripts/init.mjs refresh-lock）再试。`);
+  if (!srcLock || !isPlainObject(srcLock.files)) {
+    die(`${srcAgents} 没有 engine.lock.json（或它不可解析）——不是完整的引擎发行面，拒绝升级。先在引擎源里生成锁（node .dockmaster/scripts/init.mjs refresh-lock）再试。`);
   }
   const sv = verifyLock(srcRoot, srcManifest);
   if (!sv.ok) {
-    die(`引擎源自身的锁与引擎文件不一致（missing=${sv.missing.length} changed=${sv.changed.length} extra=${sv.extra.length}），拒绝以它为基线升级。先在引擎源里确认 diff 并重签（node .dockmaster/scripts/init.mjs refresh-lock），或换一个干净的引擎源。`);
+    die(`引擎源自身的锁与引擎文件不一致（${lockDriftSummary(sv)}），拒绝以它为基线升级。先在引擎源里确认 diff 并重签（node .dockmaster/scripts/init.mjs refresh-lock），或换一个干净的引擎源。`);
   }
+  // 锁的条目接下来会被当成路径逐个读写：必须都是仓库内的安全相对路径
+  const unsafe = Object.keys(srcLock.files).filter((rel) => !isSafeRel(rel));
+  if (unsafe.length) die(`引擎源的锁含非法路径（绝对路径 / .. / 反斜杠），拒绝升级：${unsafe.slice(0, 5).join(', ')}${unsafe.length > 5 ? '…' : ''}`);
 
   let dstManifest = null;
   try {
-    dstManifest = readJson(path.join(repoRoot, '.dockmaster', 'engine-manifest.json'));
+    dstManifest = readJson(path.join(repoRoot, MANIFEST_REL));
   } catch {
     dstManifest = null;
   }
+  gateUpgradeVersions(srcManifest, dstManifest);
+  const oldLock = dstManifest ? readLock(repoRoot) : null; // 宿主现有的锁：陈旧文件的身份依据，必须在任何改动之前读
 
+  // ── 2. 计划（不写盘；dry-run 到此为止）──
   // 项目面保护：目标 manifest 的 project 路径一律不覆盖
   const protectedPaths = [];
   for (const key of ['config', 'code', 'docs', 'evals']) {
@@ -921,48 +1093,202 @@ function cmdUpgrade(repoRoot, flags) {
   }
   const isProtected = (rel) => protectedPaths.some((p) => rel === p || rel.startsWith(p.endsWith('/') ? p : `${p}/`));
 
-  const copied = [];
-  const skipped = [];
-  for (const key of ['code', 'templates', 'tests', 'docs']) {
-    for (const rel of Array.isArray(srcManifest.engine?.[key]) ? srcManifest.engine[key] : []) {
-      const src = path.join(srcAgents, rel.replace(/^\.dockmaster\//, ''));
-      const destRel = rel;
-      if (isProtected(destRel)) {
-        skipped.push(destRel);
-        continue;
-      }
-      copyRecursive(src, path.join(repoRoot, destRel), dryRun, copied, repoRoot);
-    }
-  }
   // manifest 合并：引擎面/版本取源，project 段与基线路径保留目标自己的
   // （project 段是项目数据；整文件覆盖会把源项目的门禁/手册路径带过来）
   const mergedManifest = {
     ...srcManifest,
-    project: dstManifest?.project ?? { config: ['.dockmaster/workflow.json'] },
+    project: dstManifest?.project ?? { config: [WORKFLOW_REL] },
     portabilityLint: {
       ...(srcManifest.portabilityLint ?? {}),
       baseline: dstManifest?.portabilityLint?.baseline ?? srcManifest.portabilityLint?.baseline ?? '.dockmaster/portability-baseline.json',
     },
   };
-  const manifestRel = '.dockmaster/engine-manifest.json';
-  if (!dryRun) atomicWriteText(path.join(repoRoot, manifestRel), `${JSON.stringify(mergedManifest, null, 2)}\n`);
-  copied.push(manifestRel);
-
-  console.log(`${dryRun ? '· [dry-run] 将更新' : '✓ 已更新'}引擎面 ${copied.length} 个文件（来自 ${srcAgents}）`);
-  if (skipped.length) console.log(`· 跳过项目面 ${skipped.length} 项：${skipped.slice(0, 8).join(', ')}${skipped.length > 8 ? '…' : ''}`);
-
-  // 引擎换完：配置增量迁移 + 宿主同步 + 锁
-  const m = migrateConfig(repoRoot, { dryRun });
-  if (m.ok && m.added.length) console.log(`${dryRun ? '· [dry-run] 将补齐' : '✓ 已补齐'}配置键：${m.added.join(', ')}`);
-  if (!dryRun) registerHooks(repoRoot);
+  const manifestText = `${JSON.stringify(mergedManifest, null, 2)}\n`;
   // 锁的基线取引擎源的 files，只把 manifest 这一项换成目标合并后 manifest 的哈希：目标的
   // manifest = 源的引擎面 + 目标自己的 project 段与基线路径，与源的 manifest 不是同一份，而锁把
   // manifest 自身也哈希了（2026-12-19 审查：原样照抄源的锁，升级后 doctor 必红）。其余条目保持
-  // 源的——拷贝不完整时 doctor 会报 missing，而不是被「对目标现算」盖成新基线。
-  const manifestHash = computeEngineLock(repoRoot, mergedManifest).files[manifestRel];
-  if (!dryRun) writeLock(repoRoot, { ...srcLock, generatedAt: new Date().toISOString(), files: { ...srcLock.files, [manifestRel]: manifestHash } });
-  console.log(`${dryRun ? '· [dry-run] 将写' : '✓ 已写'}引擎锁（基线取自引擎源；${Object.keys(srcLock.files ?? {}).length} 个文件）`);
-  console.log('下一步：node .dockmaster/scripts/init.mjs doctor');
+  // 源的——拷贝不完整时校验会报 missing，而不是被「对目标现算」盖成新基线。
+  const newLock = { ...srcLock, generatedAt: new Date().toISOString(), files: { ...srcLock.files, [MANIFEST_REL]: hashEngineText(manifestText) } };
+
+  const fileState = (rel) => {
+    const target = path.join(repoRoot, rel);
+    if (!fs.existsSync(target)) return 'add';
+    if (fs.statSync(target).isDirectory()) return 'blocked';
+    try {
+      return hashEngineText(fs.readFileSync(target, 'utf8')) === srcLock.files[rel] ? 'same' : 'update';
+    } catch {
+      return 'update'; // 读不了（权限等）：按「将被覆盖」处理，备份阶段会再报错
+    }
+  };
+  const files = Object.keys(srcLock.files).filter((rel) => rel !== MANIFEST_REL).sort()
+    .map((rel) => ({ rel, protected: isProtected(rel), state: fileState(rel) }));
+  const blocked = files.filter((f) => f.state === 'blocked');
+  if (blocked.length) die(`目标路径被同名目录占用，无法写入引擎文件：${blocked.map((f) => f.rel).join(', ')}——先移走这些目录再升级（未做任何改动）`);
+  const toApply = files.filter((f) => !f.protected);
+  const skipped = files.filter((f) => f.protected);
+  const count = (state) => toApply.filter((f) => f.state === state).length;
+
+  const newRels = new Set(Object.keys(newLock.files));
+  const stale = oldLock && isPlainObject(oldLock.files)
+    ? Object.keys(oldLock.files).filter((rel) => isSafeRel(rel) && !newRels.has(rel) && !isProtected(rel) && fs.existsSync(path.join(repoRoot, rel))).sort()
+    : [];
+  const pruned = prune ? stale : [];
+  const keptStale = prune ? [] : stale;
+  const emptiedDirs = dirsEmptiedBy(repoRoot, pruned);
+  const migration = migrateConfig(repoRoot, { dryRun: true }); // 只取「将补哪些键」用于展示；真正写入在事务内
+
+  if (dryRun) {
+    console.log(`· [dry-run] 升级引擎面 ${dstManifest?.version ?? '（未安装）'} → ${srcManifest.version}（来自 ${srcAgents}）`);
+    console.log(`· [dry-run] 引擎文件 ${toApply.length} 个：更新 ${count('update')}、新增 ${count('add')}、不变 ${count('same')}${skipped.length ? `；跳过项目面 ${skipped.length} 项` : ''}`);
+    if (pruned.length) console.log(`· [dry-run] 将修剪 ${pruned.length} 个陈旧引擎文件（在旧锁里、不在新锁里）：\n${pruned.map((rel) => `    ${rel}`).join('\n')}${emptiedDirs.length ? `\n  并清理因此变空的目录 ${emptiedDirs.length} 个：${emptiedDirs.join(', ')}` : ''}`);
+    if (keptStale.length) console.log(`· [dry-run] --no-prune：保留 ${keptStale.length} 个陈旧引擎文件（doctor 会把它们判为锁漂移 extra）：${keptStale.join(', ')}`);
+    if (dstManifest && !oldLock) console.log('· [dry-run] 宿主没有 engine.lock.json：无法识别陈旧引擎文件，本次不修剪');
+    if (migration.ok && migration.added.length) console.log(`· [dry-run] 将补齐配置键：${migration.added.join(', ')}`);
+    console.log(`· [dry-run] 备份与暂存将写入 ${relOf(repoRoot, backupsRoot(repoRoot))}/upgrade-<时间戳>/（本次未落盘）`);
+    return;
+  }
+
+  // ── 3-6. 事务 ──
+  const stamp = stampNow();
+  let name = `upgrade-${stamp}`;
+  for (let n = 2; fs.existsSync(path.join(backupsRoot(repoRoot), name)); n += 1) name = `upgrade-${stamp}.${n}`;
+  const backupDir = path.join(backupsRoot(repoRoot), name);
+  const stageDir = path.join(backupsRoot(repoRoot), `.${name}.staging`);
+  const journal = {
+    status: 'planning',
+    startedAt: new Date().toISOString(),
+    engine: { from: dstManifest?.version ?? null, to: srcManifest.version, source: srcAgents },
+    // rel -> { mode }：被覆盖/删除前的副本（按仓库相对路径存在本目录）
+    backedUp: {},
+    // 本次事务新建的文件与目录（回滚时删除）
+    created: [],
+    createdDirs: [],
+    pruned: [],
+    removedDirs: [],
+  };
+  let verified = null;
+  let m = null;
+  try {
+    fs.rmSync(stageDir, { recursive: true, force: true }); // 上次中断遗留的暂存
+    fs.mkdirSync(backupDir, { recursive: true });
+    writeTransaction(backupDir, journal);
+
+    // 3) 备份：将被覆盖/删除/改写的每个目标文件
+    const toBackup = [...new Set([...toApply.filter((f) => f.state !== 'add').map((f) => f.rel), ...pruned, MANIFEST_REL, LOCK_FILE, WORKFLOW_REL])];
+    for (const rel of toBackup) {
+      const target = path.join(repoRoot, rel);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) continue;
+      fs.mkdirSync(path.dirname(path.join(backupDir, rel)), { recursive: true });
+      fs.copyFileSync(target, path.join(backupDir, rel));
+      journal.backedUp[rel] = { mode: fs.statSync(target).mode };
+    }
+    writeTransaction(backupDir, journal);
+    console.log(`✓ 已备份 ${Object.keys(journal.backedUp).length} 个文件 → ${relOf(repoRoot, backupDir)}/`);
+
+    // 4) 暂存 + 按引擎源的锁校验：目标被碰到之前，先确认副本完整（源在预检之后被改、拷贝损坏都在这里拦）
+    for (const f of toApply) {
+      fs.mkdirSync(path.dirname(path.join(stageDir, f.rel)), { recursive: true });
+      fs.copyFileSync(path.join(srcRoot, f.rel), path.join(stageDir, f.rel));
+    }
+    const corrupted = toApply.map((f) => f.rel).filter((rel) => hashEngineText(fs.readFileSync(path.join(stageDir, rel), 'utf8')) !== srcLock.files[rel]);
+    if (corrupted.length) {
+      throw new Error(`暂存副本与引擎源的锁不一致（引擎源在升级过程中被改动，或拷贝损坏）：${corrupted.slice(0, 5).join(', ')}${corrupted.length > 5 ? '…' : ''}`);
+    }
+    console.log(`✓ 已暂存 ${toApply.length} 个文件，按引擎源的锁校验通过`);
+
+    // 5) 应用。新建文件清单**先于**任何写入落盘：进程中途被杀时，磁盘上的日志必须覆盖所有
+    //    可能已新建的文件/目录（多列无害——回滚按 force 删除）。
+    journal.status = 'applying';
+    journal.created = toApply.filter((f) => f.state === 'add').map((f) => f.rel);
+    writeTransaction(backupDir, journal);
+    for (const f of toApply) {
+      const target = path.join(repoRoot, f.rel);
+      const dirsBefore = journal.createdDirs.length;
+      mkdirTracked(repoRoot, path.dirname(target), journal.createdDirs);
+      if (journal.createdDirs.length !== dirsBefore) writeTransaction(backupDir, journal);
+      fs.copyFileSync(path.join(stageDir, f.rel), target);
+    }
+    atomicWriteText(path.join(repoRoot, MANIFEST_REL), manifestText);
+    for (const rel of pruned) {
+      fs.rmSync(path.join(repoRoot, rel), { force: true });
+      journal.pruned.push(rel);
+    }
+    for (const rel of emptiedDirs) {
+      try {
+        fs.rmdirSync(path.join(repoRoot, rel));
+        journal.removedDirs.push(rel);
+      } catch {
+        /* 不为空（有未列入的条目）就留着 */
+      }
+    }
+    m = migrateConfig(repoRoot, { backupDir });
+    writeTransaction(backupDir, journal);
+
+    // 6) 用新锁对目标校验 → 落锁提交
+    verified = verifyLock(repoRoot, mergedManifest, newLock);
+    const fatal = [...verified.missing, ...verified.changed].filter((rel) => !isProtected(rel));
+    if (fatal.length) {
+      throw new Error(`应用后目标与引擎源的锁不一致（${lockDriftSummary(verified)}）：${fatal.slice(0, 5).join(', ')}${fatal.length > 5 ? '…' : ''}`);
+    }
+    writeLock(repoRoot, newLock);
+    journal.status = 'applied';
+    journal.finishedAt = new Date().toISOString();
+    writeTransaction(backupDir, journal);
+  } catch (e) {
+    const failed = rollbackUpgrade(repoRoot, backupDir, journal);
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    journal.error = e.message;
+    journal.rollbackFailed = failed;
+    journal.status = failed.length ? 'rollback-incomplete' : 'rolled-back';
+    try {
+      writeTransaction(backupDir, journal);
+    } catch {
+      /* 日志写不进去也不影响下面的报错 */
+    }
+    if (failed.length) {
+      die(`升级失败：${e.message}\n回滚未完成——以下文件未能恢复到升级前，目标可能半新半旧；请手工从 ${backupDir} 按相对路径拷回：\n${failed.map((x) => `    ${x}`).join('\n')}`);
+    }
+    die(`升级失败，已回滚到升级前：${e.message}\n（升级前副本与事务日志：${backupDir}）`);
+  }
+  fs.rmSync(stageDir, { recursive: true, force: true });
+
+  // ── 提交完成之后的收尾（失败只告警，不回滚：引擎面已按新锁校验一致）──
+  console.log(`✓ 升级引擎面 ${dstManifest?.version ?? '（未安装）'} → ${srcManifest.version}：更新 ${count('update')}、新增 ${count('add')}、不变 ${count('same')}（来自 ${srcAgents}）`);
+  if (skipped.length) console.log(`· 跳过项目面 ${skipped.length} 项：${skipped.slice(0, 8).map((f) => f.rel).join(', ')}${skipped.length > 8 ? '…' : ''}`);
+  if (pruned.length) {
+    console.log(`✓ 已修剪 ${pruned.length} 个陈旧引擎文件（在旧锁里、不在新锁里）：`);
+    for (const rel of pruned) console.log(`    ${rel}`);
+    if (journal.removedDirs.length) console.log(`✓ 已清理因此变空的目录 ${journal.removedDirs.length} 个：${journal.removedDirs.join(', ')}`);
+  }
+  // 注意：--no-prune 之后这些文件就**不再在任何锁里**（本次已换上新锁），下次 upgrade 认不出它们，
+  // 不会再提「重跑可修剪」——只能手工处理。
+  if (keptStale.length) console.warn(`⚠ --no-prune：保留了 ${keptStale.length} 个陈旧引擎文件：${keptStale.join(', ')}。它们从此不在任何锁里，doctor 会一直判为锁漂移（extra）；确认不要了请手工删除`);
+  if (dstManifest && !oldLock) console.warn('⚠ 宿主此前没有 engine.lock.json：无法识别陈旧引擎文件，本次未修剪');
+  if (m?.ok && m.added.length) console.log(`✓ 已补齐配置键：${m.added.join(', ')}（原配置备份在 ${relOf(repoRoot, backupDir)}/）`);
+  const protectedDrift = [...verified.missing, ...verified.changed].filter(isProtected);
+  if (protectedDrift.length) console.warn(`⚠ 项目面保护，未覆盖 ${protectedDrift.length} 个与引擎源不同的文件（doctor 会把它们判为锁漂移）：${protectedDrift.slice(0, 8).join(', ')}${protectedDrift.length > 8 ? '…' : ''}`);
+  const extras = verified.extra.filter((rel) => !keptStale.includes(rel));
+  if (extras.length) console.warn(`⚠ 不在任何锁里的多余文件 ${extras.length} 个（可能是宿主自有，未改动；doctor 会点名）：${extras.slice(0, 20).join(', ')}${extras.length > 20 ? '…' : ''}`);
+  console.log(`✓ 已写引擎锁（基线取自引擎源；${Object.keys(newLock.files).length} 个文件），应用后校验一致`);
+  try {
+    registerHooks(repoRoot);
+  } catch (e) {
+    console.warn(`⚠ 宿主 hook 注册 / 技能投影同步失败：${e.message}——引擎面已升级完成，可重跑 node .dockmaster/scripts/init.mjs --hooks-only`);
+  }
+  console.log('✓ 升级完成。下一步：');
+  console.log('  node .dockmaster/project/gate/test-gate.mjs   # 宿主门禁（引擎自测 + doctor）');
+  console.log(`  升级前副本在 ${relOf(repoRoot, backupDir)}/（运行态，不入库）；回退 = 把其中文件按相对路径拷回`);
+  if (flags.get('skip-doctor') === true) {
+    console.log('· 已跳过自检（--skip-doctor）；之后可手动跑 node .dockmaster/scripts/init.mjs doctor');
+  } else {
+    console.log('── 自检（doctor；--skip-doctor 可跳过）──');
+    // 自检是「顺带」的：它自己出错不能把一次已提交的升级变成非 0 退出
+    try {
+      if (reportDoctor(doctorChecks(repoRoot))) console.log('⚠ 自检有 error：按上面的提示修复（多数是升级前就存在的宿主配置问题），不影响本次升级结果');
+    } catch (e) {
+      console.warn(`⚠ 自检未能完成：${e.message}——引擎面已升级完成，可手动跑 node .dockmaster/scripts/init.mjs doctor`);
+    }
+  }
 }
 
 async function main() {

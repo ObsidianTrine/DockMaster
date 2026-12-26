@@ -10,8 +10,61 @@ export const LOCK_FILE = '.dockmaster/engine.lock.json';
 /** 引擎指纹：文本文件按 LF 归一再哈希——同一内容在 LF/CRLF 检出下锁值一致，
  *  避免 Windows core.autocrlf=true 的仓库因检出换行而报假漂移。引擎面全部是文本文件。 */
 function sha256Text(file) {
-  const text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-  return createHash('sha256').update(text).digest('hex');
+  return hashEngineText(fs.readFileSync(file, 'utf8'));
+}
+
+/** 文本 → 引擎指纹（与锁同口径）。供尚未落盘的内容预先算哈希：upgrade 的目标 manifest 是
+ *  「源的引擎面 + 目标自己的 project 段」合并出来的，要在写盘之前就得到它将来的锁值。 */
+export function hashEngineText(text) {
+  return createHash('sha256').update(String(text).replace(/\r\n/g, '\n')).digest('hex');
+}
+
+/** 锁/清单里的条目是**数据**：仓库相对路径必须安全（不得绝对、不得含 .. 或反斜杠），
+ *  否则 path.join(repoRoot, rel) 会把读写带出仓库根。 */
+export function isSafeRel(rel) {
+  return typeof rel === 'string' && rel !== ''
+    && !path.isAbsolute(rel) && !/^[A-Za-z]:/.test(rel) && !rel.includes('\\')
+    && rel.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..');
+}
+
+/** semver 解析（major.minor.patch[-prerelease][+build]；minor/patch 可缺省按 0）。不是 semver → null。 */
+export function parseSemver(v) {
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(v ?? '').trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: m[2] === undefined ? 0 : Number(m[2]),
+    patch: m[3] === undefined ? 0 : Number(m[3]),
+    pre: m[4] ? m[4].split('.') : [],
+  };
+}
+
+/** semver 比较：负数 a<b、0 相等、正数 a>b。有预发布标签的版本小于同号正式版（1.0.0-rc.1 < 1.0.0）。 */
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) throw new Error(`无法比较版本：${JSON.stringify(a)} / ${JSON.stringify(b)}`);
+  for (const k of ['major', 'minor', 'patch']) {
+    if (pa[k] !== pb[k]) return pa[k] - pb[k];
+  }
+  // 走到这里至少一方没有预发布标签：没有的一方更高（1.0.0-rc.1 < 1.0.0）
+  if (pa.pre.length === 0 || pb.pre.length === 0) return pb.pre.length - pa.pre.length;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i += 1) {
+    const x = pa.pre[i];
+    const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const nx = /^\d+$/.test(x);
+    const ny = /^\d+$/.test(y);
+    if (nx && ny) {
+      if (Number(x) !== Number(y)) return Number(x) - Number(y);
+    } else if (nx !== ny) {
+      return nx ? -1 : 1; // 数字标识符 < 字母标识符
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
 }
 
 /** 递归收集文件（跳过隐藏目录与 node_modules）。 */
@@ -99,11 +152,11 @@ export function writeLock(repoRoot, lock) {
 
 /**
  * 对比锁与当前引擎文件。
+ * @param {object} [lock=读盘上的锁] 显式给锁时按它对账（upgrade 在落盘新锁**之前**先验证目标）
  * @returns {{ok: boolean, missing: string[], changed: string[], extra: string[], lock: object|null}}
  */
-export function verifyLock(repoRoot, manifest) {
-  const lock = readLock(repoRoot);
-  if (!lock) return { ok: false, missing: [], changed: [], extra: [], lock: null };
+export function verifyLock(repoRoot, manifest, lock = readLock(repoRoot)) {
+  if (!lock || typeof lock !== 'object') return { ok: false, missing: [], changed: [], extra: [], lock: null };
   const current = computeEngineLock(repoRoot, manifest);
   const missing = [];
   const changed = [];

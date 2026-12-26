@@ -27,8 +27,9 @@
 文本按 LF 归一再哈希，所以 LF/CRLF 检出不会假漂移。
 
 - 改引擎面后**必须** `refresh-lock`；
-- `doctor` 把锁漂移判为 error（开发期可临时 `AGENTS_ALLOW_LOCK_DRIFT=1` 降级为 warn）；
-- 升级宿主时 `init upgrade --from <本仓> --dry-run` 先看清单，再执行。
+- `doctor` 把锁漂移判为 error，并对 missing / changed / extra **点名到文件**（每类最多 20 个 + 计数，
+  `--json` 带完整清单）；开发期可临时 `AGENTS_ALLOW_LOCK_DRIFT=1` 降级为 warn；
+- 升级宿主时 `init upgrade --from <本仓> --dry-run` 先看计划（更新 / 新增 / 修剪各多少），再执行。
 
 ## 3. 发版门禁
 
@@ -50,7 +51,16 @@ node .dockmaster/scripts/init.mjs doctor
 ```
 
 `upgrade` 只覆盖 `manifest.engine.*`；宿主的 `workflow.json`、`project/`、项目技能永不覆盖。
-升级是加法：源清单里删除的引擎文件不会从宿主删除，需要时按 doctor 的锁漂移报告人工清理。
+
+升级是一个**事务**：备份（`.dockmaster/state/backups/upgrade-<时间戳>/`）→ 暂存并按本仓的锁校验 →
+应用 → 用新锁校验 → 落锁；任一步失败自动回滚到升级前，结束自动跑一次 `doctor`（详见
+[docs/portability.md](portability.md) §6）。发版侧要知道的三件事：
+
+- **版本号必须前进**：`upgrade` 拒绝降级（semver 比较 `engine-manifest.json` 的 `version`，同版本可重跑）。
+- **删掉或改名的引擎文件**由 upgrade 按宿主的旧锁修剪，升级后宿主引擎面与本仓的锁一致。宿主若用
+  `cp -r` 覆盖而不是 `upgrade`，陈旧文件会留下并被 `doctor` 判为 `extra`。
+- **`descriptorVersion` / `layout.version` 变更必须配套迁移步骤**：没有迁移步骤的引擎版本，upgrade 会
+  拒绝跨 descriptor / layout 升级（它只换引擎面文件，不迁移配置与目录布局）。
 
 ## 5. 新宿主安装
 

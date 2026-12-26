@@ -124,7 +124,7 @@ node .dockmaster/scripts/orchestrator.mjs drain --workers 3     # 最多 3 个�
 ```
 
 - **`--workers` 分区互斥**：按改动面分区——`files_hint` 的完整固定前缀按段比较（`docs/**` 与 `test/**`、`src/ui/**` 与 `src/core/**` 可并行；`src/ui` 与 `src/ui/panel.ts` 相交），在途任务 worktree 的**实际改动**也算；裸 `**`、未声明 hint 或卡面 `exclusive: true` = 独占。想让任务可并行，让 Planner 在生成卡时把 `files_hint` 收窄到独立目录（专家覆盖时同理）。并发下自动合并卡由合并列车在静默点批量整合（一批一次门禁），机制见 [orch-loop.md](../workflows/orch-loop.md)『互斥与并行』。
-- **调度器互斥锁**：drain / nightly / 巡检自动闭环共用同一把锁（`.dockmaster/state/.scheduler-lock.json`）——他人持锁且存活时后来者打印提示直接退出（定时巡检撞上手动 drain 不会双跑同一张卡）；持锁进程已死 = 陈锁，自动接管。手动 `run <task-id>` 单卡不抢锁。
+- **调度器互斥锁**：drain / nightly / 巡检自动闭环共用同一把锁（`.dockmaster/state/.scheduler-lock.json`）——他人持锁且心跳新鲜时后来者打印提示直接退出（定时巡检撞上手动 drain 不会双跑同一张卡）；心跳静默（挂死、被杀）= 陈锁，自动接管。手动 `run <task-id>` 单卡不抢锁。
 - drain 连续两轮选中同一任务会自动停止——那说明 run 子进程无法处理该任务（执行环境损坏），防止空转。
 
 自动合并的质量由 drift 报告兜底：

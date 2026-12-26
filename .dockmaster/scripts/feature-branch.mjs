@@ -45,7 +45,7 @@
 // 的 start/finish（ensureWorktree / doApprove）分别带 ORCHESTRATOR_CLOSURE /
 // ORCHESTRATOR_GATE_HEAD 标记，认领与落卡整体跳过，卡的归属权留在闭环状态机。
 //
-// finish × 编排器撞窗防护（AGENTS_ALLOW_COLLISION_WINDOW=1 全局豁免）：编排器在
+// finish × 编排器撞窗防护（<envPrefix>_ALLOW_COLLISION_WINDOW=1 全局豁免，缺省前缀 AGENTS）：编排器在
 // 套件窗口内做卡片流转/worktree 清理会撞 host-guard 哨兵（fail-closed 必红）。finish
 // 门禁开跑前预检活跃任务锁（快失败）；门禁红时若 host-guard 落了撞窗签名 marker
 // （worktree 编排器运行态目录的 .orch-collision.flag），等编排器静默后自动重跑门禁一次。
@@ -380,6 +380,11 @@ function finishTestTimeoutMs() {
 // 错误在这条路径上静默通过）。现已删除，统一走 workflow-config.mjs（唯一事实来源）。
 function loadWorkflowConfig() {
   return loadSharedWorkflowConfig(REPO_ROOT);
+}
+
+/** 撞窗豁免键的名字：与 policy 同源，随 workflow.json 的 envPrefix 派生（缺省 AGENTS）。 */
+function collisionHatchEnv() {
+  return `${loadWorkflowConfig().envPrefix || 'AGENTS'}_ALLOW_COLLISION_WINDOW`;
 }
 
 function hasLocalBranch(name) {
@@ -870,7 +875,7 @@ async function waitForOrchestratorQuiet(taskId, excludeTaskIds = null) {
       die(`等待编排器静默超时（已等 ${elapsedS}s / 上限 ${COLLISION_WAIT_MAX_MIN}min），仍有活跃任务锁：` + CRLF_N +
         live.map((s) => `  - ${describeCollisionSource(s)}`).join(CRLF_N) + CRLF_N +
         `  编排器长时间不退，${skipWay ? '三条' : '两条'}出路：${CRLF_N}  ① 等它收工后重跑 finish；` + skipWay + CRLF_N +
-        `  ${skipWay ? '③' : '②'} 确需强行可设 AGENTS_ALLOW_COLLISION_WINDOW=1（自担 host-guard 对账红风险）。`);
+        `  ${skipWay ? '③' : '②'} 确需强行可设 ${collisionHatchEnv()}=1（自担 host-guard 对账红风险）。`);
     }
     console.log(`检测到活跃编排器任务锁 ${live.map((s) => s.taskId).join(', ')}，等待静默…（已等 ${elapsedS}s / 上限 ${COLLISION_WAIT_MAX_MIN}min）`);
     await new Promise((resolve) => setTimeout(resolve, collisionPollMs()));
@@ -888,9 +893,9 @@ let integrationQuietExcludeIds = [];
 // 此前预检命中即 die（2026-11-22）：并发 drain 的兄弟任务还在跑时，落后于基准的卡
 // 永远整合不了，交互 agent 的 finish 也立刻被拒。改为有界等待——等活跃任务锁清空再
 // 开测（上限同 marker 重试的 10 分钟），超时才 die 并给出路。等待在锁外进行，不占
-// .finish.lock。豁免键 AGENTS_ALLOW_COLLISION_WINDOW=1 跳过等待（自担对账红风险）。
+// .finish.lock。豁免键 <envPrefix>_ALLOW_COLLISION_WINDOW=1（缺省 AGENTS_ALLOW_COLLISION_WINDOW）跳过等待（自担对账红风险）。
 async function ensureOrchestratorQuiet(taskId) {
-  if (process.env.AGENTS_ALLOW_COLLISION_WINDOW === '1') return;
+  if (process.env[collisionHatchEnv()] === '1') return;
   const excludeTaskIds = [taskId, ...integrationQuietExcludeIds];
   const colliding = scanLiveTaskLocks(REPO_ROOT, { excludeTaskIds });
   if (!colliding.length) return;
@@ -940,11 +945,11 @@ async function runVerification(taskId, wtPath, { capture = false } = {}) {
       const again = readCollisionMarker(markerPath);
       if (again) {
         die(`重跑验证仍失败（"${failedCmd}"）且撞窗签名再现——不再自动重试。第二次归因摘要：${again.summary}；sources: ${JSON.stringify(again.sources)}` + CRLF_N +
-          `  编排器仍在并发跑：等它静默后重试，或确需强行可设 AGENTS_ALLOW_COLLISION_WINDOW=1。`);
+          `  编排器仍在并发跑：等它静默后重试，或确需强行可设 ${collisionHatchEnv()}=1。`);
       }
       return failed;
     }
-    if (process.env.AGENTS_ALLOW_COLLISION_WINDOW === '1') return failed; // 豁免键：跳过 marker 等待重试
+    if (process.env[collisionHatchEnv()] === '1') return failed; // 豁免键：跳过 marker 等待重试
     const marker = readCollisionMarker(markerPath);
     if (!marker) return failed; // 无签名 / 陈旧签名（已顺手 unlink）→ 真失败
     // 新鲜签名：读后立即删除（防同 marker 二次触发），等编排器静默后自动重跑一次

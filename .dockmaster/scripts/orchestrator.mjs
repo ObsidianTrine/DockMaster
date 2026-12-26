@@ -83,7 +83,7 @@ import { writeSpec, readSpec, listSpecs, buildSpecCards, parseTasksDoc, readProg
 import { runSpecL0Checks, auditSpecFindings, computeSpecVerdict, parseSpecVerdictBlock, buildSpecReviewNotifyBody } from './orchestrator/spec-review.mjs';
 import { cmdPushReview } from './orchestrator/push-review.mjs';
 import { acquireSchedulerLock, acquireSchedulerLockRetry, releaseSchedulerLock, childEnvForHeldLock, SCHED_LOCK_ENV } from './orchestrator/run-lock.mjs';
-import { acquireTaskLock, releaseTaskLock, readTaskLock, taskLockPath, taskLockLooksLive, TASK_LOCK_STALE_MS } from './orchestrator/task-lock.mjs';
+import { acquireTaskLock, releaseTaskLock, readTaskLock, taskLockPath, taskLockLooksLive, taskLockLost, TASK_LOCK_STALE_MS } from './orchestrator/task-lock.mjs';
 import { notify, buildNightlySummary, buildTaskDigest, buildTaskRoster, taskStateTag, nightlyWebhookEnvs, orchWebhookEnvs, notifyActionCard } from './orchestrator/notify.mjs';
 import { queueDigestItem, flushDigest, maybeSpawnDigestFlush, quietWindowSecOf } from './orchestrator/notify-digest.mjs';
 import { resolveTier, tierEnvPatch, resolveGatewayAdmin, validateTierModel, validateTierViaGateway, tierTagNames, tierDisplayName } from './orchestrator/tiers.mjs';
@@ -997,6 +997,15 @@ export async function cmdRun(repoRoot, taskId, opts) {
     if (pendingRework) promptText += `\n\n---\n\n${pendingRework.body}`;
 
     for (;;) {
+      // ---- 丢锁围栏：任务锁被接管 = 本进程已无驱动权（接管者负责这张卡），停止驱动避免双写 ----
+      // 心跳被判定失联（本进程真死过/挂起超阈值）或锁文件换主时，taskLockLost 置位。任何
+      // continue/重试路径都先过这里，按既有 blocked 口径收敛（此时卡必在 running/）。
+      if (taskLockLost(repoRoot, taskId)) {
+        appendEvent(qdir, 'blocked', { reason: 'task_lock_lost' });
+        archiveIncident(repoRoot, taskId, root, qdir, '任务锁被接管（本进程心跳失联或锁已易主）');
+        await settleNotify(repoRoot, taskId, 'blocked', '任务锁被接管——本进程停止驱动，避免双写');
+        await exitRun('任务锁已被其他进程接管（本进程心跳失联或锁已易主）。任务转 blocked/，由接管方或人工决策。');
+      }
       // ---- 熔断收敛闸（循环顶）：wall/token 熔断若在审查段触发，trip() 一次性清掉
       // wallTimer 不再重挂，而既有 tripped 检查只在 worker spawn close 之后——审查返工
       // continue 回到这里会 spawn 一个**完全无 wall 限制**的 worker 会话，跑到

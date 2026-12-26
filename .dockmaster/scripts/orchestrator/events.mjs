@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { logsDir } from './paths.mjs';
+import { redactDeep } from '../lib/redact.mjs';
 
 /** ISO8601 带本地时区（如 2026-10-01T14:30:00.123+08:00），比 UTC Z 更贴合人读。 */
 export function toIsoLocal(d = new Date()) {
@@ -216,7 +217,8 @@ export function appendEvent(dir, type, fields = {}) {
     view = { seq: ledger.seq, size: ledger.size, endsWithNewline: ledger.endsWithNewline };
   }
   const seq = view.seq + 1;
-  const event = { ts: toIsoLocal(), seq, type, ...fields };
+  // 事件账是凭据的潜在落点（stderr 尾巴、失败原因常带命令与报错原文）——字符串值统一脱敏
+  const event = { ts: toIsoLocal(), seq, type, ...redactDeep(fields) };
   const body = JSON.stringify(event) + '\n';
   // 末尾的半行没修掉（可能是别的进程正写到一半）：先补一个换行把它封口，新事件绝不粘在半行上
   const data = view.endsWithNewline ? body : `\n${body}`;

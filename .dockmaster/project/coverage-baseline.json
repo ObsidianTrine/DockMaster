@@ -1,0 +1,356 @@
+{
+  "totals": {
+    "linePct": 98.27,
+    "funcPct": 51.44
+  },
+  "files": {
+    "scripts/host-sync.mjs": {
+      "linePct": 0.24,
+      "funcPct": 100
+    },
+    "hooks/policy-worker.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "scripts/policy.mjs": {
+      "linePct": 100,
+      "funcPct": 60.56
+    },
+    "scripts/orchestrator/events.mjs": {
+      "linePct": 100,
+      "funcPct": 95.24
+    },
+    "scripts/orchestrator/paths.mjs": {
+      "linePct": 100,
+      "funcPct": 51.85
+    },
+    "scripts/orchestrator/layout.mjs": {
+      "linePct": 100,
+      "funcPct": 88.89
+    },
+    "scripts/workflow-config.mjs": {
+      "linePct": 100,
+      "funcPct": 64.52
+    },
+    "scripts/orchestrator/backends/spawn-support.mjs": {
+      "linePct": 100,
+      "funcPct": 28.57
+    },
+    "scripts/orchestrator/run-lock.mjs": {
+      "linePct": 100,
+      "funcPct": 87.5
+    },
+    "scripts/orchestrator/kill-tree.mjs": {
+      "linePct": 100,
+      "funcPct": 57.14
+    },
+    "scripts/lib/redact.mjs": {
+      "linePct": 100,
+      "funcPct": 50
+    },
+    "scripts/orchestrator.mjs": {
+      "linePct": 100,
+      "funcPct": 49.76
+    },
+    "scripts/orchestrator/queue.mjs": {
+      "linePct": 100,
+      "funcPct": 85.42
+    },
+    "scripts/orchestrator/score.mjs": {
+      "linePct": 100,
+      "funcPct": 66.67
+    },
+    "scripts/orchestrator/lanes.mjs": {
+      "linePct": 100,
+      "funcPct": 75
+    },
+    "scripts/orchestrator/status-snapshot.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "scripts/orchestrator/lockio.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "scripts/orchestrator/governance.mjs": {
+      "linePct": 100,
+      "funcPct": 25
+    },
+    "scripts/orchestrator/budget.mjs": {
+      "linePct": 100,
+      "funcPct": 61.54
+    },
+    "scripts/orchestrator/weather.mjs": {
+      "linePct": 100,
+      "funcPct": 29.41
+    },
+    "scripts/orchestrator/reconcile.mjs": {
+      "linePct": 100,
+      "funcPct": 21.43
+    },
+    "scripts/orchestrator/tiers.mjs": {
+      "linePct": 100,
+      "funcPct": 36.36
+    },
+    "scripts/orchestrator/prompt.mjs": {
+      "linePct": 100,
+      "funcPct": 54.55
+    },
+    "scripts/orchestrator/memory-store.mjs": {
+      "linePct": 100,
+      "funcPct": 20
+    },
+    "scripts/orchestrator/research.mjs": {
+      "linePct": 100,
+      "funcPct": 1.64
+    },
+    "scripts/orchestrator/spec-review.mjs": {
+      "linePct": 100,
+      "funcPct": 12.5
+    },
+    "scripts/orchestrator/spec.mjs": {
+      "linePct": 100,
+      "funcPct": 7.69
+    },
+    "scripts/orchestrator/goals.mjs": {
+      "linePct": 100,
+      "funcPct": 33.33
+    },
+    "scripts/orchestrator/stats.mjs": {
+      "linePct": 100,
+      "funcPct": 10
+    },
+    "scripts/orchestrator/drift.mjs": {
+      "linePct": 100,
+      "funcPct": 37.5
+    },
+    "scripts/orchestrator/autopilot.mjs": {
+      "linePct": 100,
+      "funcPct": 50
+    },
+    "scripts/orchestrator/sail.mjs": {
+      "linePct": 100,
+      "funcPct": 5.26
+    },
+    "scripts/orchestrator/notify.mjs": {
+      "linePct": 100,
+      "funcPct": 65.22
+    },
+    "scripts/orchestrator/schedule.mjs": {
+      "linePct": 100,
+      "funcPct": 4.35
+    },
+    "scripts/orchestrator/cost.mjs": {
+      "linePct": 100,
+      "funcPct": 6.67
+    },
+    "scripts/orchestrator/gates.mjs": {
+      "linePct": 100,
+      "funcPct": 87.18
+    },
+    "scripts/orchestrator/backends/claude-headless.mjs": {
+      "linePct": 100,
+      "funcPct": 36.84
+    },
+    "scripts/orchestrator/spawn-shell.mjs": {
+      "linePct": 100,
+      "funcPct": 50
+    },
+    "scripts/orchestrator/backends/zcode-headless.mjs": {
+      "linePct": 100,
+      "funcPct": 42.86
+    },
+    "scripts/orchestrator/backends/codex-headless.mjs": {
+      "linePct": 100,
+      "funcPct": 42.86
+    },
+    "scripts/orchestrator/backends/dsh-headless.mjs": {
+      "linePct": 100,
+      "funcPct": 27.27
+    },
+    "scripts/orchestrator/transient.mjs": {
+      "linePct": 100,
+      "funcPct": 30
+    },
+    "scripts/orchestrator/escalation.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "scripts/orchestrator/autoresume.mjs": {
+      "linePct": 100,
+      "funcPct": 35
+    },
+    "scripts/orchestrator/task-lock.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "scripts/orchestrator/config-guard.mjs": {
+      "linePct": 100,
+      "funcPct": 85.71
+    },
+    "scripts/orchestrator/drafts-gc.mjs": {
+      "linePct": 100,
+      "funcPct": 25
+    },
+    "scripts/orchestrator/scanfix.mjs": {
+      "linePct": 100,
+      "funcPct": 20
+    },
+    "scripts/orchestrator/supply.mjs": {
+      "linePct": 100,
+      "funcPct": 25
+    },
+    "scripts/orchestrator/scan.mjs": {
+      "linePct": 100,
+      "funcPct": 4.55
+    },
+    "scripts/orchestrator/eventfilter.mjs": {
+      "linePct": 100,
+      "funcPct": 5.88
+    },
+    "scripts/orchestrator/trace.mjs": {
+      "linePct": 100,
+      "funcPct": 66.67
+    },
+    "scripts/orchestrator/deps.mjs": {
+      "linePct": 100,
+      "funcPct": 28.57
+    },
+    "scripts/orchestrator/fleet.mjs": {
+      "linePct": 100,
+      "funcPct": 16.67
+    },
+    "scripts/orchestrator/dispatch.mjs": {
+      "linePct": 100,
+      "funcPct": 33.33
+    },
+    "scripts/orchestrator/availability.mjs": {
+      "linePct": 100,
+      "funcPct": 20
+    },
+    "scripts/orchestrator/watchdog.mjs": {
+      "linePct": 100,
+      "funcPct": 16.67
+    },
+    "scripts/orchestrator/xte.mjs": {
+      "linePct": 100,
+      "funcPct": 62.5
+    },
+    "scripts/orchestrator/preflight.mjs": {
+      "linePct": 100,
+      "funcPct": 16.67
+    },
+    "scripts/orchestrator/cpp-syntax.mjs": {
+      "linePct": 100,
+      "funcPct": 14.29
+    },
+    "scripts/orchestrator/vts.mjs": {
+      "linePct": 100,
+      "funcPct": 5.56
+    },
+    "scripts/orchestrator/notify-digest.mjs": {
+      "linePct": 100,
+      "funcPct": 10.53
+    },
+    "scripts/orchestrator/vts-hook.mjs": {
+      "linePct": 100,
+      "funcPct": 16.67
+    },
+    "scripts/orchestrator/claude-default-model.mjs": {
+      "linePct": 100,
+      "funcPct": 25
+    },
+    "scripts/orchestrator/release-propose.mjs": {
+      "linePct": 100,
+      "funcPct": 6.67
+    },
+    "scripts/orchestrator/nightly-state.mjs": {
+      "linePct": 100,
+      "funcPct": 20
+    },
+    "scripts/orchestrator/push-review.mjs": {
+      "linePct": 100,
+      "funcPct": 11.11
+    },
+    "scripts/orchestrator/provision.mjs": {
+      "linePct": 100,
+      "funcPct": 20
+    },
+    "scripts/orchestrator/drill.mjs": {
+      "linePct": 100,
+      "funcPct": 33.33
+    },
+    "scripts/orchestrator/gate.mjs": {
+      "linePct": 100,
+      "funcPct": 72.22
+    },
+    "scripts/orchestrator/integration.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "scripts/orchestrator/rebase.mjs": {
+      "linePct": 100,
+      "funcPct": 93.75
+    },
+    "scripts/orchestrator/inflight.mjs": {
+      "linePct": 100,
+      "funcPct": 91.67
+    },
+    "scripts/orchestrator/partition.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "scripts/orchestrator/merge-train.mjs": {
+      "linePct": 100,
+      "funcPct": 86.96
+    },
+    "scripts/orchestrator/orphan-heal.mjs": {
+      "linePct": 100,
+      "funcPct": 62.5
+    },
+    "scripts/orchestrator/autoapprove.mjs": {
+      "linePct": 100,
+      "funcPct": 73.33
+    },
+    "scripts/orchestrator/weather-hold.mjs": {
+      "linePct": 100,
+      "funcPct": 25
+    },
+    "scripts/orchestrator/memory-extract.mjs": {
+      "linePct": 100,
+      "funcPct": 14.29
+    },
+    "scripts/orchestrator/memory-search.mjs": {
+      "linePct": 100,
+      "funcPct": 25
+    },
+    "scripts/orchestrator/backends/mock.mjs": {
+      "linePct": 100,
+      "funcPct": 56.25
+    },
+    "hooks/policy-zcode.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "scripts/feature-branch.mjs": {
+      "linePct": 100,
+      "funcPct": 86.4
+    },
+    "scripts/lib/branches.mjs": {
+      "linePct": 100,
+      "funcPct": 85.71
+    },
+    "hooks/policy-dispatch.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    },
+    "hooks/push-gate.mjs": {
+      "linePct": 100,
+      "funcPct": 57.14
+    },
+    "hooks/guard-base.mjs": {
+      "linePct": 100,
+      "funcPct": 100
+    }
+  }
+}

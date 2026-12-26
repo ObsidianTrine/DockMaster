@@ -74,7 +74,7 @@ function lineMeta(file) {
       starts[i] = at;
       at += lines[i].length + 1;
     }
-    m = { lines, starts };
+    m = { lines, starts, totalLength: src.length };
     lineMetaCache.set(file, m);
   }
   return m;
@@ -91,25 +91,10 @@ const engineAcc = new Map(); // rel → { coveredLines:Set, funcAll:Set, funcCov
 function accFor(rel) {
   let a = engineAcc.get(rel);
   if (!a) {
-    a = { coveredLines: new Set(), funcAll: new Set(), funcCovered: new Set() };
+    a = { execLines: new Set(), coveredLines: new Set(), funcAll: new Set(), funcCovered: new Set() };
     engineAcc.set(rel, a);
   }
   return a;
-}
-
-function markCoveredLines(repoFile, start, end, into) {
-  const { lines, starts } = lineMeta(repoFile);
-  // 二分：第一个起始偏移 >= start 的行
-  let lo = 0;
-  let hi = starts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (starts[mid] < start) lo = mid + 1;
-    else hi = mid;
-  }
-  for (let i = lo; i < lines.length && starts[i] < end; i++) {
-    if (!isNonCodeLine(lines[i])) into.add(i + 1);
-  }
 }
 
 function collectCoverage(covDir) {
@@ -137,17 +122,60 @@ function collectCoverage(covDir) {
       if (!/^(scripts|hooks)\/.+\.mjs$/.test(rel)) continue;
       const repoFile = path.join(REPO, '.dockmaster', rel);
       if (!fs.existsSync(repoFile)) continue;
+      const meta = lineMeta(repoFile);
       const a = accFor(rel);
+      const allRanges = [];
       for (const fn of entry.functions ?? []) {
         const first = fn.ranges?.[0];
         if (!first) continue;
-        const key = `${fn.functionName}@${first.startOffset}`;
-        a.funcAll.add(key);
-        if ((first.count ?? 0) > 0) a.funcCovered.add(key);
-        for (const range of fn.ranges ?? []) {
-          if ((range.count ?? 0) > 0) markCoveredLines(repoFile, range.startOffset, range.endOffset, a.coveredLines);
+        // 模块顶层包装函数（空名 + 罩住全文件）不计函数覆盖分母——它只证明「被 import 过」
+        const isModuleWrapper = fn.functionName === '' && first.startOffset === 0 && first.endOffset >= meta.totalLength - 1;
+        if (!isModuleWrapper) {
+          const key = `${fn.functionName}@${first.startOffset}`;
+          a.funcAll.add(key);
+          if ((first.count ?? 0) > 0) a.funcCovered.add(key);
+        }
+        for (const range of fn.ranges ?? []) allRanges.push({ s: range.startOffset, e: range.endOffset, c: range.count ?? 0 });
+      }
+      attributeLines(repoFile, allRanges, a);
+    }
+  }
+}
+
+/**
+ * 逐行归属到「最内层包含区间」：V8 区间是嵌套的，函数体同时被模块顶层区间（count=1）盖住——
+ * 按「任一覆盖区间 count>0 即覆盖」的并集口径会把只被 import 过的文件记成 100% 行覆盖
+ * （首跑实证 98.3%）。行覆盖 = 最内层区间的 count>0；可执行行 = 落在任一区间内的非空/非注释行
+ * （跨进程并集）。
+ */
+function attributeLines(repoFile, allRanges, a) {
+  const { lines, starts } = lineMeta(repoFile);
+  allRanges.sort((x, y) => x.s - y.s || y.e - x.e);
+  let ri = 0;
+  const active = [];
+  for (let li = 0; li < lines.length; li++) {
+    const off = starts[li];
+    while (ri < allRanges.length && allRanges[ri].s <= off) active.push(allRanges[ri++]);
+    for (let k = active.length - 1; k >= 0; k--) {
+      if (active[k].e <= off) active.splice(k, 1);
+    }
+    if (isNonCodeLine(lines[li])) continue;
+    let minLen = Infinity;
+    let covered = false;
+    for (const rg of active) {
+      if (rg.s <= off && off < rg.e) {
+        const len = rg.e - rg.s;
+        if (len < minLen) {
+          minLen = len;
+          covered = rg.c > 0;
+        } else if (len === minLen && rg.c > 0) {
+          covered = true;
         }
       }
+    }
+    if (minLen < Infinity) {
+      a.execLines.add(li + 1);
+      if (covered) a.coveredLines.add(li + 1);
     }
   }
 }
@@ -155,8 +183,7 @@ function collectCoverage(covDir) {
 function summarize() {
   const rows = [];
   for (const [rel, a] of engineAcc) {
-    const { lines } = lineMeta(path.join(REPO, '.dockmaster', rel));
-    const total = lines.filter((l) => !isNonCodeLine(l)).length;
+    const total = a.execLines.size;
     const covered = a.coveredLines.size;
     const funcs = a.funcAll.size;
     const funcsHit = a.funcCovered.size;

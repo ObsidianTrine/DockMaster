@@ -4,7 +4,7 @@
     "version": "1.0.0",
     "descriptorVersion": 2
   },
-  "generatedAt": "2026-12-26T12:00:02.962Z",
+  "generatedAt": "2026-12-26T12:10:18.402Z",
   "files": {
     ".dockmaster/conventions/docs-style.md": "0f2ba44cc5e2d3f83e965b85bb162b19fb40ea4c289bdcafd3b5150710665b65",
     ".dockmaster/conventions/docs-writing.md": "c4f0fa24c0564f4b95d62b346aeec166faaa45032651f64074b13d57948c654f",
@@ -153,7 +153,7 @@
     ".dockmaster/scripts/policy.mjs": "b9a133d927b9b2701e06f500939efc0fdf25c9150e1cfed5a55c06687a2ee20d",
     ".dockmaster/scripts/portability-lint.mjs": "c99ebea2a129bfadd72da2c272b42ae3f9f3fbe6bb4d68e822b0d3fa963d982b",
     ".dockmaster/scripts/reviewer-eval.mjs": "2f4a62f4905394c999f8434255bc85c1d93835bda5c2f8b464aa652d0aba058b",
-    ".dockmaster/scripts/run-tests.mjs": "2f97946fe17ee5251e77d75b66b362eb8d8de6be1d51340c0c5fcffae27a1528",
+    ".dockmaster/scripts/run-tests.mjs": "d88fba5c68e56bb7823bdfa950795e36ae880877fe160d1246060e27713a7497",
     ".dockmaster/scripts/ship-selfcheck.mjs": "339e43a35093c1261d73e6a1de609a9a70cd4b55f2d6b772b5eda6a97718d653",
     ".dockmaster/scripts/skill-doctor.mjs": "e6cedd5da3750bd52cb53b2def5559ca8d0c442017cbd0a219df11c91aeeddcd",
     ".dockmaster/scripts/workflow-config.mjs": "4d89ca60de72af8893f1512876a8aebcaf7167005583c9547e8a646c31d00f96",

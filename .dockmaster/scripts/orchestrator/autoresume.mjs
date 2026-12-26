@@ -78,6 +78,10 @@ export function isTransientBlocked(events) {
   if (!Array.isArray(events) || events.length === 0) return false;
   const settle = lastSettle(events);
   if (!settle) return false;
+  // 急停卡永不自动续（B1 运行时安全）：reason=stopped 是程序写入的确定性标记（人/全局闸
+  // 明确叫停），自动续会推翻人的停车指令——「停止 ⇒ 引擎不再为它派 worker」是不变量，
+  // 与看门狗熔断护栏同哲学（程序枚举 reason 判定，不引自由文本）。
+  if (settle.type === 'blocked' && String(settle.reason ?? '') === 'stopped') return false;
   // 看门狗熔断卡永不自动续（2026-11 护栏）：reason=watchdog 是程序写入的确定性标记
   // （actuate 连续 2 次判定无进展），而 detail 是 judge LLM 的自由文本——引用时间线时
   // 可能偶然携带 429/rate limit 等瞬时字样，下方的签名匹配（Path A）会据此把确定性熔断

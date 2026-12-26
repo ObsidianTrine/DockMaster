@@ -18,8 +18,9 @@ import { readTaskLock } from './task-lock.mjs';
 import { isAlive } from './kill-tree.mjs';
 import { appendFleetEvent } from './weather.mjs';
 import { childEnvForHeldLock } from './run-lock.mjs';
+import { globalStopGatePath } from './stop.mjs';
 import { scanBlockedCards, pickAutoResumeCandidates, withAutoResumedAt, autoResumedAtNow, lifetimeCapRejections, scanRunningCards, partitionRunningOrphans, classifyOrphan, pickOrphanResumeCandidates } from './autoresume.mjs';
-import { log, engineArgs, worktreeCommitsAhead, worktreePath } from '../orchestrator.mjs';
+import { log, engineArgs, worktreeCommitsAhead, worktreePath, cleanupOrphanWorker } from '../orchestrator.mjs';
 
 /**
  * 生命周期上限拒绝留痕（P1-⑨，判定纯逻辑在 lifetimeCapRejections）：落卡事件
@@ -53,6 +54,12 @@ function reportLifetimeCapRejections(repoRoot, rejections) {
 export function autoResumePass(repoRoot, root, cfg, opts) {
   const ar = cfg.autoResume;
   if (!ar?.enabled) return [];
+  // B1 全局急停闸：自动续 spawn resume 子进程 = 派发——全局闸存在即暂停（不变量：
+  // 全局闸 ⇒ 引擎不派发任何 worker）。闸解除后的下一入口照常续。
+  if (fs.existsSync(globalStopGatePath(repoRoot))) {
+    log('⏸ 全局急停闸生效中（state/.stop）——自动续暂停。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+    return [];
+  }
   if (readDegraded(repoRoot)) {
     log('⏸ drift 降级期间自动续暂停（降级 = 全人工）——blocked 卡等人工 resume。');
     return [];
@@ -117,6 +124,12 @@ export function orphanHealPass(repoRoot, root, cfg, opts) {
   const empty = { resumed: [], blocked: [] };
   const ar = cfg.autoResume;
   if (!ar?.enabled) return empty;
+  // B1 全局急停闸：自愈的自动续与落位归位同源（spawn resume 子进程 = 派发）——闸存在
+  // 即整通道暂停；孤儿 worker 的终止由 stop --all 负责，闸解除后的下一入口照常自愈。
+  if (fs.existsSync(globalStopGatePath(repoRoot))) {
+    log('⏸ 全局急停闸生效中（state/.stop）——孤儿自愈暂停（闸解除后下一调度入口恢复）。');
+    return empty;
+  }
   if (readDegraded(repoRoot)) return empty; // 降级 = 全人工：状态归位也一并等人工（现场保持原样）
   const { candidates, unreadable, total } = scanRunningCards(repoRoot, root);
   if (total === 0) return empty;
@@ -210,6 +223,10 @@ export function orphanHealPass(repoRoot, root, cfg, opts) {
     // 人工认领（DM-02）：属主在岗，落 blocked 会撤销人工现场——只观测（fleet 事件已在
     // 上方统一留痕），不写 failed 事件、不迁卡。
     if (kind === 'manual') continue;
+    // B1：先杀进程再落位——事件账里 worker_spawned 的 pid 可能仍存活（调度器被硬杀后
+    // detached worker 还在烧 token），带着活孤儿迁 blocked/ 等于把火种埋进档案。
+    // cleanupOrphanWorker 自带属主校验（防 pid 复用误杀）；无活进程时是 no-op 不阻断落位。
+    cleanupOrphanWorker(repoRoot, c.id);
     const breakerEv = [...c.events].reverse().find((e) => e?.type === 'circuit_breaker');
     // reason 面向 isTransientBlocked 的签名匹配写（只引程序写入的枚举 reason，不引自由文本
     // detail）——落 blocked 后不允许被下一轮 blocked 通道按字面误判成 transient 再续。

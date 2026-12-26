@@ -98,6 +98,7 @@ import { createMergeTrain, leaveTrainResultToHuman, mergeTrainEnvName, pendingMe
 import { rebaseOntoBase, upstreamCommitsTouching } from './orchestrator/rebase.mjs';
 import { autoResumePass, orphanHealPass } from './orchestrator/orphan-heal.mjs';
 import { cmdAutoApprove, maybeSpawnAutoApproveSweep } from './orchestrator/autoapprove.mjs';
+import { taskStopGatePath, globalStopGatePath, readStopGate, writeStopGate, clearStopGate, createStopWatcher, installRunSignalHandlers } from './orchestrator/stop.mjs';
 import { weatherHoldCount, announceWeatherHold } from './orchestrator/weather-hold.mjs';
 import { statePath, stateRoot, draftsDir as stateDraftsDir, specsDir as stateSpecsDir, watchStopFile, sailLogsDir } from './orchestrator/paths.mjs';
 import { refreshStatusSnapshot, STATUS_FILENAME } from './orchestrator/status-snapshot.mjs';
@@ -268,7 +269,10 @@ export async function settleNotify(repoRoot, taskId, state, reason) {
 
 // Budget 类已迁至 orchestrator/budget.mjs（含低油量软告警；单测直接 import 驱动）。
 
-function cleanupOrphanWorker(repoRoot, taskId) {
+/** 孤儿 worker 清理（cleanupOrphanWorker）：读事件账最后一条 worker_spawned，pid 存活且
+ *  属主校验通过（非 pid 复用）即 killTree 整棵进程树。cmdRun 恢复路径、abandon、
+ *  stop/stopTaskDriver（B1 急停）与 orphan-heal（落位前先杀进程再迁卡）共用。 */
+export function cleanupOrphanWorker(repoRoot, taskId) {
   // 崩溃恢复：running/ 卡片若记录的 worker PID 仍存活（孤儿），先杀整棵进程树。
   // 不做 role 过滤：最后一条 spawn 可能是 reviewer 的（崩溃在审查段），孤儿 reviewer 同样要杀——
   // 与 resolveBackendName 只认 worker 侧的口径差异是有意的
@@ -387,6 +391,15 @@ export async function cmdRun(repoRoot, taskId, opts) {
   ensureQueue(root);
   const cfg = runConfig(repoRoot); // repoRoot 锚定：临时仓库（集成测试）用它们自己的 workflow.json
   const baseBranch = cfg.baseBranch || 'develop';
+  // ---- B1 急停：闸存在即拒绝启动（不变量：全局闸存在 ⇒ 引擎不派发任何 worker——显式
+  // 人工 run 也不例外；单卡闸先解除再跑）。resume/retry 走同一入口，同样被拦。
+  const startGate = readStopGate(repoRoot, taskId);
+  if (startGate === 'task') {
+    die(`任务 "${taskId}" 有单卡急停闸（state/.stop-${taskId}）——先解除再启动：\n  node .dockmaster/scripts/orchestrator.mjs stop --clear ${taskId}`);
+  }
+  if (startGate === 'global') {
+    die('全局急停闸生效中（state/.stop）——引擎不派发任何 worker（显式人工 run 也先解除）。\n  node .dockmaster/scripts/orchestrator.mjs stop --clear');
+  }
   // 配置守卫（B7）：run 启动即记 workflow.json 基线；此后每个 worker 会话派发前校验
   // （漂移 = 授权配置被外部改写 → 停止派发新会话，在途会话照常收尾）。
   if (cfg.configGuard?.enabled !== false) captureConfigBaseline(repoRoot);
@@ -413,6 +426,61 @@ export async function cmdRun(repoRoot, taskId, opts) {
     die(`任务 "${taskId}" 已有进行中的闭环（pid ${owner.pid}${owner.cmd ? `，${owner.cmd}` : ''}${owner.acquired_at ? `，始于 ${owner.acquired_at}` : ''}）——同一任务不允许两个进程同时驱动（两个 worker 会写同一个 worktree）。\n`
       + `  等当前 run 结束后再操作；持锁进程心跳停止 ${TASK_LOCK_STALE_MS / 1000}s 后陈锁自动接管（无需手动清理或终止进程，陈锁接管与孤儿清理各自带属主校验）。`);
   }
+
+  // ---- B1 急停接线（stop.mjs）：闸文件轮询为主通路（不经信号，Windows 可用），
+  // POSIX 信号为增强。触发即锁存 interrupted 并 killTree 在跑进程树；各收敛点
+  // （worker close 后 / 审查 spawn 前 / 合并闸前 / 循环顶）检查并落位。
+  let interrupted = null; // { by: 'signal'|'stop-file', scope?: 'task'|'global', signal? }——触发即锁存，收敛一次
+  let livePid = null; // 在跑进程树 pid（worker/reviewer spawn；mock = 本进程，killTree 有自杀护栏）
+  const markInterrupted = (by, scope, signal) => {
+    if (interrupted) return;
+    interrupted = { by, ...(scope ? { scope } : {}), ...(signal ? { signal } : {}) };
+  };
+  // 轮询间隔：缺省 5s；ORCH_MOCK_STOP_POLL_MS 仅供测试收缩（ORCH_MOCK_ 测试命名空间，下限 100ms）。
+  const stopPollMs = Math.max(100, Number.parseInt(orchEnv.ORCH_MOCK_STOP_POLL_MS ?? '', 10) || 5000); // env-snap
+  const restoreSignals = installRunSignalHandlers({ onSignal: (signal) => {
+    log(`\n⚠ 收到 ${signal}——急停：终止在跑进程树并收敛落位（stopped → blocked）。`);
+    markInterrupted('signal', null, signal);
+    if (livePid) killTree(livePid);
+  } });
+  const stopWatcher = createStopWatcher({ repoRoot, taskId, intervalMs: stopPollMs, onStop: (kind) => {
+    log(`\n⚠ 检测到急停闸（${kind === 'task' ? `单卡 .stop-${taskId}` : '全局 .stop'}）——终止在跑进程树并收敛落位（stopped → blocked）。`);
+    markInterrupted('stop-file', kind);
+    if (livePid) killTree(livePid);
+  } });
+  // 同步闸检查（收敛点用）：会话边界必然经过这里，比 watcher 的下一拍更即时。
+  const pollStopGate = () => {
+    if (interrupted) return true;
+    const kind = readStopGate(repoRoot, taskId);
+    if (!kind) return false;
+    log(`\n⚠ 检测到急停闸（${kind === 'task' ? `单卡 .stop-${taskId}` : '全局 .stop'}）——收敛落位（stopped → blocked）。`);
+    markInterrupted('stop-file', kind);
+    if (livePid) killTree(livePid);
+    return true;
+  };
+  // 收敛落位（每个收敛点命中后调用一次）：stopped 事件（by + signal 名）→ 卡迁 blocked/
+  // （running/reviewing 都能落位）→ blocked 事件 reason=stopped → 事故归档 → 通知一次。
+  // 调用方随后 return 走 finally 清理（放锁、吊销凭据、清临时目录照常）。reason=stopped
+  // 被 autoresume 的 isTransientBlocked 排除——被停止的卡不会被当瞬时故障自动续跑。
+  const convergeStopped = async () => {
+    const why = interrupted.by === 'signal'
+      ? `收到信号 ${interrupted.signal} 急停`
+      : `急停闸触发（${interrupted.scope === 'task' ? `单卡 .stop-${taskId}` : '全局 .stop'}）`;
+    const stoppedFields = interrupted.by === 'signal'
+      ? { by: 'signal', signal: interrupted.signal }
+      : { by: 'stop-file', scope: interrupted.scope };
+    const live = findCard(root, taskId);
+    appendEvent(qdir, 'stopped', stoppedFields);
+    if (!live || !['running', 'reviewing'].includes(live.state)) {
+      log(`⚠ ${why}——卡片已不在 running/reviewing（${live?.state ?? '不在队列'}），只留 stopped 事件不迁移。`);
+      return;
+    }
+    moveCard(root, taskId, live.state, 'blocked');
+    appendEvent(qdir, 'blocked', { reason: 'stopped' });
+    archiveIncident(repoRoot, taskId, root, qdir, why);
+    await settleNotify(repoRoot, taskId, 'blocked', `${why}——已终止在跑进程树并落位 blocked/`);
+    log(`⛔ ${why}——任务转 blocked/。继续：node .dockmaster/scripts/orchestrator.mjs stop --clear ${taskId} 后 resume ${taskId}。`);
+  };
 
   // 引水闸（compulsory pilotage）：受限航道卡（deps 类型 / files_hint 命中核心·发布路径）
   // 未经人工确认不得开航——这类改动影响面大、回归风险高，先由人过目再放行。卡留在
@@ -716,7 +784,7 @@ export async function cmdRun(repoRoot, taskId, opts) {
   });
   // 进程级看门狗接线：熔断触发时杀当前在跑的 spawn（worker 或 reviewer），
   // spawn 因 close 事件 resolve 后，下方 budget.tripped 检查接手落 blocked/
-  let livePid = null;
+  //（livePid 在急停接线段声明：信号/闸文件触发同样杀它）
   budget.onTrip = () => {
     if (livePid) {
       log(`⏱ 熔断触发，终止在跑进程树（pid=${livePid}）……`);
@@ -997,6 +1065,11 @@ export async function cmdRun(repoRoot, taskId, opts) {
     if (pendingRework) promptText += `\n\n---\n\n${pendingRework.body}`;
 
     for (;;) {
+      // ---- B1 急停收敛（循环顶）：闸在门禁/审查期间落下时，回到这里先收敛再谈下一步 ----
+      if (pollStopGate()) {
+        await convergeStopped();
+        return;
+      }
       // ---- 熔断收敛闸（循环顶）：wall/token 熔断若在审查段触发，trip() 一次性清掉
       // wallTimer 不再重挂，而既有 tripped 检查只在 worker spawn close 之后——审查返工
       // continue 回到这里会 spawn 一个**完全无 wall 限制**的 worker 会话，跑到
@@ -1048,6 +1121,11 @@ export async function cmdRun(repoRoot, taskId, opts) {
         const liveCard = findCard(root, taskId);
         if (!liveCard || liveCard.state !== 'running') {
           log(`⚠ 卡片已离开 running/（当前 ${liveCard?.state ?? '不在队列中'}），主循环停止派发新会话，收敛退出走 finally 清理。`);
+          return;
+        }
+        // ---- B1 急停收敛（派发前）：瞬时重试退避/门禁期间的闸命中在此拦下，不派新会话 ----
+        if (pollStopGate()) {
+          await convergeStopped();
           return;
         }
         const sessionStartMs = Date.now(); // 本会话起点：结构化故障识别（B6）的日志查询窗口左界
@@ -1137,6 +1215,12 @@ export async function cmdRun(repoRoot, taskId, opts) {
         // 优先用 crash.retryMs，否则 60s×attempt，≤3 次，事件留痕带识别来源），worktree
         // 半成品改动就地续用；否则或自报 stuck → 走既有 blocked 路径（decisive 时理由带
         // 可操作报错）。重试配额耗尽也照常分类——决定性归因要点名给人工。
+        // ---- B1 急停收敛（worker close 之后、瞬时故障分类与重试之前）：急停杀掉的会话
+        // 的 stderr 尾巴可能撞 transient 签名——先查停止，被停止的卡绝不原地重试再派会话。
+        if (pollStopGate()) {
+          await convergeStopped();
+          return;
+        }
         const preClaimed = parseResultBlock(workerOutput);
         if (!preClaimed) {
           crash = await classifyWorkerCrashFromDisk({
@@ -1554,6 +1638,11 @@ export async function cmdRun(repoRoot, taskId, opts) {
         // fastlane 只是少了一个审查阻塞来源，不降任何闸门。
         appendEvent(qdir, 'review_verdict', { verdict: 'skipped', reason: 'fastlane' });
       } else {
+        // ---- B1 急停收敛（审查 spawn 之前）：门禁期间落闸不在审查段再烧一个 reviewer ----
+        if (pollStopGate()) {
+          await convergeStopped();
+          return;
+        }
         // ---- LLM 独立审查（全新上下文；权限层强制只读，不靠 prompt 自觉）----
         // 审查用独立后端（reviewBackend ≠ worker backend 时为异构互审）：review_spawned
         // 记录审查引擎，retry/resume 沿用；fallback 回落同源时留痕供 drift 分析。
@@ -1810,6 +1899,12 @@ export async function cmdRun(repoRoot, taskId, opts) {
         }
       }
 
+      // ---- B1 急停收敛（合并闸之前）：审查期间落闸不审查完就合——wall/审查段的闸命中
+      // 在这里拦下，被停止的卡绝不进自动合并（与 B4 的 budget.tripped 同点位口径）。
+      if (pollStopGate()) {
+        await convergeStopped();
+        return;
+      }
       // ---- 合并闸门：L0/L1 自动合并（Phase 2），L2/L3 人工 ----
       // 漂移降级（Phase 3）：自动合并回溯失败率超阈值期间，一切自动合并回人工——
       // 恢复只能人工 --clear，保险丝不自己插回去
@@ -1921,6 +2016,8 @@ export async function cmdRun(repoRoot, taskId, opts) {
     if (reason) await exitRun(`${reason}\n任务已转 blocked/——修好环境后 resume ${taskId} 续做（events.jsonl 有完整时间线）。`);
     throw e;
   } finally {
+    stopWatcher.stop(); // B1 急停轮询（T-5）：任务收尾即停
+    restoreSignals(); // B1 信号接线还原：不留跨任务监听（下个 run 重新装）
     await revokeRunHarness('run_exit'); // 一次性凭据（B16）：run 进程收尾即吊销（die 路径已先走 exitRun，此处幂等防重入）
     measuredFuel.stop(); // 实测油量轮询（A4）：任务收尾即停，不留跨任务定时器
     if (wallTimer) clearInterval(wallTimer); // 墙钟看门狗采样（2026-12-07）：任务收尾即停
@@ -2341,6 +2438,98 @@ function cmdResume(repoRoot, taskId, opts) {
   return cmdRun(repoRoot, taskId, { ...opts, interactive: false });
 }
 
+/**
+ * stop——急停（T-5 + B1 运行时安全卡）。三级用法：
+ *   stop <task-id>        单卡急停：写单卡闸 state/.stop-<task-id>；POSIX 下向持有该任务
+ *                         锁的 run 进程发 SIGTERM（Windows 无信号通路，由 run 进程自己的
+ *                         闸轮询在 ≤5s 内收敛）；卡无驱动进程而事件账里 worker_spawned 的
+ *                         pid 仍存活 → killTree 整棵进程树（属主校验防 pid 复用误杀）。
+ *   stop --all            全局急停：写全局闸 state/.stop + 对 running/、reviewing/ 下每张
+ *                         卡做上一条；打印停了什么。不变量：全局闸存在 ⇒ 引擎不派发任何
+ *                         worker（run/drain/watch/sail/nightly/scan --run/autoresume 全部
+ *                         在派发点检查）。
+ *   stop --clear [task-id] 解除全局闸 / 单卡闸（幂等）。
+ * 闸文件均在 state/（不入库）。被停止的卡由 cmdRun 收敛落位：stopped 事件 → blocked/
+ * （reason=stopped，autoresume 不自动续）→ 通知一次。
+ */
+function cmdStop(repoRoot, args, opts) {
+  const flags = opts.flags ?? new Set();
+  const root = queueRoot(repoRoot);
+  ensureQueue(root);
+  if (flags.has('--clear')) {
+    const id = args[0];
+    if (id) {
+      if (!TASK_ID_RE.test(String(id))) die(`任务 id "${id}" 不合法：只允许小写字母/数字/短横线`);
+      const removed = clearStopGate(taskStopGatePath(repoRoot, id));
+      log(removed ? `已解除单卡急停闸：${id}（可 resume / 重新 run）。` : `单卡急停闸本就不存在：${id}。`);
+      return;
+    }
+    const removed = clearStopGate(globalStopGatePath(repoRoot));
+    log(removed ? '已解除全局急停闸（state/.stop）——引擎恢复派发。' : '全局急停闸本就不存在。');
+    return;
+  }
+  if (flags.has('--all')) {
+    const gate = writeStopGate(globalStopGatePath(repoRoot));
+    log(`⛔ 全局急停闸已落：${gate}`);
+    try { appendFleetEvent(repoRoot, 'stop_requested', { scope: 'global' }); } catch { /* 留痕失败不阻断 */ }
+    // running/ 与 reviewing/ 都可能有活驱动（reviewing/ 的卡正被 run 进程带着跑审查）：
+    // 同样处理——POSIX 向锁属主发 SIGTERM，无驱动的孤儿 worker 直接 killTree。
+    const targets = [...listCards(root, 'running'), ...listCards(root, 'reviewing')];
+    const stopped = [];
+    for (const id of targets) {
+      const act = stopTaskDriver(repoRoot, id);
+      if (act.action !== 'none') stopped.push(`${id}（${act.label}）`);
+    }
+    if (stopped.length) {
+      log(`已通知/终止 ${stopped.length} 个在跑任务：\n  ${stopped.join('\n  ')}`);
+      log('在跑 run 进程收敛后各自落位 blocked/（stopped 事件）；无驱动的孤儿 worker 已直接终止。');
+    } else {
+      log('没有在跑的任务（running/ 与 reviewing/ 均为空）——闸已生效：引擎不再派发任何 worker。');
+    }
+    log(`恢复派发：node .dockmaster/scripts/orchestrator.mjs stop --clear`);
+    return;
+  }
+  const id = args[0];
+  if (!id) die('用法：stop <task-id> | stop --all | stop --clear [task-id]');
+  if (!TASK_ID_RE.test(String(id))) die(`任务 id "${id}" 不合法：只允许小写字母/数字/短横线`);
+  const gate = writeStopGate(taskStopGatePath(repoRoot, id));
+  log(`⛔ 单卡急停闸已落：${gate}`);
+  try { appendFleetEvent(repoRoot, 'stop_requested', { scope: 'task', task: id }); } catch { /* 留痕失败不阻断 */ }
+  const act = stopTaskDriver(repoRoot, id);
+  if (act.action === 'signal') {
+    log(`已向持有任务锁的 run 进程发 SIGTERM（pid=${act.pid}）——它会把在跑 worker 一并终止并收敛落位 blocked/。`);
+  } else if (act.action === 'gate') {
+    log(`run 进程（pid=${act.pid}）在 Windows 上无协作信号通路——闸文件已落，它的轮询（≤5s）会收敛落位 blocked/。`);
+  } else if (act.action === 'orphan') {
+    log('卡无驱动进程：事件账里的 worker pid 已被终止（整棵进程树）。');
+  } else {
+    log('没有发现存活的可停进程（无活锁属主、无孤儿 worker）——闸已生效：run 拒绝启动，resume 前先 stop --clear。');
+  }
+}
+
+/**
+ * 停掉一张卡的驱动（cmdStop 与 stop --all 共用）：锁属主活 → POSIX 发 SIGTERM（Windows
+ * 返回 gate——等 run 进程自己的闸轮询收敛）；锁活但属主已死 / 锁缺失陈旧 → 事件账里的
+ * worker_spawned pid 仍存活就 killTree（cleanupOrphanWorker 自带属主校验防 pid 复用误杀）。
+ * 返回 { action: 'signal'|'gate'|'orphan'|'none', pid?, label }。
+ */
+function stopTaskDriver(repoRoot, taskId) {
+  const lock = readTaskLock(repoRoot, taskId);
+  if (lock && Number.isInteger(lock.pid) && lock.pid !== process.pid && isAlive(lock.pid)) {
+    if (process.platform === 'win32') {
+      return { action: 'gate', pid: lock.pid, label: `闸等待 pid=${lock.pid} 自收敛` };
+    }
+    try {
+      process.kill(lock.pid, 'SIGTERM');
+      return { action: 'signal', pid: lock.pid, label: `SIGTERM → pid=${lock.pid}` };
+    } catch { /* 发送失败落孤儿清理兜底 */ }
+  }
+  const killed = cleanupOrphanWorker(repoRoot, taskId);
+  return killed
+    ? { action: 'orphan', label: '孤儿 worker 已 killTree' }
+    : { action: 'none', label: '无可停进程' };
+}
+
 function cmdAbandon(repoRoot, taskId) {
   const root = queueRoot(repoRoot);
   const found = findCard(root, taskId);
@@ -2606,6 +2795,21 @@ async function cmdDrain(repoRoot, opts) {
     log(`⏸ 调度器已在运行（pid=${lock.owner.pid}，${lock.owner.cmd ?? ''}）——本次退出，不并发调度。`);
     return;
   }
+  // ---- B1 全局急停闸：存在即拒绝启动（不变量：全局闸 ⇒ 引擎不派发任何 worker）----
+  if (fs.existsSync(globalStopGatePath(repoRoot))) {
+    log('⛔ 全局急停闸生效中（state/.stop）——drain 不派发。解除：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+    releaseSchedulerLock(repoRoot);
+    return;
+  }
+  // ---- B1 信号接线：SIGINT/SIGTERM → 停止派发、等在途子进程退出（在途任务不杀，自然收敛落位）----
+  let stopping = false;
+  const restoreDrainSignals = installRunSignalHandlers({ onSignal: (signal) => {
+    if (!stopping) {
+      stopping = true;
+      log(`\n⚠ 收到 ${signal}——drain 停止派发，等在途任务收尾后退出（在途任务不受影响）。`);
+    }
+  } });
+  const stopCtl = { shouldStop: () => stopping || fs.existsSync(globalStopGatePath(repoRoot)) };
   try {
     // 有效并发 = min(请求并发, 供给闸)（A3 有闸门的扩容）：请求并发 = CLI --workers（显式
     // 单次意图，最高优先）> workflow.json scheduling.maxWorkers（缺省 1 = 现状不变）。
@@ -2641,7 +2845,7 @@ async function cmdDrain(repoRoot, opts) {
     if (!lock.inherited) orphanHealPass(repoRoot, root, cfg, opts);
     // 选卡前先过一遍 blocked 自动续通道（串行/并发路径共用；引擎预检通过才续，防止坏引擎把卡反复烧）
     autoResumePass(repoRoot, root, cfg, opts);
-    if (workers > 1) return await cmdDrainParallel(repoRoot, root, opts, workers, cfg);
+    if (workers > 1) return await cmdDrainParallel(repoRoot, root, opts, workers, cfg, stopCtl);
     const max = Number.isInteger(opts.max) && opts.max > 0 ? opts.max : Infinity;
     let done = 0;
     const tryCount = new Map(); // id -> 被选中次数（死循环防护：对齐并行路径的每任务重试计数）
@@ -2665,6 +2869,13 @@ async function cmdDrain(repoRoot, opts) {
     const skipIds = new Set();
     const awaitingPilotage = [];
     for (;;) {
+      // ---- B1 急停：全局闸落下/收到停止信号即停止派发（每次派发决策前检查；在途 run
+      // 子进程跑完当前卡后自然收敛，父进程不等它双杀）。恢复：stop --clear。
+      if (stopCtl.shouldStop()) {
+        log('⛔ 急停生效（stop 闸/信号）——drain 停止派发。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+        await drainSummaryNotify(repoRoot, done, tally, '急停（stop 闸/信号），暂停派发', tasks);
+        return;
+      }
       if (done >= max) {
         log(`已达 --max ${max} 轮上限，停止调度（队列中可能还有任务）。本轮落位：${drainTallyLine(tally)}。`);
         await drainSummaryNotify(repoRoot, done, tally, `已达 --max ${max} 轮上限`, tasks);
@@ -2759,6 +2970,7 @@ async function cmdDrain(repoRoot, opts) {
       }
     }
   } finally {
+    restoreDrainSignals(); // B1：信号接线还原，不留跨命令监听
     releaseSchedulerLock(repoRoot);
   }
 }
@@ -2804,7 +3016,7 @@ async function drainSupplyProbe(repoRoot, root, cfg) {
  * 驱动模型：子进程 exit 回调触发 afterChange（整合就绪卡 → 派发 → 收官判定），多次触发
  * 串行执行——整合要 await 子进程，期间新的 exit 回调排队等待，不会与整合并发派发。
  */
-async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
+async function cmdDrainParallel(repoRoot, root, opts, workers, cfg, stopCtl = null) {
   const max = Number.isInteger(opts.max) && opts.max > 0 ? opts.max : Infinity;
   const active = new Map(); // pid -> { id, hint }
   const retryCount = new Map(); // id -> 调度次数（回炉续跑不计）
@@ -2825,6 +3037,7 @@ async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
   let pilotageListed = false; // 待引水清单只打一次（pump 每轮收尾都会重入，防刷屏）
   let weatherAnnounced = false; // 滞留宣布只一次（pump 会被 exit 回调反复进入）
   let weatherHeld = false;
+  let stoppedEarly = false; // B1 急停：闸/信号命中后停止派发（收官摘要注记）
   let finalized = false;
   let resolveDone = null;
   const done = new Promise((resolve) => { resolveDone = resolve; });
@@ -2994,6 +3207,13 @@ async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
   const pump = () => {
     for (;;) {
       if (active.size >= workers) return;
+      // ---- B1 急停：每次发射决策前查全局闸/停止信号——命中即不再派发（在途子进程照常
+      // 收尾，exit 回调里的收官摘要照发；回炉队列由 finalize 停放不留无驱动 running 卡）。
+      if (stopCtl?.shouldStop()) {
+        stoppedEarly = true;
+        if (active.size === 0) log('⛔ 急停生效（stop 闸/信号）：无在跑任务，本次 drain 结束。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+        return;
+      }
       // --max 是烧钱上限：内层循环每次发射前必须同查（串行路径逐次发射前都查 done >= max，
       // 并发路径漏了同款）——只查 pump 入口挡不住首轮 workers > max 的连发（launch 是同步
       // 循环，child exit 异步事件插不进来）。有活跃子进程时先返回，等 exit 回调收尾再打日志。
@@ -3132,7 +3352,9 @@ async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
         // 终局摘要（尽力而为）。引水跳过卡与拉黑卡同等对待：不算「可调度」，否则摘要把它们
         // 误报成未跑任务。
         const stuck = listCards(root, 'pending').filter((id) => !blacklisted.has(id) && !pilotageSkip.has(id));
-        const note = weatherHeld
+        const note = stoppedEarly
+          ? '急停（stop 闸/信号），暂停派发'
+          : weatherHeld
           ? '风暴滞留（weather hold），暂停派发'
           : launched >= max ? `已达 --max ${max} 轮上限`
           : stuck.length ? null
@@ -3763,6 +3985,11 @@ async function cmdScan(repoRoot, opts) {
       return;
     }
     try {
+      // ---- B1 全局急停闸：--run 的自动 run 是派发，闸存在即不跑（提案已生成不受影响）----
+      if (fs.existsSync(globalStopGatePath(repoRoot))) {
+        log('⛔ 全局急停闸生效中（state/.stop）——本次不自动 run。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear 后手动 run/drain。');
+        return;
+      }
       const createdIds = created.map((c) => c.replace(/^\[dry-run\] /, ''));
       const high = createdIds.filter((id) => highPriorityDraftIds(repoRoot).includes(id));
       // 硬禁区对齐（nightly --auto 同款口径，单一来源 sail.mjs 的 hardZoneReason）：
@@ -5616,6 +5843,11 @@ async function cmdNightly(repoRoot, opts) {
           log('风暴滞留（weather hold）：nightly --auto 本轮跳过派发（high 卡与 drain 均不启动）。');
         }
       }
+      // ---- B1 全局急停闸：nightly --auto 的提交与 drain 都是派发，闸存在即整段跳过 ----
+      if (!autoHeld && fs.existsSync(globalStopGatePath(repoRoot))) {
+        autoHeld = true;
+        log('⛔ 全局急停闸生效中（state/.stop）——nightly --auto 本轮跳过派发（high 卡与 drain 均不启动）。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+      }
       if (!autoHeld) {
         const high = highPriorityDraftIds(repoRoot);
         for (const id of high) {
@@ -5710,6 +5942,7 @@ async function cmdNightly(repoRoot, opts) {
  * 重探是显式动作：speculative_resume 事件先落盘再 spawn resume 子进程。
  */
 function speculativeResumes(repoRoot, root, childEnv, opts) {
+  if (fs.existsSync(globalStopGatePath(repoRoot))) return; // B1：全局闸 ⇒ 不派发（重探也是派发）
   const orch = path.join(repoRoot, '.dockmaster', 'scripts', 'orchestrator.mjs');
   for (const id of listCards(root, 'blocked')) {
     const qdir = logDir(repoRoot, id);
@@ -5769,6 +6002,12 @@ async function cmdWatch(repoRoot, opts) {
       if (fs.existsSync(stopFile)) {
         fs.rmSync(stopFile, { force: true });
         log('检测到 .watch-stop——watch 退出。');
+        break;
+      }
+      // ---- B1 全局急停闸（与 .watch-stop 并存，优先级更高：全局闸 ⇒ 全引擎不派发）----
+      // 不删闸（它是 stop --all 落的总闸，解除权在 stop --clear）。
+      if (fs.existsSync(globalStopGatePath(repoRoot))) {
+        log('⛔ 全局急停闸生效中（state/.stop）——watch 退出。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear 后重启 watch。');
         break;
       }
       const degraded = readDegraded(repoRoot);
@@ -5863,11 +6102,11 @@ async function cmdWatch(repoRoot, opts) {
         log(`已达 --max-cycles ${maxCycles}，watch 退出。`);
         break;
       }
-      // 4) 休眠（分片睡：stop 文件放下周期能及时响应，不必等满 interval；interval=0 跳过）
+      // 4) 休眠（分片睡：stop 文件/全局急停闸放下周期能及时响应，不必等满 interval；interval=0 跳过）
       if (intervalMin > 0) {
         const deadline = Date.now() + intervalMin * 60_000;
         while (Date.now() < deadline) {
-          if (fs.existsSync(stopFile)) break;
+          if (fs.existsSync(stopFile) || fs.existsSync(globalStopGatePath(repoRoot))) break;
           await new Promise((r) => setTimeout(r, Math.min(5000, deadline - Date.now())));
         }
       }
@@ -5988,6 +6227,12 @@ async function cmdSail(repoRoot, opts) {
         fs.rmSync(stopFile, { force: true });
         stopReason = 'stop 文件（.sail-stop）';
         log('检测到 .sail-stop——自由航行收帆。');
+        break;
+      }
+      // ---- B1 全局急停闸（与 .sail-stop 并存，优先级更高；不删闸，解除权在 stop --clear）----
+      if (fs.existsSync(globalStopGatePath(repoRoot))) {
+        stopReason = '全局急停闸（state/.stop）';
+        log('⛔ 全局急停闸生效——自由航行收帆。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
         break;
       }
       if (sigint) {
@@ -6319,7 +6564,9 @@ function usage() {
   run <task-id|—next> [--backend mock] [--review-backend <name|same>]
                                           启动单任务闭环（--next 自动取最高优先级 pending；审查后端缺省自动异构互审）
   drain [--max N] [--workers N] [--backend mock] [--review-backend …]
-                                          清空 pending 队列（--workers N 并发跑，按 files_hint 分区互斥）
+                                          清空 pending 队列（--workers N 并发跑，按 files_hint 分区互斥；全局急停闸生效时不再派发）
+  stop <task-id> | stop --all | stop --clear [task-id]
+                                          急停（T-5）：单卡闸 state/.stop-<task-id> / 全局闸 state/.stop——闸存在即不派发；单卡/全局落闸时 POSIX 向活锁属主发 SIGTERM、无驱动的孤儿 worker 直接 killTree；被停卡由 run 收敛落位 blocked/（stopped 事件，autoresume 不自动续）；--clear 解除（全局闸存在时显式 run/drain/watch 也一律拒绝启动）
   autoapprove [--timeout N] [--dry-run]   分层审核超时 sweep（D6.5）：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关——拆卡人工闸 opt-in 委托），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0/skipped→merge；blockers>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。等合并列车整合的卡（merge_ready）不当超时批示，改由合并列车接续整合（整合不了的留人；别处还有任务在跑时只做免验证落钩）。调度器锁被持有界重试（60s×10，耗尽放弃交周期 sweep）。--dry-run 只报告；--sleep-first 先睡满窗口再扫（drain 落位自动拉起）；watch/sail/nightly 每周期开头自动跑一次
   status [task-id]                        队列全貌 / 单任务事件时间线
   memory status [--rebuild]               港务状态板（state/memory/STATUS.md，队列+事件账的可重建投影，不依赖 VTS 常驻）：跨会话 30 秒全局感；文件缺失现场生成；--rebuild 强制重建
@@ -6467,6 +6714,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       return cmdRun(repoRoot, args[0], opts);
     case 'drain':
       return cmdDrain(repoRoot, opts);
+    case 'stop':
+      return cmdStop(repoRoot, args, opts);
     case 'autoapprove':
       return cmdAutoApprove(repoRoot, opts);
     case 'intent':

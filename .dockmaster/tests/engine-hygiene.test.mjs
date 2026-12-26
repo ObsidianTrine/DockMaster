@@ -69,7 +69,7 @@ test('零依赖：package.json 不得有任何依赖键（dependencies/optionalD
  */
 const ESCAPE_HATCH_SNAPSHOT = {
   'scripts/approval-listener.mjs': { AGENTS_LARK_VERIFICATION_TOKEN: { count: 1, note: '缺省值：审批凭据变量名随 envPrefix 派生，此为缺省前缀字面量' } },
-  'scripts/feature-branch.mjs': { AGENTS_ALLOW_COLLISION_WINDOW: { count: 6, note: '注释×2 + 文案×2 + 缺省值读 env×2（撞窗防护豁免键）' } },
+  'scripts/feature-branch.mjs': { AGENTS_ALLOW_COLLISION_WINDOW: { count: 1, note: '注释×1：撞窗豁免键的缺省名——代码已收敛到 collisionHatchEnv() 经 envPrefix 派生（2026-12 加固集成收口，6→1）' } },
   'scripts/host-sync.mjs': { AGENTS_DIR: { count: 2, note: '投影目录常量名（.agents/skills 投影契约）' } },
   'scripts/init.mjs': { AGENTS_ALLOW_LOCK_DRIFT: { count: 1, note: '注释：doctor 锁漂移逃生口的缺省名' } },
   'scripts/policy.mjs': { AGENTS_ALLOW_RELEASE: { count: 2, note: '注释×2：授权 hatch 的 envPrefix 派生缺省名示例' } },

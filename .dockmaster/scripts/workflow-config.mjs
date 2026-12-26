@@ -19,7 +19,8 @@
 //   reviewNotes     注入独立审查/spec planner 提示词的项目红线文本（自由文本）
 //   uiCheckCmd      UI 冒烟门禁命令（任务卡 ui_check: true 时跑；缺省 = 卡声明 ui_check 直接报错）
 //   envPrefix       escape hatch 环境变量前缀（默认 "AGENTS" → AGENTS_ALLOW_RELEASE 等）
-//   version         配置 schema 版本（init 生成时写 1；工具链按缺失向后兼容）
+//   version         配置版本（init 生成时写 WORKFLOW_CONFIG_VERSION；缺失 = 未标注、按 1 处理；
+//                   比引擎支持的版本新 → 拒绝加载：配置来自更新的引擎）
 //   projectName     项目展示名（通知标题/调度任务名）；缺省 package.json name > 仓库目录名
 //   listenCommandNames  项目自备可执行命令名，参与受保护端口的「启动监听」拦截正则
 //                       （node/tsx/npx/npm run 是通用形态永远参与；如 ["mygw","gateway"]）
@@ -200,9 +201,10 @@ function resolveMemory(raw) {
 /**
  * workflow.json 合法顶层键清单（2026-11-05 审查项）：各 resolveXxx 只校验自己的键，
  * 顶层键拼写错误会被静默忽略、对应功能悄悄关闭。这里收口「全量合法键」用于 load 时
- * 未知键告警——主配置消费方（loadWorkflowConfig 直读 + 各 resolveXxx）之外，还有两个
+ * 未知键校验——主配置消费方（loadWorkflowConfig 直读 + 各 resolveXxx）之外，还有两个
  * 外部消费者直读的键：setupCmd（feature-branch.mjs 自带 loader）、scan（eventfilter.mjs
  * readScanConfig；review/trace 主配置也是它的数据源，已在主清单内）。
+ * 与 workflow.schema.json 的顶层 properties 是同一集合（tests/schema.test.mjs 锁死）。
  */
 export const KNOWN_TOP_LEVEL_KEYS = new Set([
   // loadWorkflowConfig 直读
@@ -230,21 +232,140 @@ export const KNOWN_TOP_LEVEL_KEYS = new Set([
   'engineGuard',
 ]);
 
-/** 未知顶层键一次性告警（单次 load 一行、列出全部未知键）：拼写错误防线——不阻断，
- *  与各 resolveXxx 的告警同风格走 stderr。 */
-function warnUnknownTopLevelKeys(raw, cfgPath) {
-  const unknown = Object.keys(raw ?? {}).filter((k) => !KNOWN_TOP_LEVEL_KEYS.has(k));
-  if (unknown.length) {
-    console.warn(`[workflow-config] ${cfgPath} 存在未知顶层键：${unknown.join(', ')}——可能是拼写错误，对应功能会静默关闭（合法键清单见 .dockmaster/scripts/workflow-config.mjs 的 KNOWN_TOP_LEVEL_KEYS）`);
+/**
+ * 引擎支持的 workflow.json 配置版本（唯一权威）：init 生成配置时写它；loadWorkflowConfig 拒绝比它新的
+ * version——更新的配置来自更新的引擎，本引擎不认识它携带的键语义，静默按旧语义跑比拒绝启动更危险。
+ * workflow.schema.json 的 version 约束与它由 tests/schema.test.mjs 锁死一致。
+ */
+export const WORKFLOW_CONFIG_VERSION = 1;
+
+/** 配置告警的唯一出口（嵌套未知键 / 非法 version 等不阻断加载的问题）；doctor 用 onWarn 收集后归类。 */
+const defaultConfigWarn = (message) => console.warn(`[workflow-config] ${message}`);
+
+/** 编辑距离（Levenshtein，零依赖），给未知键找近似键。 */
+function editDistance(a, b) {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i += 1) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
   }
+  return prev[b.length];
+}
+
+const normKey = (s) => String(s).replace(/[_-]/g, '').toLowerCase();
+
+/** 未知键的近似候选：大小写/下划线差异（同一个键的笔误）优先，其次编辑距离 ≤2（短键 ≤1）。 */
+export function suggestKnownKeys(key, known) {
+  const list = [...known].filter((k) => k !== key);
+  const norm = normKey(key);
+  const exact = list.filter((k) => normKey(k) === norm);
+  if (exact.length) return exact;
+  const max = norm.length <= 4 ? 1 : 2;
+  return list.filter((k) => editDistance(norm, normKey(k)) <= max);
+}
+
+/** 未知键的可操作描述：键名 + 近似键（「你是不是想写 X？」）。 */
+function describeUnknown(key, known) {
+  const near = suggestKnownKeys(key, known);
+  return near.length ? `${key}（你是不是想写 ${near.slice(0, 3).join(' / ')}？）` : key;
+}
+
+/** 顶层未知键：引擎不认识 = 对应功能不会生效。fail-closed（此前只 warn，拼错的键让功能静默关闭）。 */
+export function findUnknownTopLevelKeys(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  return Object.keys(raw).filter((k) => !KNOWN_TOP_LEVEL_KEYS.has(k));
+}
+
+/** 嵌套未知键告警的数据源 = workflow.schema.json 里声明了 additionalProperties:false 的对象节点
+ *  （schema 与引擎同目录分发；读不到 = 跳过嵌套检查——它只是告警层，顶层 fail-closed 不依赖它）。 */
+let schemaCache;
+function loadWorkflowSchema() {
+  if (schemaCache !== undefined) return schemaCache;
+  try {
+    schemaCache = JSON.parse(fs.readFileSync(path.resolve(HERE, '..', 'workflow.schema.json'), 'utf8').replace(/^﻿/, ''));
+  } catch {
+    schemaCache = null;
+  }
+  return schemaCache;
+}
+
+/** 取 schema 节点的「封闭对象」形态（type 含 object + additionalProperties:false + properties）；
+ *  $ref 就地解析（command 平台映射形态），oneOf/anyOf 里挑得出同样算（securityScan 的 null|string|object）。 */
+function closedObjectSchema(node, root) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.$ref && typeof node.$ref === 'string' && node.$ref.startsWith('#/')) {
+    const target = node.$ref.slice(2).split('/').reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), root);
+    return closedObjectSchema(target, root);
+  }
+  const type = Array.isArray(node.type) ? node.type : [node.type];
+  if (type.includes('object') && node.additionalProperties === false && node.properties && typeof node.properties === 'object') return node;
+  for (const alt of [...(node.oneOf ?? []), ...(node.anyOf ?? [])]) {
+    const hit = closedObjectSchema(alt, root);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** 嵌套未知键：返回 [{ path, key, known }]（path 形如 obs.homeDirr）。 */
+export function findUnknownNestedKeys(raw, schema = loadWorkflowSchema()) {
+  const out = [];
+  const walk = (value, node, trail) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+    const closed = closedObjectSchema(node, schema);
+    if (!closed) return;
+    for (const key of Object.keys(value)) {
+      if (!Object.prototype.hasOwnProperty.call(closed.properties, key)) {
+        out.push({ path: [...trail, key].join('.'), key, known: Object.keys(closed.properties) });
+      } else {
+        walk(value[key], closed.properties[key], [...trail, key]);
+      }
+    }
+  };
+  for (const [key, node] of Object.entries(schema?.properties ?? {})) walk(raw?.[key], node, [key]);
+  return out;
+}
+
+/** 配置结构校验（版本门 → 顶层未知键 → 嵌套未知键告警），loadWorkflowConfig 的唯一入口。
+ *  @returns {number|null} 规整后的 version（与历史口径一致：缺失/非法为 null）。 */
+function validateConfigShape(raw, cfgPath, onWarn) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${cfgPath} 顶层必须是 JSON 对象（当前是${Array.isArray(raw) ? '数组' : typeof raw}）`);
+  }
+  if (raw.version !== undefined && raw.version !== null) {
+    if (typeof raw.version !== 'number' || !Number.isFinite(raw.version) || raw.version < 1 || !Number.isInteger(raw.version)) {
+      onWarn(`${cfgPath} 的 version 应为正整数（当前 ${JSON.stringify(raw.version)}）——已按未标注版本处理（本引擎支持的配置版本为 ${WORKFLOW_CONFIG_VERSION}）`);
+    } else if (raw.version > WORKFLOW_CONFIG_VERSION) {
+      throw new Error(
+        `${cfgPath} 的 version=${raw.version} 超出本引擎支持的范围（最高 ${WORKFLOW_CONFIG_VERSION}）：这份配置来自更新的引擎，本引擎不认识它携带的键语义，拒绝加载。`
+        + `请先升级引擎（node .dockmaster/scripts/init.mjs upgrade --from <引擎源>），或把 version 改为 ≤${WORKFLOW_CONFIG_VERSION} 并按本引擎的键语义修正配置。`,
+      );
+    }
+  }
+  const unknown = findUnknownTopLevelKeys(raw);
+  if (unknown.length) {
+    throw new Error(
+      `${cfgPath} 存在引擎不认识的顶层键，拒绝加载：${unknown.map((k) => describeUnknown(k, KNOWN_TOP_LEVEL_KEYS)).join('、')}。`
+      + '写错的键不会生效（对应功能静默关闭）；请改正拼写或删除该键后重试。合法顶层键见 .dockmaster/reference/orch-config.md，自检：node .dockmaster/scripts/init.mjs doctor',
+    );
+  }
+  for (const item of findUnknownNestedKeys(raw)) {
+    onWarn(`${cfgPath} 的 ${item.path.split('.').slice(0, -1).join('.')} 里有引擎会忽略的未知键：${describeUnknown(item.key, item.known)}——请改正拼写或删除（键语义见 .dockmaster/reference/orch-config.md）`);
+  }
+  return typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : null;
 }
 
 /**
  * 读取并规整 workflow.json。文件缺失/字段缺省 → 全部回落「关闭」缺省值，
  * 只有 baseBranch/testCmd 沿用 feature-branch.mjs 的既有回落（develop→当前分支 / 无验证）。
- * JSON 损坏抛错（阻断启动，错误可操作）。未知顶层键 console.warn 告警（拼写错误防线）。
+ * JSON 损坏、顶层不是对象、version 比引擎新、未知顶层键 → 抛错（阻断启动，错误可操作：拼错的键
+ * 不会被静默忽略）。嵌套对象的未知键、非法 version 经 onWarn 告警（缺省 console.warn）不阻断。
+ * @param {string} [repoRoot] 锚定该仓库；缺省锚定脚本自身所在仓库
+ * @param {{onWarn?: (message: string) => void}} [opts]
  */
-export function loadWorkflowConfig(repoRoot) {
+export function loadWorkflowConfig(repoRoot, { onWarn = defaultConfigWarn } = {}) {
   const cfgPath = workflowConfigPath(repoRoot);
   let raw = {};
   if (fs.existsSync(cfgPath)) {
@@ -259,11 +380,11 @@ export function loadWorkflowConfig(repoRoot) {
     } catch (e) {
       throw new Error(`${cfgPath} 不是合法 JSON：${e.message}`);
     }
-    warnUnknownTopLevelKeys(raw, cfgPath);
   }
+  const version = validateConfigShape(raw, cfgPath, onWarn);
   const strArr = (v) => (Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : []);
   return {
-    version: typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : null,
+    version,
     baseBranch: typeof raw.baseBranch === 'string' && raw.baseBranch.trim() ? raw.baseBranch.trim() : null,
     baseBranches: strArr(raw.baseBranches),
     // hotfix 车道的回合并目标（backport 拣选到生产分支）；缺省 main

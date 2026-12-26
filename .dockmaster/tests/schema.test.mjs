@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { KNOWN_TOP_LEVEL_KEYS } from '../scripts/workflow-config.mjs';
+import { KNOWN_TOP_LEVEL_KEYS, WORKFLOW_CONFIG_VERSION } from '../scripts/workflow-config.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AGENTS = path.resolve(HERE, '..');
@@ -26,6 +26,14 @@ test('schema.properties 与 KNOWN_TOP_LEVEL_KEYS 是同一集合（双清单防�
 
 test('schema 根 additionalProperties=false（拼写错误在编辑器与校验器里即报错）', () => {
   assert.equal(schema.additionalProperties, false);
+});
+
+test('schema 的 version 约束与引擎支持的配置版本一致（loadWorkflowConfig 的版本门与 schema 不许各说各话）', () => {
+  const node = schema.properties.version ?? {};
+  const allowed = node.const !== undefined ? [node.const] : node.enum;
+  assert.ok(Array.isArray(allowed) && allowed.length, 'version 必须有 const 或 enum 约束（不能是无约束的 number）');
+  assert.equal(Math.max(...allowed), WORKFLOW_CONFIG_VERSION, 'schema 允许的最高 version 必须 == WORKFLOW_CONFIG_VERSION');
+  assert.ok(allowed.every((v) => v <= WORKFLOW_CONFIG_VERSION && Number.isInteger(v) && v >= 1), `schema 允许的 version 必须都是 ≤${WORKFLOW_CONFIG_VERSION} 的正整数：${JSON.stringify(allowed)}`);
 });
 
 test('本仓 workflow.json 的顶层键全部在 schema 与 KNOWN 清单内', () => {

@@ -51,7 +51,7 @@ import { ensureDevelopBranch, INTEGRATION_BRANCH } from './lib/branches.mjs';
 import { mergeProfiles, suggestConfig } from './lib/profiles.mjs';
 import { atomicWriteText, backupFile, buildAgentsMd, ensureGitignore, gitignoreMissing, ensureTemplateFile } from './lib/scaffold.mjs';
 import { computeEngineLock, writeLock, verifyLock, readLock } from './lib/lock.mjs';
-import { KNOWN_TOP_LEVEL_KEYS } from './workflow-config.mjs';
+import { WORKFLOW_CONFIG_VERSION, loadWorkflowConfig } from './workflow-config.mjs';
 import { checkAgainstBaseline } from './portability-lint.mjs';
 import { loadLayout, resetLayoutCache, stateRoot, projectPath } from './orchestrator/paths.mjs';
 
@@ -450,7 +450,7 @@ async function generateConfig(repoRoot, flags) {
     const gatewayLogDir = await ask('gateway-log-dir', '网关请求日志目录（留空 = 关闭对账）', '');
     const envPrefix = await ask('env-prefix', '通知环境变量前缀（缺省 AGENTS）', 'AGENTS');
 
-    const cfg = { version: 1, projectName, baseBranch };
+    const cfg = { version: WORKFLOW_CONFIG_VERSION, projectName, baseBranch };
     if (isCommandValue(testCmdRaw)) cfg.testCmd = testCmdRaw;
     if (isCommandValue(setupCmd)) cfg.setupCmd = setupCmd;
     // buildCmd 在 schema 与 loader 里都是纯字符串键（不是三形态命令），只认字符串
@@ -638,14 +638,24 @@ function cmdDoctor(repoRoot, flags) {
       if (!isPlainObject(raw)) throw new Error('顶层不是对象');
       add('config', 'ok', 'workflow.json 可解析');
     } catch (e) {
+      raw = null; // 后续配置检查以 loadWorkflowConfig 的结论为准，这里只报解析失败
       add('config', 'error', `workflow.json 不可解析：${e.message}`);
     }
   }
 
-  // 3) 未知顶层键
+  // 3) 配置校验：与引擎运行时同一把尺——loadWorkflowConfig 抛错 = 所有引擎命令与 hook 都会拒绝启动
+  //    （未知顶层键 fail-closed、version 比引擎新、顶层不是对象）；它只告警的问题（嵌套未知键、非法
+  //    version）在这里归为 warn，逐条列出。
   if (raw) {
-    const unknown = Object.keys(raw).filter((k) => !KNOWN_TOP_LEVEL_KEYS.has(k));
-    add('config.keys', unknown.length ? 'warn' : 'ok', unknown.length ? `未知顶层键：${unknown.join(', ')}（拼写错误会导致功能静默关闭）` : '顶层键全部已知');
+    const notes = [];
+    try {
+      loadWorkflowConfig(repoRoot, { onWarn: (m) => notes.push(m.replace(/^\[workflow-config\] /, '')) });
+      add('config.keys', notes.length ? 'warn' : 'ok', notes.length
+        ? `配置可加载，但有 ${notes.length} 处引擎会忽略/按缺省处理的问题：${notes.join('；')}`
+        : '配置可加载：顶层键全部已知，version 在引擎支持范围内');
+    } catch (e) {
+      add('config.keys', 'error', e.message);
+    }
   }
 
   // 4) 轻量类型校验 + 命令/layout 提示

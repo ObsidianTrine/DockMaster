@@ -97,7 +97,7 @@
     },
     "provisionFailLimit": { "type": "integer", "minimum": 1, "description": "一次性凭据连续签发失败熔断阈值（缺省 2）" },
 
-    "worker": { "$ref": "#/$defs/engine" },
+    "worker": { "$ref": "#/$defs/worker" },
     "review": { "$ref": "#/$defs/engine" },
     "tiers": { "type": "object", "additionalProperties": { "type": "object" }, "description": "任务等级 → tokenEnv/workerModel；键名即卡面 tier 值" },
     "budgetProfiles": { "type": "object", "additionalProperties": { "type": "object" }, "description": "按引擎的预算校准表（只认 max_* 正整数键）" },
@@ -220,6 +220,20 @@
       "properties": {
         "backend": { "type": "string" },
         "model": { "type": "string" }
+      }
+    },
+    "worker": {
+      "description": "执行引擎选型（backend + model，同 engine）+ 子进程环境放行；逐字段解析见 workflow-config.mjs resolveWorker",
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "backend": { "type": "string" },
+        "model": { "type": "string" },
+        "envPassthrough": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(_\\*)?$" },
+          "description": "worker 子进程额外下传的环境变量（精确名或 PREFIX_*），缺省 []。worker 环境是白名单构造；放行 = 把该凭据交给自治 worker"
+        }
       }
     }
   }

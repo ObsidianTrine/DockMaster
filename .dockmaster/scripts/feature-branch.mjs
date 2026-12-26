@@ -18,7 +18,7 @@
 // landing step serializes on a lock file (.finish.lock): a later finish
 // bounded-waits for a live holder (FINISH_LOCK_WAIT_SECONDS, default 1500s;
 // 0 = legacy fail-fast) instead of colliding on git's index.lock. Stale locks
-// (holder dead) are taken over automatically.
+// (heartbeat quiet for 60s — holder dead or hung) are taken over automatically.
 //
 // 整合三段式（2026-12-12 整合重构；finish / queue / train 共用，见 integrateTask）：
 //   ① 锁外同步——rebase 到当前基准 tip（冲突走下方「结构化出口」）；
@@ -45,7 +45,7 @@
 // 的 start/finish（ensureWorktree / doApprove）分别带 ORCHESTRATOR_CLOSURE /
 // ORCHESTRATOR_GATE_HEAD 标记，认领与落卡整体跳过，卡的归属权留在闭环状态机。
 //
-// finish × 编排器撞窗防护（AGENTS_ALLOW_COLLISION_WINDOW=1 全局豁免）：编排器在
+// finish × 编排器撞窗防护（<envPrefix>_ALLOW_COLLISION_WINDOW=1 全局豁免，缺省前缀 AGENTS）：编排器在
 // 套件窗口内做卡片流转/worktree 清理会撞 host-guard 哨兵（fail-closed 必红）。finish
 // 门禁开跑前预检活跃任务锁（快失败）；门禁红时若 host-guard 落了撞窗签名 marker
 // （worktree 编排器运行态目录的 .orch-collision.flag），等编排器静默后自动重跑门禁一次。
@@ -66,7 +66,8 @@ import { ensureQueue, findCard, mergeReadyDecision, moveCard, parseCard, queueRo
 // 退出码 / 复查次数与编排器侧（gate.mjs / merge-train.mjs）共用一份——那边不能 import 这边，见模块头
 import { EXIT_CONFLICT, EXIT_VERIFY_FAILED, INTEGRATE_CAS_ATTEMPTS, QUIET_WAIT_MAX_MS, lockWaitCapMs, verifyCmdTimeoutMs } from './orchestrator/integration.mjs';
 import { acquireTaskLock, readTaskLock, releaseTaskLock, taskLockLooksLive } from './orchestrator/task-lock.mjs';
-import { readLockJson, writeLockAtomic, sleepSyncMs } from './orchestrator/lockio.mjs';
+import { sleepSyncMs } from './orchestrator/lockio.mjs';
+import { createMutex, MUTEX_STALE_MS, readMutex } from './lib/mutex.mjs';
 import { continueRerereRebase, mergeCommitOfBranch, rebaseInProgress, rerereResolvedAll, unmergedFiles } from './orchestrator/rebase.mjs';
 import { runCmd } from './orchestrator/gates.mjs';
 import { stateRoot, statePath, externalContractPath } from './orchestrator/paths.mjs';
@@ -221,104 +222,65 @@ then re-run: node .dockmaster/scripts/feature-branch.mjs ${action}`);
 // (2026-10-30 实证：属主早已退出，pid 被新进程顶掉，排队者永远拿不到锁), and a zombie
 // finish (main() done but event loop pinned by a leaked handle) kept its lock forever.
 const FINISH_LOCK = path.join(WORKTREES_DIR, '.finish.lock');
-const FINISH_LOCK_BEAT_MS = 15_000; // 持有期间心跳间隔
-const FINISH_LOCK_STALE_MS = 60_000; // 连续 ~3 个心跳未续 = 陈锁（留足 GC/磁盘卡顿余量）
+const FINISH_LOCK_STALE_MS = MUTEX_STALE_MS; // 连续 ~3 个心跳未续 = 陈锁（留足 GC/磁盘卡顿余量）
 const FINISH_LOCK_POLL_MS = 2500;
 const FINISH_LOCK_PROGRESS_MS = 30_000;
 
-// 整合侧的文件锁（同一套机制，各锁独立的进程内状态）：仅持锁期间才有心跳定时器；release 停心跳
-// 并只删自己的锁文件。整合三段式里「锁外验证 → 锁内落钩」要反复拿放锁（基准 tip 复查失效时
-// 放锁重来），靠它成对释放——此前锁只在进程退出时清，等于整个 finish 生命周期独占。
+// 整合侧的文件锁：实现在 lib/mutex.mjs（与任务锁 / 调度器锁 / 交管台单实例同一个原语），这里只包
+// 一层等锁文案与同步 / 异步两种入口。仅持锁期间才有心跳（工作线程续租——本脚本到处是同步调用）；
+// release 停心跳并只删自己的锁文件。整合三段式里「锁外验证 → 锁内落钩」要反复拿放锁（基准 tip
+// 复查失效时放锁重来），靠它成对释放——此前锁只在进程退出时清，等于整个 finish 生命周期独占。
 //   .finish.lock  罩「复查 → merge」与主检出相关的一切写动作（单卡三段式的落钩、批量回放）；
 //   .batch.lock   罩批验现场（.merge-queue）：现场是固定路径，建链与验证又在整合锁之外进行，
 //                 同一时间只许一个批量整合动它——否则后来的会先拆掉前一个正在验证的现场。
 // 两把锁的拿取顺序固定为 batch → finish，没有反向路径，故无死锁。
+// 心跳在工作线程里续租：同步段落（建现场、建链、等整合锁）不再让心跳停更——旧实现里「同步操作
+// 冻住心跳、超过陈锁阈值被别的批接管」的整类问题从根上消失。接管只剩属主真死 / 真卡死两种可能；
+// 关键动作前仍复查归属（owned）：被接管就作废重来、不碰别人的现场与基准分支。
 function createWorktreeLock(file, texts) {
-  let beatTimer = null;
-  let held = false;
-  const release = () => {
-    if (beatTimer) {
-      clearInterval(beatTimer);
-      beatTimer = null;
-    }
-    if (!held) return;
-    held = false;
-    try {
-      // 只清自己的锁：陈旧僵尸进程迟到退出时，不得删掉接管者的新锁
-      const info = readLockJson(file);
-      if (info?.pid === process.pid) fs.rmSync(file, { force: true });
-    } catch { /* 锁已不在：无需清理 */ }
-  };
-  const acquire = (owner) => {
-    fs.mkdirSync(WORKTREES_DIR, { recursive: true });
-    const capSeconds = finishLockWaitCapSeconds();
+  const mutex = createMutex(file);
+  // 等锁循环写成生成器：异步入口 await 每轮的毫秒数并让出事件循环——本进程持有的别的锁、
+  // 后台收尾都照常走
+  function* acquireSteps(owner) {
+    const capSeconds = Math.round(lockWaitCapMs() / 1000);
     let waitStartMs = null;
     let lastProgressMs = 0;
-    let takeovers = 0; // counts stale-lock removal attempts only — waiting on a live holder must not consume them
     for (;;) {
-      try {
-        fs.writeFileSync(file, JSON.stringify({ pid: process.pid, task: owner, time: new Date().toISOString(), beat: Date.now() }), { flag: 'wx' });
-      } catch (e) {
-        if (e.code !== 'EEXIST') die(`could not create lock ${file}: ${e.message}`);
-        // 坏 JSON（写窗口撞上的半个 JSON）先退避重读一次再定：直接按损坏判陈锁会在
-        // 毫秒级窗口里误接管活锁 → 双 finish 同撞 git index.lock（lockio.mjs 双保险）
-        const info = readLockJson(file);
-        if (lockLooksLive(info)) {
-          const who = `pid ${info?.pid}${info?.task ? `, task "${info.task}"` : ''}${info?.time ? `, started ${info.time}` : ''}`;
-          if (capSeconds === 0) die(texts.busy(who, owner));
-          const now = Date.now();
-          if (waitStartMs === null) {
-            waitStartMs = now;
-            lastProgressMs = now;
-            console.log(texts.waiting(who, capSeconds));
-          }
-          const elapsedS = Math.floor((now - waitStartMs) / 1000);
-          if (elapsedS >= capSeconds) die(texts.timeout(who, elapsedS, owner));
-          if (now - lastProgressMs >= FINISH_LOCK_PROGRESS_MS) {
-            lastProgressMs = now;
-            console.log(`  [${texts.tag}] still waiting (${who}) — elapsed ${elapsedS}s / cap ${capSeconds}s`);
-          }
-          sleepSyncMs(FINISH_LOCK_POLL_MS);
-          continue;
-        }
-        if (takeovers >= 2) die(`${texts.name} lock ${file} is stale but could not be removed. Delete it manually and re-run.`);
-        takeovers += 1;
-        try { fs.rmSync(file, { force: true }); } catch { /* next iteration re-checks */ }
-        continue;
+      const r = mutex.acquire({ info: { task: owner, time: new Date().toISOString() } });
+      if (r.held) return { waitMs: waitStartMs === null ? 0 : Date.now() - waitStartMs };
+      if (r.unremovable) die(`${texts.name} lock ${file} is stale but could not be removed. Delete it manually and re-run.`);
+      const info = r.owner;
+      const who = `pid ${info?.pid}${info?.task ? `, task "${info.task}"` : ''}${info?.time ? `, started ${info.time}` : ''}`;
+      if (capSeconds === 0) die(texts.busy(who, owner));
+      const now = Date.now();
+      if (waitStartMs === null) {
+        waitStartMs = now;
+        lastProgressMs = now;
+        console.log(texts.waiting(who, capSeconds));
       }
-      held = true;
-      // 心跳：持有期间每 15s 续写 beat（写前校验属主仍是自己，防覆盖接管者的新锁）。
-      // 续写走 tmp+rename 原子落盘（lockio.mjs）——原地截断重写会让并发读方在毫秒级
-      // 窗口读到半个 JSON、误判陈锁接管 → 双 finish；写失败静默丢拍（尽力而为）。
-      // unref：不拖住进程退出——主流程结束后若事件循环被泄漏句柄钉住（实测有此形态），
-      // 心跳停更，下一位等待者 60s 内即可安全接管，而不是等到僵尸进程自然消亡。
-      beatTimer = setInterval(() => {
-        try {
-          const info = readLockJson(file);
-          if (info?.pid !== process.pid) { // 锁已易主（持锁期间长阻塞超陈锁阈值被接管）
-            clearInterval(beatTimer);
-            beatTimer = null;
-            return;
-          }
-          writeLockAtomic(file, JSON.stringify({ ...info, beat: Date.now() }));
-        } catch { /* 下一个 tick 重试 */ }
-      }, FINISH_LOCK_BEAT_MS);
-      beatTimer.unref();
-      // waitMs：排队等锁耗时（integration_verify 事件的 lock_wait_ms）
-      return { waitMs: waitStartMs === null ? 0 : Date.now() - waitStartMs };
+      const elapsedS = Math.floor((now - waitStartMs) / 1000);
+      if (elapsedS >= capSeconds) die(texts.timeout(who, elapsedS, owner));
+      if (now - lastProgressMs >= FINISH_LOCK_PROGRESS_MS) {
+        lastProgressMs = now;
+        console.log(`  [${texts.tag}] still waiting (${who}) — elapsed ${elapsedS}s / cap ${capSeconds}s`);
+      }
+      yield FINISH_LOCK_POLL_MS;
     }
-  };
+  }
   return {
     file,
-    acquire,
-    release,
-    owned: () => {
-      try {
-        return readLockJson(file)?.pid === process.pid;
-      } catch {
-        return false;
+    /** 异步等锁：等待期间让出事件循环（调用方都在 async 流程里；持着别的锁等它时尤其重要）。 */
+    acquireAsync: async (owner) => {
+      const steps = acquireSteps(owner);
+      for (;;) {
+        const { value, done } = steps.next();
+        if (done) return value;
+        await new Promise((resolve) => setTimeout(resolve, value));
       }
     },
+    release: () => mutex.release(),
+    owned: () => mutex.owned(),
+    beat: () => mutex.beat(),
   };
 }
 
@@ -348,7 +310,8 @@ const batchLock = createWorktreeLock(path.join(WORKTREES_DIR, '.batch.lock'), {
     `  等它完成后再跑。单张卡不受影响：node .dockmaster/scripts/feature-branch.mjs finish <task-id>`,
 });
 
-const acquireFinishLock = (taskId) => finishLock.acquire(taskId);
+// 整合锁一律异步等：调用方都在 async 流程里，等锁期间让出事件循环（持着批验现场锁等它时尤其重要）
+const acquireFinishLock = (taskId) => finishLock.acquireAsync(taskId);
 const releaseFinishLock = () => finishLock.release();
 
 // 进程退出兜底：die（process.exit）不跑 finally——两把锁由这里清，批验用的临时集成分支也由这里撤
@@ -399,11 +362,6 @@ function finishTestTimeoutMs() {
 // Atomics.wait 的零填充缓冲区配 true 期望值恒 "not-equal"，从未真正睡过——finish 锁
 // 有界等待实为热转轮询烧 CPU，门禁重试 250ms 退避同样空转）。
 
-function lockLooksLive(info) {
-  if (!info || !Number.isInteger(info.pid)) return false; // 损坏锁 = 陈锁，可接管
-  return Number.isFinite(info.beat) && Date.now() - info.beat < FINISH_LOCK_STALE_MS;
-}
-
 // Per-project workflow config: .dockmaster/workflow.json (commit it into the repo).
 //   baseBranch — integration branch feature branches merge back into (default: develop;
 //                auto-created from the production branch, main/master, when missing)
@@ -422,6 +380,11 @@ function lockLooksLive(info) {
 // 错误在这条路径上静默通过）。现已删除，统一走 workflow-config.mjs（唯一事实来源）。
 function loadWorkflowConfig() {
   return loadSharedWorkflowConfig(REPO_ROOT);
+}
+
+/** 撞窗豁免键的名字：与 policy 同源，随 workflow.json 的 envPrefix 派生（缺省 AGENTS）。 */
+function collisionHatchEnv() {
+  return `${loadWorkflowConfig().envPrefix || 'AGENTS'}_ALLOW_COLLISION_WINDOW`;
 }
 
 function hasLocalBranch(name) {
@@ -882,12 +845,13 @@ function readCollisionMarker(markerPath) {
   return data;
 }
 
-// 持锁期间每次让出事件循环 / 同步长阻塞之后、继续动基准分支之前复查：锁仍是自己的，否则 die。
-// 醒来时锁已易主 = 另一个 finish 正在自己的 rebase/merge，本进程再往下走就是双 finish 同撞 git。
+// 持锁期间的关键动作（rebase / 验证 / 逐张回放）之前复查：锁仍是自己的，否则 die。
+// 心跳在工作线程续租，被接管只剩持有者真死 / 真卡死——此刻锁已易主 = 接管者正在自己的
+// rebase/merge，本进程再往下走就是双 finish 同撞 git。
 /** rerun：接管者完成后该怎么重跑（feature-branch.mjs 之后的子命令与参数）。 */
 function dieUnlessFinishLockOwned(stage, rerun) {
-  const info = readLockJson(FINISH_LOCK);
-  if (info?.pid === process.pid) return;
+  if (finishLock.owned()) return; // 盘上锁文件仍是自己的（原语同时带丢锁状态）
+  const info = readMutex(FINISH_LOCK);
   const owner = info ? `现属 pid ${info.pid ?? '?'}${info.task ? `（task "${info.task}"）` : ''}` : '锁文件已不存在';
   die(`finish 锁已易主（${stage}期间，${owner}），本进程（pid ${process.pid}）不再继续，以免与接管者同时 rebase/merge。` + CRLF_N +
     `  等接管者完成后重跑：node .dockmaster/scripts/feature-branch.mjs ${rerun}`);
@@ -895,9 +859,8 @@ function dieUnlessFinishLockOwned(stage, rerun) {
 
 // 等编排器静默（活跃任务锁清空）：每 30s 复扫，每轮打印一句提示让人知道 finish 没挂死；
 // 上限 10min——超时 die（编排器长跑不退，硬重跑大概率再撞，不假装成功）。
-// 必须异步等待：本进程此时持着 .finish.lock，靠 setInterval 心跳续 beat，只有让出事件循环
-// 心跳才走得动。同步睡眠（sleepSyncMs）会冻结事件循环，beat 停更超 60s 即被判陈锁——排队的
-// 下一个 finish 删锁接管、开始自己的 rebase/merge（DM-04）。醒来后由调用方复查锁归属。
+// 等待是异步的：不冻结主线程，等锁与后台收尾照常进行（锁的心跳在工作线程里续租，不依赖让出
+// 事件循环）。醒来后由调用方复查锁归属（dieUnlessFinishLockOwned）。
 async function waitForOrchestratorQuiet(taskId, excludeTaskIds = null) {
   const waitStartMs = Date.now();
   for (;;) {
@@ -912,7 +875,7 @@ async function waitForOrchestratorQuiet(taskId, excludeTaskIds = null) {
       die(`等待编排器静默超时（已等 ${elapsedS}s / 上限 ${COLLISION_WAIT_MAX_MIN}min），仍有活跃任务锁：` + CRLF_N +
         live.map((s) => `  - ${describeCollisionSource(s)}`).join(CRLF_N) + CRLF_N +
         `  编排器长时间不退，${skipWay ? '三条' : '两条'}出路：${CRLF_N}  ① 等它收工后重跑 finish；` + skipWay + CRLF_N +
-        `  ${skipWay ? '③' : '②'} 确需强行可设 AGENTS_ALLOW_COLLISION_WINDOW=1（自担 host-guard 对账红风险）。`);
+        `  ${skipWay ? '③' : '②'} 确需强行可设 ${collisionHatchEnv()}=1（自担 host-guard 对账红风险）。`);
     }
     console.log(`检测到活跃编排器任务锁 ${live.map((s) => s.taskId).join(', ')}，等待静默…（已等 ${elapsedS}s / 上限 ${COLLISION_WAIT_MAX_MIN}min）`);
     await new Promise((resolve) => setTimeout(resolve, collisionPollMs()));
@@ -930,9 +893,9 @@ let integrationQuietExcludeIds = [];
 // 此前预检命中即 die（2026-11-22）：并发 drain 的兄弟任务还在跑时，落后于基准的卡
 // 永远整合不了，交互 agent 的 finish 也立刻被拒。改为有界等待——等活跃任务锁清空再
 // 开测（上限同 marker 重试的 10 分钟），超时才 die 并给出路。等待在锁外进行，不占
-// .finish.lock。豁免键 AGENTS_ALLOW_COLLISION_WINDOW=1 跳过等待（自担对账红风险）。
+// .finish.lock。豁免键 <envPrefix>_ALLOW_COLLISION_WINDOW=1（缺省 AGENTS_ALLOW_COLLISION_WINDOW）跳过等待（自担对账红风险）。
 async function ensureOrchestratorQuiet(taskId) {
-  if (process.env.AGENTS_ALLOW_COLLISION_WINDOW === '1') return;
+  if (process.env[collisionHatchEnv()] === '1') return;
   const excludeTaskIds = [taskId, ...integrationQuietExcludeIds];
   const colliding = scanLiveTaskLocks(REPO_ROOT, { excludeTaskIds });
   if (!colliding.length) return;
@@ -982,11 +945,11 @@ async function runVerification(taskId, wtPath, { capture = false } = {}) {
       const again = readCollisionMarker(markerPath);
       if (again) {
         die(`重跑验证仍失败（"${failedCmd}"）且撞窗签名再现——不再自动重试。第二次归因摘要：${again.summary}；sources: ${JSON.stringify(again.sources)}` + CRLF_N +
-          `  编排器仍在并发跑：等它静默后重试，或确需强行可设 AGENTS_ALLOW_COLLISION_WINDOW=1。`);
+          `  编排器仍在并发跑：等它静默后重试，或确需强行可设 ${collisionHatchEnv()}=1。`);
       }
       return failed;
     }
-    if (process.env.AGENTS_ALLOW_COLLISION_WINDOW === '1') return failed; // 豁免键：跳过 marker 等待重试
+    if (process.env[collisionHatchEnv()] === '1') return failed; // 豁免键：跳过 marker 等待重试
     const marker = readCollisionMarker(markerPath);
     if (!marker) return failed; // 无签名 / 陈旧签名（已顺手 unlink）→ 真失败
     // 新鲜签名：读后立即删除（防同 marker 二次触发），等编排器静默后自动重跑一次
@@ -1136,7 +1099,7 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
   for (let attempt = 1; ; attempt++) {
     // 连续复查失效：回落锁内全量——持锁期间基准不会被其它 finish 推进，必然收敛
     const inLock = attempt > INTEGRATE_CAS_ATTEMPTS;
-    if (inLock) lockWaitMs += acquireFinishLock(taskId).waitMs;
+    if (inLock) lockWaitMs += (await acquireFinishLock(taskId)).waitMs;
     try {
       const baseTip = git(['rev-parse', base]);
       const behind = Number(git(['rev-list', '--count', `${branch}..${base}`])) || 0;
@@ -1221,8 +1184,8 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
           }
           console.log(`rerere 已按既往解法自动解决 ${conflicted} 个冲突文件，rebase 续跑完成。`);
         }
-        // 锁内模式：同步 rebase 期间心跳同样停更（通常秒级，但卡顿超陈锁阈值就会被接管）——
-        // 继续跑门禁/合并前先复查锁归属
+        // 锁内模式：心跳在工作线程续租（rebase 期间照常），此处复查属真实接管的围栏（持有者真死了）——
+        // 继续跑门禁/合并前先确认锁还是自己的
         if (inLock) dieUnlessFinishLockOwned('git rebase', `finish ${taskId}`);
         // rebase 会丢弃已在上游的提交：复查零提交
         if (commitsAhead() === 0) die(zeroCommitMessage(taskId, branch, base, wtPath));
@@ -1231,6 +1194,9 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
       }
 
       // 2) verification (testCmd from .dockmaster/workflow.json) inside the worktree — all green before delivery
+      // 树校验①：验证前记下 worktree 的树。门禁验证的就是这棵——验证期间被推进（testCmd 自己提交、
+      // 并发 agent 误入）则验证结论不覆盖即将合入的树，宁可不合入（与批路径「回放前复查现场」同口径）。
+      const verifiedTree = gitInDir(wtPath, ['rev-parse', 'HEAD^{tree}']).trim();
       let verification = { ok: true, attempts: 0, verifyMs: 0, quietWaitMs: 0 };
       if (!skip) {
         if (!loadWorkflowConfig().testCmd) {
@@ -1240,12 +1206,16 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
           verification = await runVerification(taskId, wtPath, { capture });
           if (!verification.ok) return { ...ctx, status: 'verification_failed', behind, ...verification };
           if (inLock) dieUnlessFinishLockOwned('验证', `finish ${taskId}`);
+          const postVerifyTree = gitInDir(wtPath, ['rev-parse', 'HEAD^{tree}']).trim();
+          if (postVerifyTree !== verifiedTree) {
+            die(`验证期间 worktree 被推进（树 ${verifiedTree.slice(0, 7)} → ${postVerifyTree.slice(0, 7)}）——门禁验证的不是即将合入的树。未合入；确认没有别的进程在驱动这个 worktree（查 testCmd 是否有提交行为）后重跑。`);
+          }
         }
       }
       const verifiedHead = gitInDir(wtPath, ['rev-parse', 'HEAD']).trim();
 
       // 3) landing — 持锁只做「复查 → merge → 清理」（秒级）
-      if (!inLock) lockWaitMs += acquireFinishLock(taskId).waitMs;
+      if (!inLock) lockWaitMs += (await acquireFinishLock(taskId)).waitMs;
       // 复查①：基准 tip 未变。变了 = ②验证的不是即将落钩的那棵树，结论作废，放锁重来
       if (git(['rev-parse', base]) !== baseTip) {
         if (attempt > INTEGRATE_CAS_ATTEMPTS + 2) {
@@ -1258,6 +1228,12 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
       const nowHead = gitInDir(wtPath, ['rev-parse', 'HEAD']).trim();
       if (nowHead !== verifiedHead) {
         die(`branch ${branch} was advanced during verification (${verifiedHead.slice(0, 7)} -> ${nowHead.slice(0, 7)}) — the verified tree is not the one about to merge. Nothing was merged; make sure nobody else is driving this worktree, then re-run.`);
+      }
+      // 树校验②：等锁窗口里分支也可能被推进到另一棵树（新提交 + revert 的树恰好绕过 tip 对比）。
+      // 落下的必须是验证过的那棵树——比 commit 更硬的口径。
+      const nowTree = gitInDir(wtPath, ['rev-parse', 'HEAD^{tree}']).trim();
+      if (nowTree !== verifiedTree) {
+        die(`验证期间 worktree 被推进（树 ${verifiedTree.slice(0, 7)} → ${nowTree.slice(0, 7)}）——门禁验证的不是即将合入的树。未合入；确认没有别的进程在驱动这个 worktree 后重跑。`);
       }
       dieIfMidMerge(`finish ${taskId}`);
       if (currentBranch() !== base) {
@@ -1289,6 +1265,18 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
           `  ${[String(e.message).trim(), String(e.stderr ?? '').trim()].filter(Boolean).join(CRLF_N + '  ')}`);
       }
       const mergeCommit = git(['rev-parse', base]);
+      // 树校验③（终局兜底，与批路径回放同口径）：合并提交落下的树必须就是验证过的那棵。
+      // 不一致说明落钩窗口里有树级别的意外（合并产物不是分支 tip 的树）——还原到合并前的基准
+      // tip 再 die，绝不留半截，输出里写明未合入。
+      const mergedTree = git(['rev-parse', 'HEAD^{tree}']);
+      if (mergedTree !== verifiedTree) {
+        try {
+          git(['reset', '--hard', baseTip]);
+        } catch (e) {
+          die(`merge of ${branch} 落到 ${base} 的树（${mergedTree.slice(0, 7)}）与验证过的树（${verifiedTree.slice(0, 7)}）不一致，且自动还原失败（${String(e.message).trim()}）——主检出可能停在异常状态，请人工核对：git reset --hard ${baseTip.slice(0, 7)}。`);
+        }
+        die(`merge of ${branch} 落到 ${base} 的树（${mergedTree.slice(0, 7)}）与验证过的树（${verifiedTree.slice(0, 7)}）不一致——已还原，${base} 回到合并前的 ${baseTip.slice(0, 7)}，未合入。核对合并产物（git show --stat ${mergeCommit.slice(0, 7)}）后重跑。`);
+      }
       console.log(`Merged ${branch} into ${base} (--no-ff).`);
 
       // 3b) hotfix 车道：修复已落主干，但生产分支还没有——落一张回合并欠条（TBD 主干先行
@@ -1393,7 +1381,7 @@ async function cmdBackport(taskId, args) {
   // .finish.lock 串行化（2026-12-11 TOCTOU 收口）：否则并发 finish 通过分支检查后、
   // merge 执行前的窄窗口里，本命令把 HEAD 切到生产分支，finish 的 merge 会静默落到
   // 错误分支。锁覆盖整个 backport 生命周期，进程退出时由 exit handler 清理（与 finish 同款）。
-  acquireFinishLock(`backport-${taskId}`);
+  await acquireFinishLock(`backport-${taskId}`);
   dieIfMidMerge('backport');
   const orig = currentBranch();
   if (git(['status', '--porcelain', '--untracked-files=no'])) {
@@ -1628,8 +1616,8 @@ function replayMergeIntoBase(c, base, landedCount) {
  * （与基准/前序候选冲突被隔离）、{ status: 'gone' }（分支已不在）。每个候选必有结果。
  * 锁纪律（两把锁，见 createWorktreeLock 头注）：
  *   · 批验现场锁罩「建现场 → 验证 → 回放」全程——现场是固定路径，验证又在整合锁之外进行；
- *     拿着它期间凡是同步的长动作（撤 / 建现场、建链、等整合锁）都会让它的心跳停更，过了陈锁
- *     阈值就会被别的批接管——每段长动作之后都要复查归属，不归自己就不碰现场；
+ *     心跳在工作线程续租（同步长动作不再让它停更），被接管只剩持有者真死一种可能——但每段
+ *     长动作之后仍复查归属（围栏），不归自己就不碰现场；
  *   · 整合锁只罩「复查 → 回放合并」（秒级）：逐张回退在放锁之后才跑（逐张整合自己要拿这把
  *     锁，持着批锁去调它会和自己的锁对撞），worktree 清理也挪到放锁之后（删目录可能很慢）。
  */
@@ -1665,7 +1653,7 @@ async function integrateBatch(candidates, { base, gateHeads = new Map(), batchId
   // 重新组批计入次数上限——每次被接管都要求一段超过陈锁阈值的停顿，但次数仍须有界
   let scratchLosses = 0;
   const requeueAfterLoss = async (list) => {
-    batchLock.acquire(batchId);
+    await batchLock.acquireAsync(batchId);
     if (scratchLosses < INTEGRATE_CAS_ATTEMPTS - 1) {
       scratchLosses += 1;
       return true;
@@ -1675,7 +1663,7 @@ async function integrateBatch(candidates, { base, gateHeads = new Map(), batchId
   };
   // 现场是固定路径、建链与验证又都在整合锁之外：先拿现场锁，同一时间只让一个批量整合动它——
   // 否则后到的会先拆掉前一个正在验证的现场，而回放前的复查只比基准与分支 tip，看不出来
-  batchLock.acquire(batchId);
+  await batchLock.acquireAsync(batchId);
   try {
     for (let attempt = 1; ; attempt++) {
       const baseTip = git(['rev-parse', base]);
@@ -1731,7 +1719,7 @@ async function integrateBatch(candidates, { base, gateHeads = new Map(), batchId
           chainTree: gitInDir(QUEUE_WORKTREE, ['rev-parse', 'HEAD^{tree}']).trim(),
         });
       }
-      // 撤 / 建现场与建链是同步的（现场锁心跳停更）：建完先确认现场锁还在自己手里，
+      // 撤 / 建现场与建链是同步的长动作：建完确认现场锁还在自己手里（持有者真死才会易主），
       // 丢了就不在这个（已归别人的）现场里跑验证
       if (!batchLock.owned()) {
         console.log('  建批验现场期间批验现场锁被接管——本批作废，重新排队。');
@@ -1746,9 +1734,9 @@ async function integrateBatch(candidates, { base, gateHeads = new Map(), batchId
         await oneByOne(chain, `  ✗ 合并后门禁失败（${verification.failedCmd}）——退回逐张整合定位元凶`);
         return results;
       }
-      const lock = acquireFinishLock(batchId);
-      // 等整合锁是同步等待（事件循环冻结、现场锁心跳停更）：等得超过陈锁阈值，现场锁会被别的批
-      // 接管、现场归它用——本批的验证结果作废，且在重新拿到现场锁之前不得再动现场
+      const lock = await acquireFinishLock(batchId);
+      // 等整合锁期间让出事件循环（异步等锁）：现场锁心跳照常；此处复查属真实接管的围栏
+      // （持有者死了才会易主）——现场归它用，本批的验证结果作废，且在重新拿到现场锁之前不得再动现场
       const lostScratch = !batchLock.owned();
       let landed = false;
       try {

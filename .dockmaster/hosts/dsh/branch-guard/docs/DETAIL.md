@@ -49,7 +49,8 @@ DSH 没有 hook 脚本协议，等价扩展点是工具注册表的守卫：
    对齐后的既定边界：切分支/改文件由命令完成时，两边都只能审计或事后发现。
 2. **逃生口 `AGENTS_ALLOW_BASE_EDIT=1` 属于宿主进程**。模型 shell 里设置该变量不会影响插件，
    因为插件在自己进程的子环境里跑脚本。需要临时绕过时：重启 DSH 前设置该变量，
-   或在 Plugins 页禁用本插件。
+   或在 Plugins 页禁用本插件。变量名由 `workflow.json` 的 `envPrefix` 派生（缺省 `AGENTS`）；
+   编排器派发的自治会话里该逃生口不生效。
 3. **审计日志**写 `.dockmaster/state/audit/policy.jsonl`（由 hook/审计脚本自己写）：写类工具一次
    一条（blocked/allowed），命令仅在命中红线时记 `would-block`；DSH 侧的告警只进 DSH 日志，
    不额外落盘。

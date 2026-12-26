@@ -90,7 +90,8 @@ Dockmaster（船长兼坞长）  接单派船 · 掌舵指挥 · 检验把关 ·
 | `intent "<一句话>"` | 唯一人工写入口：问答直答 / 小改产卡进队列（gate=L3）/ feature 自动转 spec；产出 5-8 行摘要 |
 | `submit <id\|卡文件>` | 草稿审批或专家导入进队列（草稿 id 自动解析） |
 | `run <task-id>` | 单卡闭环：worker → 门禁 → 审查 → 合并闸门 |
-| `drain [--max N] [--workers N]` | 循环清空 pending 队列（并发按改动面分区互斥、按优先级挑卡；自动合并卡由合并列车批量整合） |
+| `drain [--max N] [--workers N]` | 循环清空 pending 队列（并发按改动面分区互斥、按优先级挑卡；自动合并卡由合并列车批量整合；急停闸/每日预算闸超限即不再派发） |
+| `stop <task-id> / --all / --clear` | 急停（T-5）：单卡/全局闸 `state/.stop-*`——全局闸存在 ⇒ 引擎不派发任何 worker；被停卡收敛落位 blocked/（stopped 事件，不自动续跑） |
 | `approve / reject / retry` | 人工闸门三选一（批准合并 / 驳回 / 带补充指令打回） |
 
 **自主模式——少人值守**
@@ -104,7 +105,7 @@ Dockmaster（船长兼坞长）  接单派船 · 掌舵指挥 · 检验把关 ·
 | `research snapshot <brief-id> [--mirror] [--max N]` | 引用快照补跑（上游管线，orch-autonomy.md）：对既有 brief 重跑快照（覆盖 `sources/` 同名文件，幂等）——瞬时失败自动重试 + 分类标注（ok/骨架/区域封锁/PDF，只标注不改判分）；`--mirror` 走 r.jina.ai 镜像读取（把引用 URL 发给第三方服务，默认关、显式开启）；零 LLM token 的纯 HTTP 人工核查/补网工具 |
 | `drafts gc [--apply]` | 提案清退（orch-supply.md）：与 merged 卡改动面重叠的提案迁 superseded/、超龄迁 archived/（dry-run 缺省，--apply 才动文件，永不删除）；超龄（maxAgeDays 缺省 14 天）未提交的机器提案 nightly 也自动清退 |
 | `nightly [--no-tests] [--plan] [--auto N]` | 一次完整巡检编排（测试源默认运行，`--no-tests` 关闭）；含 drafts gc 自动清退（老化自动档，orch-supply.md）；`schedule` 注册成每日定时 |
-| `watch` | 连续自治循环：drain → 队列空时 scan+propose → 休眠 |
+| `watch` | 连续自治循环：drain → 队列空时 scan+propose → 休眠（max-cycles 缺省 96 有界；`inf` 需配置 budget.daily* 每日上限；预算闸超限自动退出） |
 | `sail --minutes N` | 自由航行：时间盒完全自治（勘察→规划+上游管线/自动提交→执行循环），到点收帆交航海报告 |
 | `drill` | 弃船演习：临时港 mock 全链跑一张合成托运单，验证港口闭环自身健康（不烧真钱、不碰真队列） |
 | workflow.json `autopilot` | 白名单提案自动提交（**缺省关**；deps/核心路径/人工草稿永不自动） |

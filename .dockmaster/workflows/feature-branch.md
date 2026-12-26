@@ -21,7 +21,7 @@ node .dockmaster/scripts/feature-branch.mjs start <task-id>
   `git checkout -b` 后直接编辑——那会把共享 HEAD 切走，并行会话/IDE 都会落到错误分支；
   policy 会拦「主检出在特性分支时改仓库文件」。开工自检：`git branch --show-current` +
   `git worktree list`，只有主 worktree 且要改代码就先 `start`。
-- **start 即认领（claim-before-execute）**：项目启用了 orchestrator 队列（`.dockmaster/state/queue/` 存在）且队列里有同 id 任务卡在 `pending/` 时，start 自动认领它——抢任务锁并把卡迁到 `running/`、写 `manual_claimed` 事件。卡一离开 `pending/`，orchestrator drain 与其他 agent 都不会再调度它（双 agent 撞同一张卡从机制上收口，2026-10-30 卡 22 实证）。认领后的持久记录就是「卡在 `running/`」；任务锁只守「两个 start 并发认领」的窄窗口（start 进程退出即自动释放）。同一张卡已被认领（锁被存活进程持有，典型是 orchestrator 闭环正在跑它）时 start 明确拒绝并报锁持有者 pid——不提供强夺活锁的开关，确认持有者卡死先终止该进程再重跑（陈锁自动接管）。worktree 建失败时认领自动回滚（卡回 `pending/`、锁释放）。项目没跑 orchestrator（无队列目录）或队列里没有同 id 卡时，start 行为与从前完全一致。
+- **start 即认领（claim-before-execute）**：项目启用了 orchestrator 队列（`.dockmaster/state/queue/` 存在）且队列里有同 id 任务卡在 `pending/` 时，start 自动认领它——抢任务锁并把卡迁到 `running/`、写 `manual_claimed` 事件。卡一离开 `pending/`，orchestrator drain 与其他 agent 都不会再调度它（双 agent 撞同一张卡从机制上收口，2026-10-30 卡 22 实证）。认领后的持久记录就是「卡在 `running/`」；任务锁只守「两个 start 并发认领」的窄窗口（start 进程退出即自动释放）。同一张卡已被认领（锁被存活进程持有，典型是 orchestrator 闭环正在跑它）时 start 明确拒绝并报锁持有者 pid——不提供强夺活锁的开关，确认持有者卡死先终止该进程再重跑；持锁进程心跳静默 60s 陈锁同样自动接管，无需手动清理。worktree 建失败时认领自动回滚（卡回 `pending/`、锁释放）。项目没跑 orchestrator（无队列目录）或队列里没有同 id 卡时，start 行为与从前完全一致。
 
 ### 2. 在 worktree 内修改
 
@@ -54,8 +54,9 @@ node .dockmaster/project/gate/test-gate.mjs    # 引擎自测 + host 自检（�
 node .dockmaster/scripts/feature-branch.mjs finish <task-id>
 ```
 
-**禁止手工 `git merge`**：policy 会拦截（绕过 rebase/testCmd/`.finish.lock`/清理）；确需例外用
-`AGENTS_ALLOW_MANUAL_MERGE=1` 前缀单条执行并说明理由。
+**禁止手工 `git merge`**：policy 会拦截（绕过 rebase/testCmd/`.finish.lock`/清理）；确需例外由人在环里用
+`<envPrefix>_ALLOW_MANUAL_MERGE=1` 前缀单条执行并说明理由（名字随 workflow.json 的 `envPrefix`，缺省即
+`AGENTS_ALLOW_MANUAL_MERGE`；编排器派发的自治会话里逃生口一律无效）。
 
 **headless worker 会话不跑 start / finish**：编排器拉起的自治会话里，policy 直接拒绝
 `feature-branch.mjs` 的 `start` / `finish` / `queue` / `train` / `backport` 与 `orchestrator.mjs` 的任何
@@ -65,11 +66,11 @@ node .dockmaster/scripts/feature-branch.mjs finish <task-id>
 （有人在环）不受影响。自治会话里的 git 子命令是白名单、包装头 / 危险赋值前缀 / 写到检出外的重定向
 一律拒，解释器执行的脚本必须先提交——完整口径见 [orch-loop.md](orch-loop.md)『权限红线』。
 
-finish 自动完成（**三段式**，2026-12-12）：① rebase 到最新基准分支 → ② 在 worktree 内跑配置的验证命令 `testCmd`（`.dockmaster/workflow.json`）——这两步**不持整合锁** → ③ 持锁只做落钩：先复查基准分支 tip 与本分支 tip 在验证期间都没被推进（合入的必须是验证过的那棵树；被推进过就放锁重新同步验证，连续 3 次失效则回落持锁全量），再 `git merge --no-ff` 合入基准分支（保留完整合并信息）→ 删除 feature 分支和 worktree。**认领的卡随之归位**：finish 成功后若队列里该任务的卡在 `running/`，自动落 `merged/`（写 `manual_merged` 事件）——工作已合并进主干，与编排器闭环的同一终态；卡在其他状态（如 `awaiting-human/`）则不动，归编排器状态机处理。orchestrator 自己的 approve 路径（带 `ORCHESTRATOR_GATE_HEAD` 标记）不受影响，卡仍由闭环状态机落位。分支相对基准分支**零提交**时 finish 显式失败（非零退出、worktree 与分支原样保留供核对补提交）——多为 worker 漏提交，回 worktree 补提交后重跑即可。唯一的例外是分支已被别的整合合入、只是分支与 worktree 没清干净（基准分支上有一笔合并提交的第二父提交正是它的 tip）：这时没有可合入的东西，补完清理即成功收尾。
+finish 自动完成（**三段式**，2026-12-12）：① rebase 到最新基准分支 → ② 在 worktree 内跑配置的验证命令 `testCmd`（`.dockmaster/workflow.json`）——这两步**不持整合锁** → ③ 持锁只做落钩：先复查基准分支 tip 与本分支在验证期间都没被推进——**树校验三道闸**：验证前记下 worktree 的树、验证后必须仍是同一棵（门禁自己提交/并发误入即拒绝合并）、持锁落钩前再核一次（等锁窗口被推进即拒绝）、`git merge --no-ff` 落下的树必须就是验证过的那棵（不一致立即 `git reset --hard` 还原到合并前基准 tip 并报「未合入」，绝不留半截）；被推进过就放锁重新同步验证，连续 3 次失效则回落持锁全量；确认无误后合入基准分支（保留完整合并信息）→ 删除 feature 分支和 worktree。**认领的卡随之归位**：finish 成功后若队列里该任务的卡在 `running/`，自动落 `merged/`（写 `manual_merged` 事件）——工作已合并进主干，与编排器闭环的同一终态；卡在其他状态（如 `awaiting-human/`）则不动，归编排器状态机处理。orchestrator 自己的 approve 路径（带 `ORCHESTRATOR_GATE_HEAD` 标记）不受影响，卡仍由闭环状态机落位。分支相对基准分支**零提交**时 finish 显式失败（非零退出、worktree 与分支原样保留供核对补提交）——多为 worker 漏提交，回 worktree 补提交后重跑即可。唯一的例外是分支已被别的整合合入、只是分支与 worktree 没清干净（基准分支上有一笔合并提交的第二父提交正是它的 tip）：这时没有可合入的东西，补完清理即成功收尾。
 
 - **配置来源是主检出**：finish 读取主仓库检出（而非 worktree）的 `.dockmaster/workflow.json` 来解析 `baseBranch` / `testCmd`——在 worktree 内改这两个键不会影响本次 finish；需要换基准分支或验证命令时，先改主检出并提交。
 
-- **并发安全**：合并在主仓库检出上进行。`.dockmaster/worktrees/.finish.lock` 只罩第 ③ 步「复查 → merge → 清理」（秒级）——rebase 与验证在锁外进行，多个 finish 的验证互不排队；落钩时后到者**有界等待**持锁者（轮询 2.5s，默认上限 1500s，`FINISH_LOCK_WAIT_SECONDS` 可调、设 0 恢复立即失败），等待期间持锁者退出则自动接管；超时才提示重跑并**引导改用合并队列**。陈锁（属主进程已死）同样自动接管，无需手动清理。
+- **并发安全**：合并在主仓库检出上进行。`.dockmaster/worktrees/.finish.lock` 只罩第 ③ 步「复查 → merge → 清理」（秒级）——rebase 与验证在锁外进行，多个 finish 的验证互不排队；落钩时后到者**有界等待**持锁者（轮询 2.5s，默认上限 1500s，`FINISH_LOCK_WAIT_SECONDS` 可调、设 0 恢复立即失败），等待期间让出事件循环；超时才提示重跑并**引导改用合并队列**。锁的心跳（15s 一拍）在**工作线程**里续租——finish 全程到处是同步调用，心跳不受主线程阻塞影响；持锁进程死亡或卡死（心跳静默 60s）陈锁即自动接管，无需手动清理。任务锁（`.dockmaster/state/.run-<id>.lock`）与调度器锁同一口径（判陈只看心跳，pid 仅作诊断记录——pid 复用不会再把陈锁变成永久占用的假活锁）。
 
 - **编排器撞窗防护**（2026-11-22 三连红事故修复）：编排器在 5–9 分钟套件窗口内做卡片流转/worktree 清理，会撞宿主仓 host-guard 哨兵（fail-closed 必红）。两道防线：①**预检等静默**——验证开跑前扫描活跃编排器任务锁（`.dockmaster/state/.run-<task-id>.lock`，按心跳判活），命中则等编排器静默再开跑（每 30s 复扫，上限 10min；等待在锁外进行，不占 `.finish.lock`），超时才退出并给三个出路（等静默后重跑 / 纯文档改动 `--skip-test` / 强行 `AGENTS_ALLOW_COLLISION_WINDOW=1`）；②**marker 等待重试**——host-guard 归因命中时会在 worktree 落 marker（`node_modules/.orch-collision.flag`），finish 门禁红时读到新鲜 marker（15min 内）→ 每 30s 复扫任务锁等编排器静默（上限 10min；轮询间隔 `FINISH_COLLISION_POLL_MS` 可调，仅供测试收缩，生产不必设）→ 自动重跑门禁一次；重跑仍红且 marker 再现则带归因摘要 die、不再重试；无 marker / marker 陈旧则按真失败照常 die。等待静默在锁外进行，不占整合锁；回落到持锁全量路径时，等待结束与 rebase 之后都会复查 finish 锁仍属自己，已被其他 finish 接管则报「锁已易主」退出、不合并（等接管者完成后重跑 finish）。
 
@@ -112,7 +113,7 @@ node .dockmaster/scripts/feature-branch.mjs queue --limit 5   # 一批最多 5 �
 - **做法**：在临时集成分支上按顺序 `--no-ff` 合并全部候选 → 跑**一次** `testCmd`；全绿才按同一顺序回放到基准分支，每张卡走与 `finish` 相同的清理、卡归位与回合并欠条（hotfix 车道）。临时集成分支是光秃的检出，批验前先跑一遍 `setupCmd`（同 `start`，按验证命令同款超时收割）——宿主要装依赖才跑得起门禁；setup 失败或超时则不浪费这一轮门禁，直接退回逐张整合（各卡 worktree 在 `start` 时已装过）。
 - **红了怎么办**：**退回逐张整合**——批验红了就把这一批拆开，逐张走与 `finish` 相同的流程（各自同步、验证、落钩），能过的先合入，红的留在原地定位。不再「去掉队尾再验一批」（每减一张就重跑一次门禁，次数线性倍增）。
 - **合并冲突**：与基准分支或前序候选冲突的卡当场**隔离**——只隔离它，后面的卡照常入批；被隔离的卡留在原地，单独 `finish <id>` 定位。
-- **安全边界**：不碰 orchestrator 的自动合并；主检出必须停在基准分支且干净；有活跃编排器任务锁时**等其静默**再开跑（同 finish 的撞窗防护，上限 10min），不再直接拒绝；卡在 `running/` 的候选**照常入队但标注警示**（任务锁只在认领窗口持有、开发期不持锁，锁检查查不到在岗 agent——跑 queue 前人工确认在岗 agent 确已停工）；**回放前复查基准 tip、各候选分支 tip 与批验现场本身**都与验证时一致，被改动过则重新组批验证（至多 3 次，连续失效退回逐张——逐张在放锁之后才跑，各卡自己走三段式）；回放时逐张比对落到基准分支的树与批验验证过的树，不一致立即停报——绝不合入没验证过的树；候选之间冲突但 `rerere` 有既往解法的，建链与回放都按既往解法续跑；回放失败的先把主检出还原（不留 merge 态）再报错；候选分支在批验期间被别处合并并清理的按 `gone` 跳过（不误判冲突）；被别处合入、只是分支与 worktree 没清干净的，按已合并收尾并补完清理；**等合并列车的卡**（最新裁决 `merge_ready`）不进队列，它们归列车整合；验证在锁外进行，`.finish.lock` 只在回放合并期间持有，worktree 清理在放锁之后做；批验现场（`.dockmaster/worktrees/.merge-queue`）同一时间只给一个批量整合用——另一把锁 `.batch.lock` 罩「建现场 → 验证 → 回放」，撞上的后到者有界等待（上限同 `.finish.lock`）；拿着现场锁期间，建现场、建链、等整合锁之后都会复查它是否还在自己手里（这些同步操作会让锁的心跳停更），被接管就作废重来；批验途中失败退出的，临时集成分支在进程退出时一并撤掉（不留残留检出）。
+- **安全边界**：不碰 orchestrator 的自动合并；主检出必须停在基准分支且干净；有活跃编排器任务锁时**等其静默**再开跑（同 finish 的撞窗防护，上限 10min），不再直接拒绝；卡在 `running/` 的候选**照常入队但标注警示**（任务锁只在认领窗口持有、开发期不持锁，锁检查查不到在岗 agent——跑 queue 前人工确认在岗 agent 确已停工）；**回放前复查基准 tip、各候选分支 tip 与批验现场本身**都与验证时一致，被改动过则重新组批验证（至多 3 次，连续失效退回逐张——逐张在放锁之后才跑，各卡自己走三段式）；回放时逐张比对落到基准分支的树与批验验证过的树，不一致立即停报——绝不合入没验证过的树；候选之间冲突但 `rerere` 有既往解法的，建链与回放都按既往解法续跑；回放失败的先把主检出还原（不留 merge 态）再报错；候选分支在批验期间被别处合并并清理的按 `gone` 跳过（不误判冲突）；被别处合入、只是分支与 worktree 没清干净的，按已合并收尾并补完清理；**等合并列车的卡**（最新裁决 `merge_ready`）不进队列，它们归列车整合；验证在锁外进行，`.finish.lock` 只在回放合并期间持有，worktree 清理在放锁之后做；批验现场（`.dockmaster/worktrees/.merge-queue`）同一时间只给一个批量整合用——另一把锁 `.batch.lock` 罩「建现场 → 验证 → 回放」，撞上的后到者有界等待（上限同 `.finish.lock`）；拿着现场锁期间，建现场、建链、等整合锁之后都会复查它是否还在自己手里（心跳在工作线程续租，被接管只剩持有者真死一种可能——复查属围栏兜底），被接管就作废重来；批验途中失败退出的，临时集成分支在进程退出时一并撤掉（不留残留检出）。
 - **代价**：N 次门禁压成 1 次，但队尾卡要等整批验证；单卡关键路径仍用 `finish`。
 
 ## 合并列车（`train`）：编排器的批量整合入口
@@ -158,7 +159,7 @@ node .dockmaster/scripts/feature-branch.mjs backport <task-id>             # 实
 ## 约束与例外
 
 - 主目录（基准分支检出）只做只读浏览和合并落点，不直接改代码文件；合并目标分支（本仓 `develop`）上的非源代码文档可直改，其余受保护分支（含发布侧 `main`）连文档也只接受合入。
-- 确实需要直接改基准分支的罕见情况（如本工作流自身的配置文件），设环境变量 `AGENTS_ALLOW_BASE_EDIT=1` 后 hook 放行——必须能向用户说明理由。
+- 确实需要直接改基准分支的罕见情况（如本工作流自身的配置文件），设环境变量 `<envPrefix>_ALLOW_BASE_EDIT=1`（随 workflow.json 的 `envPrefix`，缺省即 `AGENTS_ALLOW_BASE_EDIT`）后 hook 放行——必须能向用户说明理由。编排器派发的自治会话（worker / reviewer）里逃生口不生效：worker 不得自我授权，做不了的事按契约块自报 stuck。
 - 派发并行任务时，尽量按文件归属划分任务（如一个 agent 只动某几个模块目录），从源头减少 rebase 冲突。
 
 ## 分支卫生规则（2026-10-02 起，hook 强制）
@@ -185,12 +186,14 @@ cp -r <Dockmaster 母仓>/.dockmaster .
 node .dockmaster/scripts/init.mjs new   # 四步闭环：项目面重置为骨架 / 清运行期 / 重建 workflow.json / 注册+投影
 node .dockmaster/scripts/init.mjs doctor # 自检（配置/host 漂移/可移植门禁/引擎锁），按提示补 testCmd/protectedPorts
 node .dockmaster/scripts/run-tests.mjs   # 引擎自测（node:test，零依赖）
-# 非交互（agent 代跑）：new 加 --defaults；要按问答重建 workflow.json 加 --force（自动备份 *.bak）
+# 非交互（agent 代跑）：new 加 --defaults；要按问答重建 workflow.json 加 --force（旧配置备份到 .dockmaster/state/backups/）
 ```
 
-已有 `.dockmaster/` 的宿主改用 `init upgrade --from <Dockmaster 母仓>`：只覆盖 `engine.*`，项目面永不删除。`.claude/` 不需要单独拷贝，由 `host-sync` 从 `.dockmaster/hosts/claude.json` 生成。
+已有 `.dockmaster/` 的宿主改用 `init upgrade --from <Dockmaster 母仓>`：只覆盖 `engine.*`，项目面永不删除。`.claude/` 不需要单独拷贝，由 `host-sync` 从 `.dockmaster/hosts/claude.json` 生成。`upgrade` 是**事务**：备份（`.dockmaster/state/backups/upgrade-<时间戳>/`，不入库）→ 暂存并按引擎源的锁校验 → 应用 → 用新锁校验 → 落锁，任一步失败回滚到升级前。旧锁里有、新锁里没有的陈旧引擎文件默认修剪（`--no-prune` 保留），不在任何锁里的文件不动；拒绝降级，`descriptorVersion` / `layout.version` 不同且没有迁移步骤时拒绝；结束自动跑一次 `doctor`（`--skip-doctor` 跳过）。先 `--dry-run` 看计划。
 
-引擎锁的基线规则：`init` / `new` / `upgrade` **只补缺、不重签**——锁文件缺失时才生成，已存在时只校验；漂移会被点名并留给 `doctor` 判红，重签只属于显式的 `refresh-lock`（人工确认引擎面改动之后）。`upgrade` 的基线取自引擎源自己的锁：引擎源改过未重签则拒绝升级，而不是把拷贝结果盖成新基线。
+配置校验是 fail-closed 的：`workflow.json` 里引擎不认识的**顶层键**会让所有引擎命令与 hook 拒绝加载（报错列出近似键），`version` 比引擎支持的新同样拒绝；嵌套对象里的未知键只告警。写错的键名不会被静默忽略——拿不准就先跑 `init doctor`。
+
+引擎锁的基线规则：`init` / `new` / `upgrade` **只补缺、不重签**——锁文件缺失时才生成，已存在时只校验；漂移会被点名并留给 `doctor` 判红，重签只属于显式的 `refresh-lock`（人工确认引擎面改动之后）。`upgrade` 的基线取自引擎源自己的锁：引擎源改过未重签则拒绝升级，而不是把拷贝结果盖成新基线。漂移报告**点名到文件**：`doctor` 对 missing / changed / extra 各列清单，`extra` 多半是引擎旧版本的遗骸（`upgrade` 按旧锁修剪）或宿主放进引擎目录的自有文件。
 
 只补 hook、连 `AGENTS.md` 都不想要时：`node .dockmaster/scripts/init.mjs --hooks-only`。
 
@@ -289,8 +292,9 @@ node .dockmaster/scripts/host-sync.mjs --install-machine
 node .dockmaster/scripts/init.mjs init [--defaults] [--force] [--dry-run]
 node .dockmaster/scripts/init.mjs migrate [--dry-run]   # 只补缺失键，不覆盖红线
 node .dockmaster/scripts/init.mjs profile [--json]      # 只看探测结果
-node .dockmaster/scripts/init.mjs doctor [--json]       # error 退出 1，可接 CI
-node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run]
+node .dockmaster/scripts/init.mjs doctor [--json]       # error 退出 1，可接 CI；锁漂移与配置错误点名
+node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run] [--no-prune] [--skip-doctor]
+                                                        # 事务化（失败回滚）+ 修剪陈旧引擎文件 + 版本门 + 结束自检
 node .dockmaster/scripts/portability-lint.mjs                 # 引擎项目字面量棘轮
 ```
 

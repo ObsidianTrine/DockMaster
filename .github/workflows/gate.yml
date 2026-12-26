@@ -61,13 +61,13 @@ jobs:
         run: node .dockmaster/scripts/orchestrator.mjs drill --backend mock
 
   coverage:
-    name: coverage (informational)
+    name: coverage (ratchet, blocking)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Tests with coverage
-        run: node .dockmaster/scripts/run-tests.mjs --coverage
+      - name: Tests with cross-process coverage ratchet
+        run: node .dockmaster/scripts/run-tests.mjs --coverage --check

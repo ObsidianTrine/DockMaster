@@ -6,7 +6,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "version": { "type": "number" },
+    "version": { "const": 1, "description": "配置版本（init 生成时写当前引擎支持的版本；引擎拒绝加载比它新的配置——那来自更新的引擎）" },
     "projectName": { "type": "string", "description": "展示名（通知/调度任务名）" },
     "baseBranch": { "type": "string", "description": "feature 分支的合并目标" },
     "baseBranches": { "type": "array", "items": { "type": "string" }, "description": "guard 保护的基准分支显式清单" },
@@ -97,10 +97,19 @@
     },
     "provisionFailLimit": { "type": "integer", "minimum": 1, "description": "一次性凭据连续签发失败熔断阈值（缺省 2）" },
 
-    "worker": { "$ref": "#/$defs/engine" },
+    "worker": { "$ref": "#/$defs/worker" },
     "review": { "$ref": "#/$defs/engine" },
     "tiers": { "type": "object", "additionalProperties": { "type": "object" }, "description": "任务等级 → tokenEnv/workerModel；键名即卡面 tier 值" },
     "budgetProfiles": { "type": "object", "additionalProperties": { "type": "object" }, "description": "按引擎的预算校准表（只认 max_* 正整数键）" },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dailyTokensBillable": { "type": "number", "exclusiveMinimum": 0, "description": "全局日预算软闸：全部任务当日可计费 token 上限（超限只停新派发、在途继续；缺省不设上限）" },
+        "dailyCostUsd": { "type": "number", "exclusiveMinimum": 0, "description": "全局日预算软闸：当日成本 USD 上限（网关实测价优先，事件账×价目估算回落；都不可测 = fail-closed 停新派发；缺省不设上限）" }
+      },
+      "description": "全局日预算闸（T-6）：软闸——超限只停新派发，按日去重通报 + fleet 事件 budget_gate"
+    },
     "scheduling": { "type": "object", "description": "调度并发（maxWorkers 等）" },
     "watchdog": { "type": "object", "description": "看门狗模式/模型（mode: observe|actuate）" },
     "autopilot": { "type": "object", "description": "自动提交闸门（enabled 等）" },
@@ -220,6 +229,20 @@
       "properties": {
         "backend": { "type": "string" },
         "model": { "type": "string" }
+      }
+    },
+    "worker": {
+      "description": "执行引擎选型（backend + model，同 engine）+ 子进程环境放行；逐字段解析见 workflow-config.mjs resolveWorker",
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "backend": { "type": "string" },
+        "model": { "type": "string" },
+        "envPassthrough": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(_\\*)?$" },
+          "description": "worker 子进程额外下传的环境变量（精确名或 PREFIX_*），缺省 []。worker 环境是白名单构造；放行 = 把该凭据交给自治 worker"
+        }
       }
     }
   }

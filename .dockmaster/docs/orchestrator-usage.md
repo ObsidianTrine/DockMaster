@@ -17,7 +17,7 @@ orchestrator **完全复用** feature-branch 工作流，是它的自动化外�
 |---|---|---|
 | worktree 创建/清理、分支命名 | feature-branch.mjs | orchestrator 的 `run` 内部调 `feature-branch start`，`approve` 内部调 `feature-branch finish` |
 | NOTES.md 交接 | feature-branch 约定 | worker 崩溃恢复时读取它续做；finish 时自动清除 |
-| 基准分支直改拦截 | guard-base hook | 对 orchestrator 的 worker 同样生效（编辑被限制在 worktree 内；本仓拦 `develop` / `main` 两个受保护分支直改代码文件，`main` 只接受发布合入，escape hatch `AGENTS_ALLOW_BASE_EDIT=1`） |
+| 基准分支直改拦截 | guard-base hook | 对 orchestrator 的 worker 同样生效（编辑被限制在 worktree 内；本仓拦 `develop` / `main` 两个受保护分支直改代码文件，`main` 只接受发布合入，escape hatch `<envPrefix>_ALLOW_BASE_EDIT=1`，缺省前缀即 `AGENTS_ALLOW_BASE_EDIT`；编排器派发的自治会话里逃生口一律不生效） |
 | 合并方式 | feature-branch finish | 自动合并与人工 approve 走**同一条** `--no-ff` 合并路径；基准未前进时复用门禁结论免验证落钩，否则重跑 testCmd |
 
 因此：**两者不会打架，也不需要二选一**。你自己开发任务时照常 `feature-branch start → 改 → finish`；把任务交给自治闭环时用 orchestrator。唯一要避免的是**同一个 task-id 混用**两种方式（worktree 会撞）。
@@ -87,6 +87,17 @@ node .dockmaster/scripts/orchestrator.mjs scan --dry-run       # 先看会生成
 node .dockmaster/scripts/orchestrator.mjs drift                # 自动合并健康度（回溯失败率>20% 自动降级全人工）
 node .dockmaster/scripts/orchestrator.mjs drift --clear        # 人工确认后恢复自动合并
 ```
+
+### 4.5b 急停与总额闸（无人值守的两道保险）
+
+```bash
+node .dockmaster/scripts/orchestrator.mjs stop <task-id>       # 单卡急停：落闸 state/.stop-<id>，POSIX 同时向在跑 run 进程发 SIGTERM、孤儿 worker 直接杀树
+node .dockmaster/scripts/orchestrator.mjs stop --all           # 全局急停：落闸 state/.stop + 逐卡停驱动——全局闸存在时引擎不派发任何 worker
+node .dockmaster/scripts/orchestrator.mjs stop --clear <task-id>  # 解除单卡闸
+node .dockmaster/scripts/orchestrator.mjs stop --clear         # 解除全局闸
+```
+
+被停止的卡由 run 进程收敛落位 `blocked/`（`stopped` 事件带 by/signal 名，autoresume 不会自动续跑；急停走闸文件轮询，Windows 无信号通路同样可用）。无人值守总额天花板：workflow.json `budget.dailyTokensBillable` / `budget.dailyCostUsd`（缺省不设上限）——超限只停**新派发**、在途继续，按日去重通知 + fleet 事件 `budget_gate`；`watch` 的 `--max-cycles` 缺省 96（`inf` 仅在配置了任一每日上限时允许）；`sail --max-cost-usd` 实测价不可得时回落事件账估算，仍不可测即收帆（fail-closed）。
 
 > spec / nightly / schedule / release-propose 四条路径不在本手册展开，完整用法见 [ai-pipeline-guide.md](ai-pipeline-guide.md)。
 

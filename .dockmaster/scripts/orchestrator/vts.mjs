@@ -22,7 +22,7 @@
 //
 // 状态面布局：state/vts/{inbox/(cmd-*.json 信令 | *.md 托运单卡), inbox/processed|rejected,
 //            held/, session.json 值更簿, journal.jsonl 台级审计, vts.pid 单实例, .vts-stop}
-// 互斥：vts.pid 单实例（陈锁判活接管）；同时持调度器锁（run-lock 'vts'）——与 watch/
+// 互斥：vts.pid 单实例（陈锁按心跳判陈接管）；同时持调度器锁（run-lock 'vts'）——与 watch/
 //        drain/nightly 互斥（同一把锁），drain 子进程 childEnvForHeldLock 继承豁免。
 
 import { spawnSync } from 'node:child_process';
@@ -35,6 +35,7 @@ import { fetchFleetState } from './fleet.mjs';
 import { readDegraded } from './drift.mjs';
 import { queueDigestItem } from './notify-digest.mjs';
 import { acquireSchedulerLock, releaseSchedulerLock, childEnvForHeldLock } from './run-lock.mjs';
+import { createMutex } from '../lib/mutex.mjs';
 
 export const VTS_DEFAULT_INTERVAL_SEC = 30;
 /** 信令白名单 op（pause/resume 为交管内部状态，不映射 CLI 子进程）。 */
@@ -62,37 +63,33 @@ export function ensureVtsDirs(p) {
   for (const d of [p.base, p.inbox, p.processed, p.rejected, p.held]) fs.mkdirSync(d, { recursive: true });
 }
 
-/** 进程存活探测（EPERM 视为存活——宁可不接管不双跑）。 */
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e?.code === 'EPERM';
+// 单实例锁（vts.pid）收敛到 lib/mutex.mjs：'wx' 原子创建；判陈只看心跳 beat（值更循环每轮之间
+// 让出事件循环，但 duty 档 spawnSync drain 期间主线程冻结——续租在工作线程，不受影响）。
+// 此前按 pid 存活判陈：pid 被复用时上次交管的残留会变成永远拿不到的假活锁。
+const vtsMutexes = new Map(); // vts.pid 路径 → 句柄
+
+function vtsMutex(pidFile) {
+  let m = vtsMutexes.get(pidFile);
+  if (!m) {
+    m = createMutex(pidFile);
+    vtsMutexes.set(pidFile, m);
   }
+  return m;
 }
 
-/** 单实例锁（vts.pid，run-lock 同哲学：'wx' 原子创建 + EEXIST 重读判活接管）。 */
+/**
+ * 抢交管单实例锁：{ held:true, owner:null }（首次）/ { held:true, owner, tookOver:true }
+ * （接管陈锁，owner = 被顶掉的旧属主）/ { held:false, owner }（另一实例在值更）。
+ */
 export function acquireVtsLock(paths) {
-  try {
-    fs.writeFileSync(paths.pid, JSON.stringify({ pid: process.pid, acquired_at: new Date().toISOString() }), { flag: 'wx' });
-    return { held: true, owner: null };
-  } catch (e) {
-    if (e?.code !== 'EEXIST') throw e;
-    let owner = null;
-    try { owner = JSON.parse(fs.readFileSync(paths.pid, 'utf8')); } catch { owner = null; }
-    if (owner && pidAlive(owner.pid)) return { held: false, owner };
-    fs.writeFileSync(paths.pid, JSON.stringify({ pid: process.pid, acquired_at: new Date().toISOString(), took_over: true }));
-    return { held: true, owner, tookOver: true };
-  }
+  const r = vtsMutex(paths.pid).acquire({ info: { acquired_at: new Date().toISOString() } });
+  if (!r.held) return { held: false, owner: r.owner ?? null };
+  if (r.tookOver) return { held: true, owner: r.previous, tookOver: true };
+  return { held: true, owner: null };
 }
 
 export function releaseVtsLock(paths) {
-  try {
-    const owner = JSON.parse(fs.readFileSync(paths.pid, 'utf8'));
-    if (owner?.pid === process.pid) fs.rmSync(paths.pid, { force: true });
-  } catch { /* 已清理/读不了：幂等 */ }
+  vtsMutexes.get(paths.pid)?.release();
 }
 
 /** 台级审计日志（journal.jsonl 追加；写失败只告警不阻断——台级日志是观测面）。 */

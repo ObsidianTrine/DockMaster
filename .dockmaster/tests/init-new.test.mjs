@@ -45,9 +45,11 @@ test('new --defaults：四步闭环（项目面重置 / 清运行期 / 重建配
     assert.ok(!goals.includes('母仓目标'), '母仓项目面内容应被移除');
     assert.ok(fs.existsSync(path.join(dir, '.dockmaster', 'project', 'gate', 'test-gate.mjs')), '骨架 gate 应落盘');
 
-    // ② 运行期清空
+    // ② 运行期清空（new 不写配置备份：被替换的母仓配置以 git 历史为备份）
     assert.deepEqual(fs.readdirSync(path.join(dir, '.dockmaster', 'state')), [], 'state/ 应清空');
     assert.deepEqual(fs.readdirSync(path.join(dir, '.dockmaster', 'worktrees')), [], 'worktrees/ 应清空');
+    const strays = fs.readdirSync(path.join(dir, '.dockmaster')).filter((name) => !['templates', 'project', 'state', 'worktrees', 'workflow.json', 'engine.lock.json'].includes(name));
+    assert.deepEqual(strays, [], '契约根不得出现备份/临时文件（repo-layout I1）');
 
     // ③ workflow.json 按目录名重建（母仓 projectName=dockmaster 不再继承）
     const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.dockmaster', 'workflow.json'), 'utf8'));
@@ -96,6 +98,49 @@ test('init：外来配置（projectName ≠ 目录名）提示改用 new，且�
     assert.equal(cfg.projectName, 'acme', '已有配置必须原样保留');
     // 技能投影仍应发生（宿主扫描位不依赖 workflow.json）
     assert.ok(fs.existsSync(path.join(dir, '.agents', 'skills', 'dockmaster', 'SKILL.md')));
+  } finally {
+    rmRf(dir);
+  }
+});
+
+test('init --defaults：命令原样落盘——画像的数组/平台映射不经字符串往返，命令自带的逗号不被拆', () => {
+  // 此前 String(def) 再按逗号拆：数组命令里的逗号（mvn -Dtest=A,B）被拆成两条，平台映射变成 "[object Object]"
+  const dir = makeHostRepo();
+  try {
+    fs.unlinkSync(path.join(dir, '.dockmaster', 'workflow.json')); // 走生成路径
+    fs.mkdirSync(path.join(dir, '.dockmaster', 'project', 'profiles'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'demo.marker'), '');
+    fs.writeFileSync(path.join(dir, '.dockmaster', 'project', 'profiles', 'demo.json'), JSON.stringify({
+      id: 'demo',
+      title: 'demo',
+      detect: { any: ['demo.marker'] },
+      commands: {
+        testCmd: ['mvn test -Dtest=A,B', 'echo done'],
+        setupCmd: { win32: ['setup --flags=a,b'], unix: ['setup --flags=a,b'] },
+        buildCmd: 'build --include=src,lib',
+      },
+    }));
+    const r = spawnSync(process.execPath, [INIT, 'init', '--defaults'], { cwd: dir, encoding: 'utf8', input: '' });
+    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+    assert.equal(r.status, 0, `init 应成功：${out.slice(-800)}`);
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.dockmaster', 'workflow.json'), 'utf8'));
+    assert.deepEqual(cfg.testCmd, ['mvn test -Dtest=A,B', 'echo done'], '数组命令逐条原样落盘');
+    assert.deepEqual(cfg.setupCmd, { win32: ['setup --flags=a,b'], unix: ['setup --flags=a,b'] }, '平台映射原样落盘');
+    assert.equal(cfg.buildCmd, 'build --include=src,lib', '字符串命令里的逗号原样保留');
+  } finally {
+    rmRf(dir);
+  }
+});
+
+test('init --defaults：--test-cmd 是一条命令，不按逗号拆（多条命令在 workflow.json 里写数组）', () => {
+  const dir = makeHostRepo();
+  try {
+    fs.unlinkSync(path.join(dir, '.dockmaster', 'workflow.json'));
+    const r = spawnSync(process.execPath, [INIT, 'init', '--defaults', '--test-cmd', 'pytest -k "a or b" --markers=slow,fast'], { cwd: dir, encoding: 'utf8', input: '' });
+    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+    assert.equal(r.status, 0, `init 应成功：${out.slice(-800)}`);
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.dockmaster', 'workflow.json'), 'utf8'));
+    assert.equal(cfg.testCmd, 'pytest -k "a or b" --markers=slow,fast');
   } finally {
     rmRf(dir);
   }

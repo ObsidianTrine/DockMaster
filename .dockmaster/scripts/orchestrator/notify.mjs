@@ -13,6 +13,7 @@ import { createHmac } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { loadWorkflowConfig } from '../workflow-config.mjs';
 import { keychainServiceName } from './schedule.mjs';
+import { redact } from '../lib/redact.mjs';
 
 /** 飞书自定义机器人签名密钥的 env 名：`<envPrefix>_LARK_SIGN_SECRET`
  *  （与 approval-listener 的 VERIFICATION_TOKEN 命名同族；config notify.signSecretService
@@ -76,7 +77,8 @@ export function orchWebhookEnvs(repoRoot) {
  * 老调用方（4 参）行为逐字节不变。
  */
 export function webhookPayload(webhook, title, body, ts, sign = null) {
-  const text = `${title}\n${body}`;
+  // 外发前脱敏：落位原因、失败详情常带命令与 stderr 尾巴，IM 通道不得成为凭据的第二个落点
+  const text = redact(`${title}\n${body}`);
   if (/open\.feishu\.cn|open\.larksuite\.com/i.test(webhook)) {
     const base = { msg_type: 'text', content: { text } };
     return JSON.stringify(sign ? { timestamp: String(sign.timestamp), sign: sign.sign, ...base } : base);
@@ -87,7 +89,7 @@ export function webhookPayload(webhook, title, body, ts, sign = null) {
   if (/hooks\.slack\.com/i.test(webhook)) {
     return JSON.stringify({ text });
   }
-  return JSON.stringify({ title, body, ts });
+  return JSON.stringify({ title: redact(title), body: redact(body), ts });
 }
 
 /** 组装卡片落位通知正文（awaiting-human/blocked/failed——夜里无人值守时可扫读）。 */
@@ -311,7 +313,7 @@ const CARD_ACTION_BUTTONS = {
 export function buildInteractiveCard({ title, taskId, reason, actions = ['approve', 'reject'] } = {}) {
   const mdLines = [];
   if (taskId) mdLines.push(`**任务：${taskId}**`);
-  if (reason) mdLines.push(String(reason).slice(0, 300));
+  if (reason) mdLines.push(redact(String(reason).slice(0, 300)));
   const elements = [];
   if (mdLines.length) {
     elements.push({ tag: 'div', text: { tag: 'lark_md', content: mdLines.join('\n') } });
@@ -333,7 +335,7 @@ export function buildInteractiveCard({ title, taskId, reason, actions = ['approv
     msg_type: 'interactive',
     card: {
       config: { wide_screen_mode: true },
-      header: { template: 'orange', title: { tag: 'plain_text', content: String(title ?? '任务通报') } },
+      header: { template: 'orange', title: { tag: 'plain_text', content: redact(String(title ?? '任务通报')) } },
       elements,
     },
   });

@@ -2,12 +2,13 @@
 
 > Dockmaster 编排器的全部配置键（`.dockmaster/workflow.json`，version=1）。**权威源 = 各模块读取代码**（`orchestrator.mjs` 与 `orchestrator/*.mjs`）；本表按域分组并标注缺省语义——改键面前后同步本表。
 > 未列出的键不存在；新增键先过设计公理五问（design-orchestrator.md §5），缺省值遵循「危险自动化缺省关」先例。
+> **校验是 fail-closed 的**：引擎不认识的**顶层键**不会被静默忽略——所有引擎命令与 hook 拒绝加载，报错列出近似键（如 `testComnd（你是不是想写 testCmd？）`）；嵌套对象里的未知键只告警；`version` 比引擎支持的新同样拒绝。顶层键集合与 `workflow.schema.json` 由测试锁死一致，自检跑 `node .dockmaster/scripts/init.mjs doctor`。
 
 ## 项目与门禁
 
 | 键 | 类型 | 本仓取值 | 语义 |
 |---|---|---|---|
-| `version` | number | 1 | 配置 schema 版本 |
+| `version` | number | 1 | 配置版本（`init` 生成时写当前引擎支持的版本；缺失 = 未标注、按 1 处理；非正整数告警后按未标注处理）。比引擎支持的新 → 拒绝加载：配置来自更新的引擎，先 `init upgrade` |
 | `projectName` | string | `dockmaster` | 项目名（提案/报告/通知标题用） |
 | `baseBranch` | string | `develop` | 基准分支（feature-branch 起点=活跃开发分支；直改保护对象，合并目标分支的 .md 直改放行；未配置缺省 `develop`——集成分支不变量，缺失时自动自 main/master 创建并切换主检出；显式配置的其他名字一律尊重不代建） |
 | `baseBranches` | string[] | `["main"]` | guard 显式保护清单；实际保护集 = 显式清单 ∪ `baseBranch`（本仓 `main` 发布分支与 `develop` 集成分支都受保护） |
@@ -45,6 +46,7 @@
 | 键 | 类型 | 本仓取值 | 语义 |
 |---|---|---|---|
 | `worker.{backend,model}` | string | claude-headless / 未配置（引擎默认模型） | 执行船引擎与模型 |
+| `worker.envPassthrough` | string[] | `[]` | worker 子进程额外下传的环境变量（精确名或 `PREFIX_*`）。worker 环境是白名单构造，清单外的变量（`SSH_AUTH_SOCK`、云凭据、各档位 token 的原始变量名……）一律不下传；**放行 = 把该凭据交给自治 worker**。控制面变量（审批 token / webhook / 管理 token / 调度锁豁免）有第二道闸，列进来也放不出 |
 | `review.{backend,model}` | string | claude-headless / 未配置（引擎默认模型） | 审查船（未配时缺省自动异构互审防同底座共因盲区） |
 | `scan.{smartFilter,smartModel}` | bool,string | 未配置（缺省 true / 引擎默认模型） | 巡检提案语义过滤（LLM 去噪） |
 | `research.{model,snapshotMax,maxDims,arbitration}` | — | 未配置（缺省 16 / 4 / 开） | 调研船模型、引用快照上限、多维调研维度上限、联网仲裁轮开关 |
@@ -58,8 +60,10 @@
 
 | 键 | 类型 | 本仓取值 | 语义 |
 |---|---|---|---|
-| `budgetProfiles.<backend>.max_tokens` | number | 未配置（引擎内置缺省） | 该引擎的默认 token 预算（**可计费口径**，剔除缓存读；任务卡 budget 可逐卡覆盖） |
+| `budgetProfiles.<backend>.max_tokens` | number | 未配置（引擎内置缺省） | 该引擎的默认 token 预算（**可计费口径**，剔除缓存读；任务卡 budget 可逐卡覆盖；跨续跑按整卡累计——resume 接事件账最终用量作基线） |
 | `budgetProfiles.<backend>.max_wall_minutes` | number | 未配置（引擎内置缺省） | 该引擎默认 wall-clock 上限（分钟） |
+| `budget.dailyTokensBillable` | number | 未配置（不设上限） | 全局日预算软闸（T-6）：全部任务当日可计费 token 上限——超限只停**新派发**（在途继续），按日去重发通知 + fleet 事件 `budget_gate`；次日自动恢复。数据源 = 事件账 budget_snapshot 增量汇总（ledger.mjs） |
+| `budget.dailyCostUsd` | number | 未配置（不设上限） | 全局日预算软闸：当日成本 USD 上限。口径三通道：网关实测价（measureFuel）→ 事件账 token × 价目粗估 → 都不可测且**只配了本键** = fail-closed 停新派发（量不出就停；配了 dailyTokensBillable 则以它为准） |
 | `scheduling.maxWorkers` | number | 2（代码缺省 1） | drain 并发 worker 数（上限受并发上限约束；调高需实证稳定性） |
 | `gatewayAdmin` | bool | false | 编排器可用网关管理面（燃油账价目、metrics 海况、一次性凭据签发） |
 | `gatewayProvision` | bool | false | 每任务一次性凭据（ephemeral harness，限时限额、用量独立台账；需 gatewayAdmin 同开） |

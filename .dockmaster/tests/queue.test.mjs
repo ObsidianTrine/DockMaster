@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import {
   STATES,
   DEFAULT_BUDGET,
@@ -257,4 +259,95 @@ test('pickNextCard：priority 优先、skipIds 排除、损坏卡跳过不阻塞
   assert.ok(fs.existsSync(cardPath(root, 'pending', 'd-broken')));
   // 全部跳过 → null
   assert.equal(pickNextCard(root, { skipIds: new Set(['a-low', 'b-high', 'c-normal']) }), null);
+});
+
+// ---------------------------------------------------------------------------
+// 不变量 a：熔断不可关闭、预算必有默认。validateCard 不收 workflow 配置入参——
+// 预算校验没有任何配置面可绕；缺失回落 DEFAULT_BUDGET，非法值直接拒绝。
+// ---------------------------------------------------------------------------
+
+test('预算默认：DEFAULT_BUDGET 全字段正整数；budget 缺失/非对象时全字段回落默认（不允许无预算运行）', () => {
+  for (const [k, v] of Object.entries(DEFAULT_BUDGET)) {
+    assert.ok(Number.isInteger(v) && v > 0, `DEFAULT_BUDGET.${k} 必须是正整数，当前 ${JSON.stringify(v)}`);
+  }
+  for (const budget of [undefined, null, 'abc', 42]) {
+    const meta = validateCard({ id: 'fix-budget', type: 'docs', files_hint: ['app/**'], workflows: ['feature-branch'], ...(budget !== undefined ? { budget } : {}) });
+    assert.deepEqual(meta.budget, DEFAULT_BUDGET, `budget=${JSON.stringify(budget)} 应全字段回落默认`);
+  }
+});
+
+test('预算默认：单字段缺失回落、非法值逐个拒绝（0/负数/小数/字符串都不允许；null 视同缺失回落）', () => {
+  const meta = validateCard({ id: 'fix-partial', type: 'docs', files_hint: ['app/**'], workflows: ['feature-branch'], budget: { max_tokens: 1 } });
+  assert.equal(meta.budget.max_tokens, 1, '显式值保留');
+  assert.equal(meta.budget.max_wall_minutes, DEFAULT_BUDGET.max_wall_minutes, '缺失字段回落');
+  assert.equal(meta.budget.max_tokens, 1);
+  for (const bad of [0, -1, 1.5, '5']) {
+    assert.throws(
+      () => validateCard({ id: 'fix-bad', type: 'docs', files_hint: ['app/**'], workflows: ['feature-branch'], budget: { max_tokens: bad } }),
+      /必须是正整数[\s\S]*不允许无预算运行/,
+      `max_tokens=${JSON.stringify(bad)} 应拒绝`,
+    );
+  }
+  assert.doesNotThrow(() => validateCard({ id: 'fix-null', type: 'docs', files_hint: ['app/**'], workflows: ['feature-branch'], budget: { max_tokens: null } }), 'null 视同缺失：回落默认');
+});
+
+// ---------------------------------------------------------------------------
+// 不变量 g：状态迁移原子（fs.rename）。两个进程同时把同一张卡迁出——
+// 恰好成功一个、卡恰好落在一个状态目录，绝不复制、绝不凭空消失。
+// ---------------------------------------------------------------------------
+
+/** 子进程帮手：对给定队列根执行一次 moveCard（真进程——「两进程同时迁出」要用进程边界表达）。 */
+function moveChild(root, id, from, to) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [MOVE_HELPER, root, id, from, to], {
+      cwd: os.tmpdir(),
+      env: { ...process.env, QUEUE_MOD: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'orchestrator', 'queue.mjs') },
+      encoding: 'utf8',
+    });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('close', (status) => resolve({ status, out: out.trim() }));
+  });
+}
+
+const MOVE_HELPER = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'move-helper-')), 'move-child.mjs');
+fs.writeFileSync(
+  MOVE_HELPER,
+  [
+    "import { pathToFileURL } from 'node:url';",
+    'const { moveCard } = await import(pathToFileURL(process.env.QUEUE_MOD).href);',
+    'try {',
+    "  moveCard(process.argv[2], process.argv[3], process.argv[4], process.argv[5]);",
+    "  console.log('OK');",
+    '} catch (e) {',
+    "  console.log('ERR ' + String(e.message).split('\\n')[0]);",
+    '  process.exit(1);',
+    '}',
+    '',
+  ].join('\n'),
+);
+
+test('并发双迁：两个进程同时把同一张卡迁出——恰好成功一个，卡恰好落在一个状态目录（rename 原子性的行为面）', async () => {
+  const root = tmpQueue();
+  try {
+    for (let round = 0; round < 10; round++) {
+      const id = `fix-race-${round}`; // 每轮独立卡：断言「恰好一个状态目录」不被前一轮赢家污染
+      fs.writeFileSync(cardPath(root, 'running', id), CARD(id));
+      // 同目录竞争（running→reviewing）与跨目录竞争（running→reviewing vs running→blocked）各半
+      const pair = round % 2 === 0 ? [['running', 'reviewing'], ['running', 'reviewing']] : [['running', 'reviewing'], ['running', 'blocked']];
+      const [a, b] = await Promise.all(pair.map(([from, to]) => moveChild(root, id, from, to)));
+      const winners = [a, b].filter((r) => r.status === 0);
+      assert.equal(winners.length, 1, `第 ${round} 轮应恰好一个进程成功：\nA=${a.status} ${a.out}\nB=${b.status} ${b.out}`);
+      const loser = a.status === 0 ? b : a;
+      // 输家两种可见形态：existsSync 撞见缺失（QueueError「任务卡不存在」）或 renameSync 的
+      // TOCTOU 裸 ENOENT——两者都是「卡已不在源目录」的失败，不得静默成功
+      assert.match(loser.out, /任务卡不存在|ENOENT/, `输家必须失败而不是静默：${loser.out}`);
+      const winnerTarget = winners[0] === a ? pair[0][1] : pair[1][1];
+      const where = ['running', 'reviewing', 'blocked'].filter((s) => fs.existsSync(cardPath(root, s, id)));
+      assert.deepEqual(where, [winnerTarget], `第 ${round} 轮卡应恰好落在赢家迁移的目标目录（实际：${where.join(',')}）`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(path.dirname(MOVE_HELPER), { recursive: true, force: true });
+  }
 });

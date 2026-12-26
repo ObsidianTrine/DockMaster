@@ -93,7 +93,7 @@ export const mockBackend = {
     if (process.env.ORCH_MOCK_SPAWN_ERROR === '1') {
       throw new Error('mock: spawn 注入失败（ORCH_MOCK_SPAWN_ERROR=1，模拟 claude CLI 不可用）');
     }
-    // ORCH_MOCK_DELAY_MS：模拟慢 worker（并发调度测试观测"同时在跑"用）
+    // ORCH_MOCK_DELAY_MS：模拟慢会话（并发调度测试观测"同时在跑"用）
     const delay = parseInt(process.env.ORCH_MOCK_DELAY_MS ?? '0', 10) || 0;
     if (delay > 0) await new Promise((r) => setTimeout(r, delay));
     const prompt = fs.readFileSync(promptFile, 'utf8');
@@ -137,6 +137,10 @@ export const mockBackend = {
       isDimsSplit = !isSpecPlanner && !isSpecReviewer && !isPlanner && !isVerifier && !isArbiter && prompt.includes(DIMS_SPLIT_MARKER); // 拆维规划（sail researchAutoDim）：先于 researcher 判定
       isResearcher = !isSpecPlanner && !isSpecReviewer && !isPlanner && !isVerifier && !isArbiter && !isDimsSplit && prompt.includes(BRIEF_MARKER);
     }
+    // ORCH_MOCK_REVIEW_DELAY_MS：只拉长 reviewer 会话（覆盖 ORCH_MOCK_DELAY_MS 的共享延时）——
+    // 「reviewer 正在跑」的确定性窗口（审查段急停等用例），worker 延时不受影响。
+    const reviewDelay = parseInt(process.env.ORCH_MOCK_REVIEW_DELAY_MS ?? '', 10) || 0;
+    if (isReviewer && reviewDelay > 0) await new Promise((r) => setTimeout(r, reviewDelay));
     onEvent({ type: 'worker_spawned', role: readonly ? 'reviewer' : 'worker', backend: 'mock', pid: process.pid });
 
     if (isPushReviewer) {

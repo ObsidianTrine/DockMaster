@@ -296,6 +296,7 @@ export const claudeHeadlessBackend = {
       let output = '';
       let stderrTail = '';
       let settled = false;
+      let maxTurnsHit = false; // stream-json result subtype=error_max_turns（轮次用尽，B4 熔断口径）
 
       const usageFrom = (u = {}) => ({
         input: u.input_tokens ?? 0,
@@ -329,6 +330,9 @@ export const claudeHeadlessBackend = {
             onEvent({ type: 'budget_snapshot', tokens_in: tokensIn, tokens_out: tokensOut, tokens_cache_read: cacheReadIn, tokens_billable: billableTokens(tokensIn, tokensOut, cacheReadIn) });
           } else if (evt.type === 'result') {
             output = evt.result ?? '';
+            // 轮次用尽（B4）：CLI 的确定性终态信号——此前被当「无结果块」，可能撞上
+            // transient 签名被原地重试白烧；cmdRun 见 maxTurnsHit 即 circuit_breaker 落位
+            if (evt.subtype === 'error_max_turns') maxTurnsHit = true;
             if (evt.usage) {
               // result 的 usage 是会话累计，以此为准回填（防漏计）
               const u = usageFrom(evt.usage);
@@ -356,7 +360,7 @@ export const claudeHeadlessBackend = {
       child.on('close', (code) => {
         if (settled) return;
         settled = true;
-        resolve({ exitCode: code ?? 1, output, stderrTail, usage: { tokensIn, tokensOut }, pid: child.pid });
+        resolve({ exitCode: code ?? 1, output, stderrTail, usage: { tokensIn, tokensOut }, pid: child.pid, ...(maxTurnsHit ? { maxTurnsHit: true } : {}) });
       });
 
       // 管道先断只记进 stderrTail：结局仍由 close 给出（退出码 + stderr 驱动瞬态识别与重试）

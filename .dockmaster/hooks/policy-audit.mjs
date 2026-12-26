@@ -18,11 +18,13 @@
 // 人工会话命令量大，全量留痕会把审计账灌成噪音，淹没真正要看的红线命中。
 //
 // Hook contract（与 guard-base.mjs 一致）：exit 0 = allow；exit 2 = block。
-// 本 hook 恒 exit 0。
+// 本 hook 恒 exit 0（审计是尽力而为）。裁决口径与拦截侧同一函数：带会话上下文（自治会话的
+// 逃生口 / 写目标 / 嵌套 agent 规则同样记成 would-block，账面与真拦的口径一致）。
 
 import {
   evaluateCommand,
   audit,
+  sessionIsAutonomous,
 } from '../scripts/policy.mjs';
 
 let raw = '';
@@ -32,15 +34,18 @@ let input;
 try {
   input = JSON.parse(raw);
 } catch {
-  process.exit(0); // 无法解析的事件不归我们管
+  process.exit(0); // 无法解析的事件不归我们管（本 hook 只审计不拦截）
 }
+// 'null' 是合法 JSON 但会让裸访问崩
+if (input === null || typeof input !== 'object') process.exit(0);
 
 const cmd = String(input.tool_input?.command ?? '');
 if (!cmd) process.exit(0);
+const sessionCwd = String(input.cwd ?? process.cwd()) || process.cwd();
 
 let verdict;
 try {
-  verdict = evaluateCommand(cmd);
+  verdict = evaluateCommand(cmd, { autonomous: sessionIsAutonomous({ cwd: sessionCwd, env: process.env }), sessionCwd });
 } catch {
   process.exit(0); // 策略层异常不阻断人工会话（审计是尽力而为，与 notify 同哲学）
 }

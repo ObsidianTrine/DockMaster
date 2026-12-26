@@ -18,8 +18,10 @@ import { readTaskLock } from './task-lock.mjs';
 import { isAlive } from './kill-tree.mjs';
 import { appendFleetEvent } from './weather.mjs';
 import { childEnvForHeldLock } from './run-lock.mjs';
+import { globalStopGatePath } from './stop.mjs';
+import { budgetGateSync } from './ledger.mjs';
 import { scanBlockedCards, pickAutoResumeCandidates, withAutoResumedAt, autoResumedAtNow, lifetimeCapRejections, scanRunningCards, partitionRunningOrphans, classifyOrphan, pickOrphanResumeCandidates } from './autoresume.mjs';
-import { log, engineArgs, worktreeCommitsAhead, worktreePath } from '../orchestrator.mjs';
+import { log, engineArgs, worktreeCommitsAhead, worktreePath, cleanupOrphanWorker } from '../orchestrator.mjs';
 
 /**
  * 生命周期上限拒绝留痕（P1-⑨，判定纯逻辑在 lifetimeCapRejections）：落卡事件
@@ -53,8 +55,22 @@ function reportLifetimeCapRejections(repoRoot, rejections) {
 export function autoResumePass(repoRoot, root, cfg, opts) {
   const ar = cfg.autoResume;
   if (!ar?.enabled) return [];
+  // B1 全局急停闸：自动续 spawn resume 子进程 = 派发——全局闸存在即暂停（不变量：
+  // 全局闸 ⇒ 引擎不派发任何 worker）。闸解除后的下一入口照常续。
+  if (fs.existsSync(globalStopGatePath(repoRoot))) {
+    log('⏸ 全局急停闸生效中（state/.stop）——自动续暂停。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+    return [];
+  }
   if (readDegraded(repoRoot)) {
     log('⏸ drift 降级期间自动续暂停（降级 = 全人工）——blocked 卡等人工 resume。');
+    return [];
+  }
+  // ---- B2 日预算闸（sync 派发点）：自动续 spawn resume 子进程 = 派发——超限即暂停。
+  // 成本口径吃 30s 内 async budgetGate 缓存（调度入口都在紧邻的派发前跑过），无新鲜缓存
+  // 且配了成本上限 = fail-closed（宁停勿烧）。
+  const bgAutoResume = budgetGateSync(repoRoot, cfg);
+  if (!bgAutoResume.ok) {
+    log(`⛔ 每日预算闸：${bgAutoResume.reason}——自动续暂停（在途任务不受影响）。`);
     return [];
   }
   const { candidates, unreadable, total } = scanBlockedCards(repoRoot, root);
@@ -117,7 +133,19 @@ export function orphanHealPass(repoRoot, root, cfg, opts) {
   const empty = { resumed: [], blocked: [] };
   const ar = cfg.autoResume;
   if (!ar?.enabled) return empty;
+  // B1 全局急停闸：自愈的自动续与落位归位同源（spawn resume 子进程 = 派发）——闸存在
+  // 即整通道暂停；孤儿 worker 的终止由 stop --all 负责，闸解除后的下一入口照常自愈。
+  if (fs.existsSync(globalStopGatePath(repoRoot))) {
+    log('⏸ 全局急停闸生效中（state/.stop）——孤儿自愈暂停（闸解除后下一调度入口恢复）。');
+    return empty;
+  }
   if (readDegraded(repoRoot)) return empty; // 降级 = 全人工：状态归位也一并等人工（现场保持原样）
+  // ---- B2 日预算闸（sync 派发点）：自动续与落位归位同通道——超限即暂停（口径同 autoResumePass）。
+  const bgHeal = budgetGateSync(repoRoot, cfg);
+  if (!bgHeal.ok) {
+    log(`⛔ 每日预算闸：${bgHeal.reason}——孤儿自愈暂停（在途任务不受影响）。`);
+    return empty;
+  }
   const { candidates, unreadable, total } = scanRunningCards(repoRoot, root);
   if (total === 0) return empty;
   if (unreadable.length) {
@@ -137,7 +165,7 @@ export function orphanHealPass(repoRoot, root, cfg, opts) {
     try { appendFleetEvent(repoRoot, 'orphan_heal_beat_silent', { cards: silentLive }); } catch { /* 留痕失败不阻断 */ }
   }
   if (!orphans.length) return empty;
-  log(`🔍 孤儿自愈：running ${total} 张，其中 ${orphans.length} 张无人驱动（任务锁缺失，或心跳静默且属主进程已退出）：${orphans.map((c) => c.id).join(', ')}`);
+  log(`🔍 孤儿自愈：running/reviewing 共 ${total} 张，其中 ${orphans.length} 张无人驱动（任务锁缺失，或心跳静默且属主进程已退出）：${orphans.map((c) => c.id).join(', ')}`);
   // 人工认领观察（DM-02）：feature-branch start 认领卡只短暂持任务锁，进程退出即释放；
   // 持久认领记录是事件链里的 manual_claimed。这类卡属主是人工 agent——自动续会双写同一
   // worktree、落 blocked 会撤销人工现场，两者都不做，只落 fleet 观测事件（不写卡
@@ -210,6 +238,10 @@ export function orphanHealPass(repoRoot, root, cfg, opts) {
     // 人工认领（DM-02）：属主在岗，落 blocked 会撤销人工现场——只观测（fleet 事件已在
     // 上方统一留痕），不写 failed 事件、不迁卡。
     if (kind === 'manual') continue;
+    // B1：先杀进程再落位——事件账里 worker_spawned 的 pid 可能仍存活（调度器被硬杀后
+    // detached worker 还在烧 token），带着活孤儿迁 blocked/ 等于把火种埋进档案。
+    // cleanupOrphanWorker 自带属主校验（防 pid 复用误杀）；无活进程时是 no-op 不阻断落位。
+    cleanupOrphanWorker(repoRoot, c.id);
     const breakerEv = [...c.events].reverse().find((e) => e?.type === 'circuit_breaker');
     // reason 面向 isTransientBlocked 的签名匹配写（只引程序写入的枚举 reason，不引自由文本
     // detail）——落 blocked 后不允许被下一轮 blocked 通道按字面误判成 transient 再续。

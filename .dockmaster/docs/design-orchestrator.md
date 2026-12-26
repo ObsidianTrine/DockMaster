@@ -226,7 +226,9 @@ pending/ ──run──► running/ ──worker完成──► reviewing/ ─�
 - **调试子循环与审查修复子循环计数独立**：测试失败重跑计 `debug_iteration`（上限 `max_test_iterations`），审查阻塞返工计 `review_iteration`（上限 `max_review_iterations`）——两者语义不同，混用一个计数会把"代码没写对"和"审查标准没满足"搅在一起，且熔断原因无法区分。
 - **崩溃恢复（两个方向都覆盖）**：
   - *worker 死了*（编排器在、worker PID 不存活）：读 `events.jsonl` + worktree `NOTES.md` 生成恢复摘要，提示操作者选择 `resume`（新 worker 带恢复上下文续做）或 `abandon`（按 worktree-rescue 流程清理，不自动删 worktree）。
-  - *编排器死了、worker 还活着*（孤儿 worker）：孤儿会继续烧预算——`resume`/`run` 启动时先按 `events.jsonl` 里 `worker_spawned` 记录的 PID 检查进程是否仍存活，存活则**先杀掉整棵进程树**（见 6.9 killTree）再走恢复流程，绝不带着旧 worker 并行开新 worker。
+  - *编排器死了、worker 还活着*（孤儿 worker）：孤儿会继续烧预算——`resume`/`run` 启动时先按 `events.jsonl` 里 `worker_spawned` 记录的 PID 检查进程是否仍存活，存活则**先杀掉整棵进程树**（见 6.9 killTree）再走恢复流程，绝不带着旧 worker 并行开新 worker。孤儿自愈的扫描范围含 `reviewing/`（审查段硬崩的卡同源自愈），落位 blocked 前先杀仍存活的孤儿进程树。
+
+**急停（stop 命令）**：单卡闸 `state/.stop-<task-id>`、全局闸 `state/.stop`。不变量：**全局闸存在 ⇒ 引擎不派发任何 worker**（run / run --next / drain / watch / sail / nightly --auto / scan --run / autoresume / orphan-heal 全派发点检查，显式人工 run 也先解除）。run 进程靠闸文件轮询（≤5s，Windows 可用）+ POSIX 信号（SIGINT/SIGTERM/SIGHUP，win32 另有 SIGBREAK）双通路收敛：`stopped` 事件（带 by/signal）→ 卡迁 `blocked/`（reason=stopped，autoresume 永不自动续跑）→ 通知一次；在跑 worker 进程树一并终止，父进程死亡不再留下烧钱的孤儿。`stop --all` 对 running/ 与 reviewing/ 的每张卡发 SIGTERM 或直接 killTree 孤儿。
 
 ### 6.3 事件日志
 
@@ -248,7 +250,7 @@ pending/ ──run──► running/ ──worker完成──► reviewing/ ─�
 ```
 
 - 事件类型全集含：`task_submitted / worktree_ready / worker_spawned / worker_turn / command / debug_iteration / budget_snapshot / circuit_breaker / gate_result / review_verdict / human_gate / merged / failed / blocked`，另有运行期增量事件（`auto_merge` / `auto_merge_decision` / `change_classification` / `budget_baseline` / `review_verdict_retry` / `awaiting_human` 等，语义见对应小节）。事件字典的完整速查见 `.dockmaster/reference/orch-events.md`。
-- `seq` 单调递增；`ts` 用 ISO8601 带时区。
+- `seq` 单调递增（跨进程对齐：追加前按盘上大小探测其他写者并对齐全账最大 seq）；崩溃残留的断尾在读取时自愈（完整末行补换行保留、半行截断），写入默认 fsync 持久化（仅高频流水 `worker_turn` 免）；字符串字段落盘前统一脱敏（stderr 尾巴、失败原因里的凭据不进账本）。`ts` 用 ISO8601 带时区。
 - **用途**：崩溃恢复（重建上下文）、成本核算、质量漂移统计（§6.12）。
 
 ### 6.4 Worker 执行
@@ -321,9 +323,11 @@ claude -p \
 
 - `acceptEdits` 只自动放行文件编辑类工具；命令执行走 `--allowedTools` 白名单按前缀放行，未列出的 Bash 命令在 headless 下被自动拒绝（fail-closed）。`git rebase` 供合并回炉时 worker 自己解冲突（§6.11「整合」）——只动自己的 worktree；交互形态（`-i` / `--interactive`）与 `--exec` / `-x` 进禁用清单（纵深防御，裁决在 policy-worker：见 §6.10 `rebase-args`）。
 - 白名单是**常规约束**，policy-worker hook 是**红线兜底**（白名单配错漏放 push/tag 时仍有硬拦截），两层缺一不可。
+- **自治会话不得自我授权**：编排器派发的会话里，`<envPrefix>_ALLOW_*=…` 这类逃生口前缀一律拒（`hatch-in-autonomous`，见 §6.10）——授权前缀只在有人在环的会话有效。
 - **Windows 权限墙**：claude CLI 在 Windows 的 shell 工具是 PowerShell，`Bash(...)` 白名单匹配不到 PowerShell 调用——白名单/红线/hook matcher 一律 **Bash + PowerShell 双形态**。
 - `--max-turns` 的 turn = 一次完整的 assistant 消息循环（含其全部工具调用），与 `budget.max_turns` 同语义，直接透传。
 - worker 专属 settings 只经 `--settings` 注入，**不写入项目级 `.claude/settings.json`**——那会连带约束人工交互会话（agent 推 feature 分支是日常操作，不该被全局拦掉）。
+- **worker 子进程环境是白名单构造**（`spawn-support.mjs` 的 `WORKER_ENV_ALLOWLIST`，逐项注明理由）：进程 / OS 基础、locale 与终端、网络代理与 CA、各 headless CLI 的认证与定位变量之外一律不下传——SSH agent、云凭据、各档位 token 的原始变量名都不在其中。宿主确需时经 `workflow.json` 的 `worker.envPassthrough` 显式放行（放行 = 把该凭据交给自治 worker）。每个子进程环境带 `<envPrefix>_AUTONOMOUS_SESSION=1`，hook 连同「会话 cwd 落在 `.dockmaster/worktrees/<id>/` 下」判定自治会话；自治会话里 Edit / Write 的 `file_path` 必须落在会话检出内。
 
 ### 6.5 调试子循环
 
@@ -395,7 +399,9 @@ worker 报告 done
 | 审查返工 | review_iteration 计数 > max_review_iterations | blocked |
 | 权限墙 | worker 会话权限拒绝满 2 次 | 判 stuck → blocked |
 
-所有熔断写 `circuit_breaker` 事件，任务卡转 `blocked/` 并附原因，**永不静默重试烧钱**。
+所有熔断写 `circuit_breaker` 事件（计数器/状态迁移类事件逐条 fsync，崩溃不丢熔断依据），任务卡转 `blocked/` 并附原因，**永不静默重试烧钱**。熔断在**循环顶、worker close 后、审查 spawn 前、合并闸前**四处检查——wall 在门禁/审查段到期不再白烧 reviewer、不再审查完就自动合并；审查段被熔断杀掉的 reviewer 记 `circuit_breaker`，不误报 `review_engine_failed`。轮次用尽（claude stream-json `result.subtype=error_max_turns`）= `circuit_breaker {reason:'max_turns'}` 确定性终态，不进瞬时故障自动续跑通道。卡面 `max_tokens` 是**整张卡**的上限：resume 以事件账最终用量作基线（Budget.seedBaseline 跨续跑累计）。
+
+**全局日预算软闸（ledger.mjs）**：`workflow.json` 的 `budget.dailyTokensBillable / budget.dailyCostUsd` 按本地日汇总全部任务事件账的可计费 token（budget_snapshot 增量游走，跨 run 重锚全记），超限只停**新派发**（在途继续）、按日去重发通知 + fleet 事件 `budget_gate`。成本口径三通道：网关实测价（measureFuel）→ 事件账 token × 价目粗估 → 都不可测且只配了成本上限 = fail-closed 停新派发（不变量：配置了每日上限就一定量得出、量不出就停）；配了 `dailyTokensBillable` 则以 token 为准。无人值守命令默认有界：`watch --max-cycles` 缺省 96，`inf` 仅在配置了任一每日上限时允许。
 
 **token 口径（双轨）**：stream-json 的 usage 含 `input_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` / `output_tokens`（anthropic 语义：三输入字段不相交，总输入 = 前三者之和）。**旧口径** `tokensIn` = 前三者之和 + `tokensOut`，字段与历史事件兼容、继续落盘（stats / 交接油量回落路径仍用）。**可计费口径** `billable` = (tokensIn − 缓存读) + `tokensOut`：max_tokens 熔断与低油量告警改用它——网关缓存读占大头，旧口径下预算虚胖（熔断形同虚设）；缓存写与输出是真实成本、保留在 billable 内。`budget_snapshot` 事件另发 `tokens_billable` 与 `tokens_cache_read`（缓存读单列观测）；旧事件无拆分字段时 billable 退化为旧口径（熔断不放松也不误伤）。`budgetProfiles.max_tokens` 的语义为可计费口径。Budget 会话级记账（committed + sessionMax）修跨 fixup 会话的漏计。
 
@@ -430,7 +436,9 @@ worker 报告 done
 │                                    expanded-command：命令位是变量 / 命令展开的拒；
 │                                    env-override：危险赋值前缀的拒（GIT_EDITOR / GIT_CONFIG_* / NODE_OPTIONS /
 │                                    PATH …，只关编辑器的 GIT_EDITOR=true 放行）；
-│                                    redirect-outside：输出重定向 / tee / --output 写到会话检出之外的拒；
+│                                    redirect-outside：输出重定向 / tee / --output 写到会话检出之外的拒
+│                                    （自治会话里相对路径按解析基准规范化后判：折叠 .. / 符号链接 / $TMPDIR/..，
+│                                    追踪命令链里的 cd；git 不可用时 fail-closed；非自治会话保持文本判定）；
 │                                    npm-unsafe-flag：npm 的 --prefix / --userconfig / --node-options / --script-shell 的拒；
 │                                    git-inline-config：带 -c / --config-env 临时配置的拒（可改写别名 / 编辑器 / 分页器）；
 │                                    git-unknown-subcommand：别名与自定义子命令的拒（`git config alias.p push` 后的 `git p`）；
@@ -445,6 +453,14 @@ worker 报告 done
 │                                    interpreter-stdin：解释器与 shell 从标准输入吃代码（node < x.mjs、
 │                                    curl … | sh、sh < x.sh、source <(…)）、不点名 --test、参数位是
 │                                    命令替换或变量的拒；
+│                                    hatch-in-autonomous：自治会话（子进程环境带 <envPrefix>_AUTONOMOUS_SESSION=1，
+│                                    或会话 cwd 落在 worktrees 目录下）里的 <envPrefix>_ALLOW_*=… 赋值前缀一律拒
+│                                    （含 env / export / bash -c / 子壳 / PowerShell $env: 形态）——逃生口只在
+│                                    有人在环的会话有效，名字一律经 envPrefix 派生；
+│                                    write-outside / unresolved-write-target：cp / mv / ln / rm / sed -i / dd of= 等
+│                                    写类命令的写入目标与重定向同口径判定；目标无法解析即拒；
+│                                    nested-agent-cli：自治会话不得再起 agent CLI（嵌套 headless 会话不继承
+│                                    --settings 注入的 hook）；
 │                                    wrapped-command 扩面：PowerShell 的 iex / Invoke-Command 与 find 的
 │                                    -exec / -execdir / -ok / -okdir 执行谓词；
 │                                    env-override 扩面：Set-Item / New-Item env:<危险变量>；
@@ -461,18 +477,20 @@ worker 报告 done
 │                                    L1 普通源码（layout.codeRoots 下的代码）；
 │                                    L0 纯文档/测试（全命中白名单才可 L0）
 └─ audit(event) → .dockmaster/state/audit/policy.jsonl*   拦截与放行都留痕（append-only，
-                                     运行态不入库；写失败静默——审计不能阻断裁决）
+                                     运行态不入库；写失败静默——审计不能阻断裁决；落盘前脱敏，
+                                     命令原文里的凭据不进审计账）
 
 .dockmaster/hooks/guard-base.mjs   ← 薄壳：git 取证 + evaluateBranchEdit + audit
 .dockmaster/hooks/policy-worker.mjs   ← 薄壳：evaluateCommand + audit（worker/reviewer 共用）
 ```
 
 - **reviewer 会话权限层强制只读**（不只靠 prompt 自觉）：`backend.spawn` 的 `readonly` 选项——见 §6.7。
-- **三个入口同两层**：policy-worker（claude worker）、policy-zcode、policy-dispatch（机器级）都是「文本层 evaluateCommand + 环境层 interpreterScriptVerdict / scriptsTamperVerdict」——2026-12-19 审查前只有 policy-worker 接了环境层，未提交脚本在 zcode / dsh worker 里完全放行。裁决引擎抛异常时 policy-worker / policy-zcode exit 2（fail-closed：以崩溃码退出对 hook runner 是放行）；policy-dispatch 沿用 fail-open 并留痕（机器级共享 hook，不让红线引擎的故障卡死整台机器的会话）。
+- **三个入口同两层**：policy-worker（claude worker）、policy-zcode、policy-dispatch（机器级）都是「文本层 evaluateCommand + 环境层 interpreterScriptVerdict / scriptsTamperVerdict」。裁决引擎抛异常、收到无法评估的输入（畸形事件、git 取证超时）时一律 exit 2 并审计（fail-closed）；机器级 dispatcher 只在非自治会话保留 fail-open（不让红线引擎的故障卡死整台机器的会话），自治会话里委托链路的任何故障同样 fail-closed。
+- **dispatcher 只信主检出**：policy-dispatch 的策略、`workflow.json`、保护分支清单与审计全部锚定主检出（会话 cwd 在 worktree 内时经 `git rev-parse --git-common-dir` 定位），不从 worktree 的可改副本加载；防篡改基线优先取主仓 `engine.lock.json` 登记的 sha256，锁缺失 / 漂移时回落首见基线。以 worktree 相对路径运行的 hook，对自身与 policy.mjs 的完整性以主仓副本为基线——不比 worktree 的 git HEAD（worker 可先提交再自证）。
 - **文本策略的边界（如实记）**：它判定的是命令文本，追不上完整 shell 语义，也管不到 worker 用 Write 工具写出来、自己 `git commit` 进去的脚本（执行发生在审查之前）与「已提交的测试运行器把未跟踪测试文件跑一遍」。发布红线的硬防线仍应是进程之外的：worker 不持有 push 凭据、远端分支保护、主仓 `core.hooksPath` 下的 pre-push、无网络出口的沙箱。
 - **matcher 双形态**：Windows 下 Bash+PowerShell 白名单/红线/hook matcher 一律双形态（§6.4）。
 - **注册方式**：orchestrator 启动 worker 时生成临时 settings 文件（`hooks: { PreToolUse: [{ matcher: "Bash", hooks: [...] }] }`），经 `claude --settings <file>` **只注入 worker 会话**；绝不写进项目级 `.claude/settings.json`。现有 guard-base hook（Edit/Write matcher）与 policy-worker（Bash matcher）覆盖面互补、互不替代。
-- 测试防线（工具链自测在位时）：guard-base 行为锁定测试（真实 git 仓库拓扑：受保护分支直改拦 / feature 放行 / worktree 放行 / escape hatch）、policy-worker 端到端（拦截+审计落盘）、policy 引擎单测。重构护栏行为逐字不变——它是所有会话（含人工）的分支保护，回归代价最高。
+- 测试防线：guard-base 真实 git 仓库拓扑 e2e（受保护分支直改拦 / feature 放行 / worktree 放行 / 逃生口含自治会话内失效）、三入口畸形事件 fail-closed、dispatcher 主检出锚定与锁基线、policy-worker 端到端（拦截+审计落盘）、policy 引擎单测（写目标的变形探针与误伤控制）。重构护栏行为逐字不变——它是所有会话（含人工）的分支保护，回归代价最高。
 
 ### 6.11 调度与并行
 
@@ -488,13 +506,13 @@ worker 报告 done
 **并行互斥（分道通航，双层）**：
 
 - **外层——按文件归属分区**（「派发并行任务按文件归属分区」约定的自动化）：新任务与任一**在途**任务的改动面相交则不派、等占位释放再试（partition.mjs）。在途 = 改动尚未进基准分支的任务，四路采集（inflight.mjs）：本进程的子进程、别的终端的 `run`（存活任务锁）、交互 agent 认领的卡、合并列车待整合的卡。改动面取两头：声明面 files_hint 经 `hintsOverlap`（policy.mjs）判定——提取 glob 的**完整**固定前缀段按段比较（`docs/**` → docs，`app/src/**` → app/src；`app/app.pro` 与 `app/src/**` 前缀不同可并行，`src/ui` 与 `src/ui/panel.ts` 相交，首段即通配的裸 `**` = 完全通配即独占），外加在途 worktree 的**实际改动面**（卡写窄了照样拦，fleet 记 `partition_overlap`）；卡面 `exclusive: true` = 独占。挑卡按 priority → 评分 / 先到先跑（与串行 `pickNextCard` 同序；`scheduling.humanSlot` 开启时人工卡优先）；队首被在途挡住时与它相交的后车一并等待（不许插队——防独占 / 高优卡被持续插队饿死），不相交的照常填补空位。
-- **内层——任务级互斥锁**（task-lock.mjs）：调度器锁只防"调度器双开"，防不住手动 `run <id>` 撞上在跑的 drain——任务锁（`.dockmaster/state/.run-<task-id>.lock`，记 pid）在 cmdRun 入口、worker spawn 之前持有：同任务后来者拿到明确报错退出（而不是悄悄杀掉前者——旧接管语义在 worker_spawned 事件落盘前有杀不掉的窄窗口，锁让该窗口从根上消失）。持锁进程死亡 = 陈锁自动接管，崩溃恢复语义不变（cleanupOrphanWorker 只在接管后才会遇到活孤儿）；闭环落位（merged/awaiting-human/blocked/failed）即释放；abandon 在闭环存活时拒绝（防误杀）。
+- **内层——任务级互斥锁**（task-lock.mjs，实现在 `lib/mutex.mjs` 原语上）：调度器锁只防"调度器双开"，防不住手动 `run <id>` 撞上在跑的 drain——任务锁（`.dockmaster/state/.run-<task-id>.lock`）在 cmdRun 入口、worker spawn 之前持有：同任务后来者拿到明确报错退出（而不是悄悄杀掉前者——旧接管语义在 worker_spawned 事件落盘前有杀不掉的窄窗口，锁让该窗口从根上消失）。判陈只按心跳（15s 一拍、工作线程续租，主线程被 spawnSync 冻住不影响；静默 60s 即陈）；陈锁接管原子（rename 认领 + 独占复核，多进程同时接管恰一个成功）；丢锁可感知（`onLost` / lost 查询），驱动方在关键动作前以 owned 复查（cmdRun 循环顶的丢锁围栏）。闭环落位（merged/awaiting-human/blocked/failed）即释放；abandon 在闭环存活时拒绝（防误杀）。
 - 质量保险丝（§6.12）与本节正交：降级只影响合并闸门，不影响并行调度。
 
 **整合（2026-12-12 并发优化：门禁即验证、锁内只落钩）**：
 
 - **门禁前预整合**：worker 收工后、门禁开跑前先把任务分支 rebase 到当前基准（`base_sync`）。门禁与审查看的就是即将合入的树；基准此后不再前进的话，整合阶段复用门禁结论免验证落钩（此前门禁跑在开工时的旧基准上，基准一前进结论就作废、整合时全量重跑）。
-- **三段式 finish**（feature-branch.mjs `integrateTask`，finish / queue / train 共用）：锁外 rebase → 锁外 testCmd 验证 → 持锁只做「复查基准 tip 与分支 tip 未变 → merge --no-ff → 清理」（秒级）。验证期间基准被推进 = 验证的不是要合的树，放锁重来（至多 3 次，仍失效回落持锁全量）。两条不变量：**合入的树 == 针对确切基准 tip 验证过的那棵**；整合测试窗口不得与编排器活跃期重叠（预检等静默，上限 10min）。
+- **三段式 finish**（feature-branch.mjs `integrateTask`，finish / queue / train 共用）：锁外 rebase → 锁外 testCmd 验证 → 持锁只做「复查基准 tip 与分支 tip 未变 → merge --no-ff → 清理」（秒级）。验证期间基准被推进 = 验证的不是要合的树，放锁重来（至多 3 次，仍失效回落持锁全量）。两条不变量：**合入的树 == 针对确切基准 tip 验证过的那棵**（单卡 finish 以三道树闸落实：验证前后树相等、持锁落钩前树复查、合并落地树比对——不一致 reset 回合并前基准 tip 并报未合入，与批路径回放同口径）；整合测试窗口不得与编排器活跃期重叠（预检等静默，上限 10min）。
 - **冲突自愈**：预整合 rebase 冲突当场打回 worker——回炉段（冲突文件、基准上动了这些文件的提交、解决步骤）注入下一个 worker 会话，worker 用 `git rebase` 自己解决后照常过门禁；整合阶段的 rebase 冲突与同步后的验证失败同样打回（finish 以退出码 3 / 4 结构化返回，闭环内自动合并不直接留人）。每次记 `merge_rework`，超过 `budget.max_merge_retries`（缺省 2）转 blocked 或留人工。`start` 为仓库打开 `rerere`：同一处冲突按既往解法自动续跑，不计回炉。
 - **合并列车**：并发 drain 下自动合并卡的整合收口到父进程——子进程就绪即退（`merge_ready`，卡暂居 awaiting-human、不等人批示），父进程在**静默点**（无在途子进程）把就绪卡一批整合（`feature-branch.mjs train` → `integrateBatch`：临时集成分支上串行合并、一批只跑一次门禁、回放前复查 tip；冲突卡隔离、红批退回逐张）。在途未清空时只做免验证落钩。父进程整合期间持各卡任务锁（拿不到的卡本轮不带，仍是就绪态），人工 approve 撞上会拿到明确的「另一进程正在驱动」。批验在临时集成分支上进行，先跑一遍 `setupCmd`（同 `start`，按验证命令同款超时收割）。两把锁：现场锁 `.batch.lock` 罩「建现场 → 验证 → 回放」（现场是固定路径、建链与验证在整合锁之外，同一时间只许一个批量整合动它），`.finish.lock` 只罩「复查 → 回放」；回放前连批验现场本身一起复查，回放时逐张比对落钩的树与验证过的树；拿着现场锁期间，建现场、建链、等整合锁之后都复查它的归属（同步操作会让心跳停更，超过陈锁阈值会被别的批接管），被接管就作废重来、次数有界；复查连续失效的逐张回退与 worktree 清理都在放锁之后才跑；rerere 有既往解法的冲突在建链与回放同样续跑。hotfix 卡合并后同样落回合并欠条。就绪卡的整合方不止并发 drain：串行 `drain` 开头与 `autoapprove` sweep（持调度锁 = 没有 drain 在跑）经 `resumeLeftoverMergeReady` 接续遗留的就绪卡，整合不了的留人（`leaveTrainResultToHuman`）——这两个调用方没有回炉通道。静默点**先整合再派发**：就绪卡尽早合入、分区尽早释放，代价是那一轮门禁期间 worker 空闲。
 - **驱动模型**：并发 drain 是事件驱动的——子进程 exit 回调触发「整合就绪卡 → 派发 → 收官判定」，多次触发串行执行（整合要 await 子进程，期间新的 exit 排队等待，不与整合并发派发）。
@@ -511,7 +529,7 @@ worker 报告 done
 
 **注入面三重防线**：
 1. **内容消毒**：`sanitize()` 把扫描到的文本压平——控制字符删除、空白折叠、命令/模板结构字符（反引号、`<>|;${}`）替换、截断 200 字符——信号内容进任务卡（→ worker prompt）时无法携带指令结构；
-2. **巡检不自动 run**：scan 只生成卡（created_by: scanner），是否 run 由人工决定——注入内容最多躺在 pending 里，永远到不了 worker（例外：`scan --run` 只对机器信号卡（audit/testfail）立即发起闭环，合并仍人工——自动 run 的风险被分级闸门兜住；TODO 类语义信号易误判，仍留人工）；
+2. **巡检不自动 run**：scan 只生成卡（created_by: scanner），是否 run 由人工决定——注入内容最多躺在 pending 里，永远到不了 worker（例外：`scan --run` 只对机器信号卡（audit/testfail）立即发起闭环，合并仍人工——自动 run 的风险被分级闸门兜住；TODO 类语义信号易误判，仍留人工；急停闸与每日预算闸生效时不自动 run，提案留 drafts 等人工/次日）；
 3. **gate 缺省 L3**：巡检卡一律走人工合并闸门。
 
 卡 id 按内容哈希稳定：信号不变 → 重复巡检自然去重；信号变化（新增/修改）→ 新卡。nightly 定时由外部 cron 调用，orchestrator 不引入常驻进程。
@@ -597,6 +615,7 @@ CLI 面（`node .dockmaster/scripts/orchestrator.mjs <cmd>`，完整子命令速
 | `stats` / `follow <task-id>` | 观测汇总 / 跟踪任务时间线 |
 | `release-propose` | 发版提案（盘点 + semver 定档 + CHANGELOG 草稿） |
 | `sail` / `watch` / `nightly` / `schedule` | 自主航行族（见 orch-autonomy.md） |
+| `stop <task-id>` / `stop --all` / `stop --clear` | 急停：单卡 / 全局闸 + 解除（见 §6.2「急停」） |
 
 ---
 
@@ -615,7 +634,7 @@ CLI 面（`node .dockmaster/scripts/orchestrator.mjs <cmd>`，完整子命令速
 实现与运行都必须遵守（与根 AGENTS.md 工作约定一致并扩展）：
 
 1. **受保护端口永远人工**：orchestrator 及其 worker 不得监听、停止、重启 `workflow.json` 中 `protectedPorts` 声明的任何端口（宿主配置，缺省空 = 端口红线不启用）；`policy-worker.mjs` 按该配置拦截。
-2. **发布人工授权制**：默认拦截 worker 执行 `git push`（任何远程）、`git tag`；仅当用户明确授权发版（release.md「代理发布」），以 `AGENTS_ALLOW_RELEASE=1` 前缀放行白名单形态；`npm publish`（本仓不依赖 npm 包，兜底）与白名单外形态永远禁止。合并动作只发生在闸门 approve（人工或分级自动）之后。
+2. **发布人工授权制**：默认拦截 worker 执行 `git push`（任何远程）、`git tag`；仅当用户明确授权发版（release.md「代理发布」），以 `<envPrefix>_ALLOW_RELEASE=1`（缺省前缀 `AGENTS_ALLOW_RELEASE=1`）前缀放行白名单形态——前缀只在非自治会话有效，编排器派发的会话里不得自我授权；`npm publish`（本仓不依赖 npm 包，兜底）与白名单外形态永远禁止。合并动作只发生在闸门 approve（人工或分级自动）之后。
 3. **不破坏 feature-branch 工作流**：orchestrator 复用 `feature-branch.mjs`，不另起分支体系；worker 的所有编辑限定在 worktree 内。
 4. **零第三方依赖**：`.dockmaster/scripts/**` 纯 Node 标准库（frontmatter 手写简易解析，不引 yaml 包）。
 5. **熔断不可关闭**：budget 字段必须有默认值；任务卡显式调大可以，删除字段不允许。

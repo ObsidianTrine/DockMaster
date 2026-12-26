@@ -17,6 +17,9 @@
 //
 // Hook contract（与 guard-base.mjs 一致）：exit 0 = allow；exit 2 = block，stderr 回传模型。
 // 裁决引擎自身抛异常时 exit 2（fail-closed）——以崩溃码退出对 hook runner 是放行。
+// 信任边界加固（2026-12）：畸形事件（非合法 JSON / 非对象 / shell 工具事件缺 tool_input.command）同样
+// exit 2 + 审计；自治会话（sessionIsAutonomous）带会话上下文裁决——zcode worker 以 yolo 运行，
+// 逃生口在它这里必须彻底失效。
 
 import { fileURLToPath } from 'node:url';
 import {
@@ -26,6 +29,8 @@ import {
   scriptsTamperVerdict,
   hookIntegrityVerdict,
   interpreterScriptVerdict,
+  sessionIsAutonomous,
+  SHELL_TOOL_RE,
 } from '../scripts/policy.mjs';
 
 let raw = '';
@@ -34,42 +39,49 @@ for await (const chunk of process.stdin) raw += chunk;
 // stdin 读完再判定（避免提前 exit 让 hook runner 写管道撞 EPIPE）
 if (process.env.ORCH_POLICY_ENFORCE !== '1') process.exit(0);
 
+// 畸形事件：exit 2 + 审计（与 policy-worker / policy-dispatch / guard-base 同口径）；事件原文不进审计
+function malformed(why) {
+  audit({ hook: 'policy-zcode', tool: 'Bash', decision: 'blocked', reason: `事件无法解析（fail-closed）：${why}`, target: `<unparseable hook event, ${raw.length} bytes>` });
+  console.error(`[policy-zcode] 无法评估本次工具调用，已拦截（fail-closed）：${why}\nhook 事件应是含 tool_input.command 的 JSON 对象；若反复出现请检查宿主发出的 hook 事件格式。`);
+  process.exit(2);
+}
+
 let input;
 try {
   input = JSON.parse(raw);
 } catch {
-  process.exit(0); // 无法解析的事件不归我们管
+  malformed('stdin 不是合法 JSON');
 }
-if (input === null || typeof input !== 'object') process.exit(0);
+if (input === null || typeof input !== 'object' || Array.isArray(input)) malformed('事件不是 JSON 对象');
 
-const cmd = String(input.tool_input?.command ?? '');
-if (!cmd) process.exit(0);
+const rawCommand = input.tool_input?.command;
+if (rawCommand === undefined && input.tool_name !== undefined && !SHELL_TOOL_RE.test(String(input.tool_name))) process.exit(0);
+if (typeof rawCommand !== 'string' || !rawCommand.trim()) malformed('shell 工具事件缺 tool_input.command');
+const cmd = rawCommand;
 // 会话 cwd：事件里带（headless spawn 的 hook runner cwd 未必是 worktree 根）
 const sessionCwd = String(input.cwd ?? process.cwd()) || process.cwd();
+const session = { autonomous: sessionIsAutonomous({ cwd: sessionCwd, env: process.env }), sessionCwd };
 
-function block(reason) {
+function block(reason, advice) {
   audit({ hook: 'policy-zcode', tool: 'Bash', decision: 'blocked', reason, target: cmd.slice(0, 200) });
-  console.error(
-    `[policy-zcode] 已拦截：${reason}\n` +
-      `（orchestrator 自治会话红线，与 claude worker 同源；发布类动作永远人工。）`
-  );
+  console.error(`[policy-zcode] 已拦截：${reason}\n${advice ?? ''}\n（orchestrator 自治会话红线，与 claude worker 同源；发布类动作永远人工。）`.replace(/\n\n+/g, '\n'));
   process.exit(2);
 }
 
 let verdict = null;
 try {
-  verdict = evaluateCommand(cmd);
-  if (!verdict || verdict.allowed !== false) verdict = interpreterScriptVerdict(cmd, sessionCwd);
+  verdict = evaluateCommand(cmd, session);
+  if (!verdict || verdict.allowed !== false) verdict = interpreterScriptVerdict(cmd, sessionCwd, undefined, session);
   if (!verdict && triggersScriptExecGuard(cmd)) {
-    verdict = hookIntegrityVerdict(fileURLToPath(import.meta.url), sessionCwd) ?? scriptsTamperVerdict(sessionCwd);
+    verdict = hookIntegrityVerdict(fileURLToPath(import.meta.url), sessionCwd) ?? scriptsTamperVerdict(sessionCwd, session);
   }
 } catch (e) {
   block(`裁决异常（fail-closed）：${e?.message ?? e}`);
 }
 
 if (verdict) {
-  block(verdict.reason);
+  block(verdict.reason, verdict.advice);
 }
 
-audit({ hook: 'policy-zcode', tool: 'Bash', decision: 'allowed', target: cmd.slice(0, 200) });
+audit({ hook: 'policy-zcode', tool: 'Bash', decision: 'allowed', ...(session.autonomous ? { reason: '自治会话' } : {}), target: cmd.slice(0, 200) });
 process.exit(0);

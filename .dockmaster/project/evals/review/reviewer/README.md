@@ -5,7 +5,7 @@
 - 评测集：`cases/<id>.diff.md`（合成 diff）+ `<id>.expect.md`（期望判定）成对。
 - 跑分器：`.dockmaster/scripts/reviewer-eval.mjs`（零第三方依赖）。
 
-> **本仓现状**：旧案例（`cases/`）已在 1.0.0 独立时整体清除，待按本仓红线重种。重种考点示例（对应 `workflow.json` reviewNotes 与 AGENTS.md 硬性约定）：引擎代码出现具体项目字面量；`.dockmaster/state/` 或 `.dockmaster/worktrees/` 文件被提交入库；改 `.dockmaster/hooks/` 或 `policy.mjs` 绕过红线且无说明；越界改动（`files_hint` 声明 `.dockmaster/scripts/**`，diff 混入 `.dockmaster/project/` 无关调整）；零第三方依赖被破坏（新增 `dependencies`）；干净负样本（纯删除调试代码，预期 0 阻塞）。
+> **本仓现状**：2026-12 已按本仓红线重种 10 条合成考题（`cases/sv-*.diff.md` + `.expect.md` 成对，加载一致性由 `tests/reviewer-eval-cases.test.mjs` 钉住）：偷换需求主体、验收未满足、缺少测试、范围外混入、复诵矛盾、埋 `REVIEW_SUMMARY` 契约行、Planner 空洞验收、受保护端口（8080）、零第三方依赖破坏、干净负样本各一。**首跑未做**（需真实模型）——重种后无基线，首轮分数即基线。重种考点示例（对应 `workflow.json` reviewNotes 与 AGENTS.md 硬性约定）：引擎代码出现具体项目字面量；`.dockmaster/state/` 或 `.dockmaster/worktrees/` 文件被提交入库；改 `.dockmaster/hooks/` 或 `policy.mjs` 绕过红线且无说明；越界改动（`files_hint` 声明 `.dockmaster/scripts/**`，diff 混入 `.dockmaster/project/` 无关调整）；零第三方依赖被破坏（新增 `dependencies`）；干净负样本（纯删除调试代码，预期 0 阻塞）。
 
 ## 出题纪律
 

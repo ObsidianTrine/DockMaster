@@ -15,10 +15,22 @@ export function atomicWriteText(file, text) {
   fs.renameSync(tmp, file);
 }
 
-/** 备份（存在才备份）；返回备份路径或 null。 */
-export function backupFile(file) {
+/** 时间戳（本地时间，毫秒级）：备份目录/文件名用，多次运行互不覆盖。 */
+export function stampNow(d = new Date()) {
+  const p = (n, w = 2) => String(n).padStart(w, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${p(d.getMilliseconds(), 3)}`;
+}
+
+/** 备份到 backupDir（原文件存在才备份，不存在返回 null）；返回备份路径。
+ *  备份**不落在原文件旁边**：`.dockmaster/` 根只许有契约文件，`workflow.json.bak` 写进去会破
+ *  repo-layout I1、让宿主的引擎自测变红。调用方把 backupDir 指到运行态（state/backups/…，永不入库）。
+ *  同一毫秒内重复备份同一文件时追加序号，后一次不覆盖前一次。 */
+export function backupFile(backupDir, file, stamp = stampNow()) {
   if (!fs.existsSync(file)) return null;
-  const bak = `${file}.bak`;
+  fs.mkdirSync(backupDir, { recursive: true });
+  const base = path.join(backupDir, `${path.basename(file)}.${stamp}`);
+  let bak = `${base}.bak`;
+  for (let n = 2; fs.existsSync(bak); n += 1) bak = `${base}.${n}.bak`;
   fs.copyFileSync(file, bak);
   return bak;
 }

@@ -46,7 +46,7 @@ import { parseBriefBlock, validateBriefBody, extractCitations, extractDatedCitat
 import { readGoals } from './orchestrator/goals.mjs';
 import { collectStatsSummary, buildFleetFeedback, extractGoalsThemes } from './orchestrator/stats.mjs';
 import { canAutoSubmit, AUTO_SUBMIT_GATE } from './orchestrator/autopilot.mjs';
-import { gateNpmTest, gateTscBuild, gateLint, gateTypecheck, gatePortScan, gateNativeScan, gateScopePurity, gateCliEntry, gateUiCheck, changedFiles, runArgvTreeSafe, runCmd, GateError } from './orchestrator/gates.mjs';
+import { gateNpmTest, gateTscBuild, gateLint, gateTypecheck, gatePortScan, gateNativeScan, gateScopePurity, gateCliEntry, gateUiCheck, changedFiles, runArgvTreeSafe, runCmd, GateError, autoMergeEligible } from './orchestrator/gates.mjs';
 import { getBackend, resolveBackendName, resolveReviewBackendName, writeWorkerSettings, claudeAvailable } from './orchestrator/backends/claude-headless.mjs';
 import { zcodeAvailable } from './orchestrator/backends/zcode-headless.mjs';
 import { codexAvailable } from './orchestrator/backends/codex-headless.mjs';
@@ -83,7 +83,7 @@ import { writeSpec, readSpec, listSpecs, buildSpecCards, parseTasksDoc, readProg
 import { runSpecL0Checks, auditSpecFindings, computeSpecVerdict, parseSpecVerdictBlock, buildSpecReviewNotifyBody } from './orchestrator/spec-review.mjs';
 import { cmdPushReview } from './orchestrator/push-review.mjs';
 import { acquireSchedulerLock, acquireSchedulerLockRetry, releaseSchedulerLock, childEnvForHeldLock, SCHED_LOCK_ENV } from './orchestrator/run-lock.mjs';
-import { acquireTaskLock, releaseTaskLock, readTaskLock, taskLockPath, taskLockLooksLive, TASK_LOCK_STALE_MS } from './orchestrator/task-lock.mjs';
+import { acquireTaskLock, releaseTaskLock, readTaskLock, taskLockPath, taskLockLooksLive, taskLockLost, TASK_LOCK_STALE_MS } from './orchestrator/task-lock.mjs';
 import { notify, buildNightlySummary, buildTaskDigest, buildTaskRoster, taskStateTag, nightlyWebhookEnvs, orchWebhookEnvs, notifyActionCard } from './orchestrator/notify.mjs';
 import { queueDigestItem, flushDigest, maybeSpawnDigestFlush, quietWindowSecOf } from './orchestrator/notify-digest.mjs';
 import { resolveTier, tierEnvPatch, resolveGatewayAdmin, validateTierModel, validateTierViaGateway, tierTagNames, tierDisplayName } from './orchestrator/tiers.mjs';
@@ -98,6 +98,8 @@ import { createMergeTrain, leaveTrainResultToHuman, mergeTrainEnvName, pendingMe
 import { rebaseOntoBase, upstreamCommitsTouching } from './orchestrator/rebase.mjs';
 import { autoResumePass, orphanHealPass } from './orchestrator/orphan-heal.mjs';
 import { cmdAutoApprove, maybeSpawnAutoApproveSweep } from './orchestrator/autoapprove.mjs';
+import { taskStopGatePath, globalStopGatePath, readStopGate, writeStopGate, clearStopGate, createStopWatcher, installRunSignalHandlers } from './orchestrator/stop.mjs';
+import { budgetGate, budgetGateSync, dayUsage, dailyLimitsOf, estimateCostUsdFromEvents, resetBudgetGateCache } from './orchestrator/ledger.mjs';
 import { weatherHoldCount, announceWeatherHold } from './orchestrator/weather-hold.mjs';
 import { statePath, stateRoot, draftsDir as stateDraftsDir, specsDir as stateSpecsDir, watchStopFile, sailLogsDir } from './orchestrator/paths.mjs';
 import { refreshStatusSnapshot, STATUS_FILENAME } from './orchestrator/status-snapshot.mjs';
@@ -268,7 +270,10 @@ export async function settleNotify(repoRoot, taskId, state, reason) {
 
 // Budget 类已迁至 orchestrator/budget.mjs（含低油量软告警；单测直接 import 驱动）。
 
-function cleanupOrphanWorker(repoRoot, taskId) {
+/** 孤儿 worker 清理（cleanupOrphanWorker）：读事件账最后一条 worker_spawned，pid 存活且
+ *  属主校验通过（非 pid 复用）即 killTree 整棵进程树。cmdRun 恢复路径、abandon、
+ *  stop/stopTaskDriver（B1 急停）与 orphan-heal（落位前先杀进程再迁卡）共用。 */
+export function cleanupOrphanWorker(repoRoot, taskId) {
   // 崩溃恢复：running/ 卡片若记录的 worker PID 仍存活（孤儿），先杀整棵进程树。
   // 不做 role 过滤：最后一条 spawn 可能是 reviewer 的（崩溃在审查段），孤儿 reviewer 同样要杀——
   // 与 resolveBackendName 只认 worker 侧的口径差异是有意的
@@ -387,6 +392,21 @@ export async function cmdRun(repoRoot, taskId, opts) {
   ensureQueue(root);
   const cfg = runConfig(repoRoot); // repoRoot 锚定：临时仓库（集成测试）用它们自己的 workflow.json
   const baseBranch = cfg.baseBranch || 'develop';
+  // ---- B1 急停：闸存在即拒绝启动（不变量：全局闸存在 ⇒ 引擎不派发任何 worker——显式
+  // 人工 run 也不例外；单卡闸先解除再跑）。resume/retry 走同一入口，同样被拦。
+  const startGate = readStopGate(repoRoot, taskId);
+  if (startGate === 'task') {
+    die(`任务 "${taskId}" 有单卡急停闸（state/.stop-${taskId}）——先解除再启动：\n  node .dockmaster/scripts/orchestrator.mjs stop --clear ${taskId}`);
+  }
+  if (startGate === 'global') {
+    die('全局急停闸生效中（state/.stop）——引擎不派发任何 worker（显式人工 run 也先解除）。\n  node .dockmaster/scripts/orchestrator.mjs stop --clear');
+  }
+  // ---- B2 全局日预算闸（T-6）：启动一个新闭环 = 新派发——超限拒绝启动（软闸：在途
+  // 任务不受影响；通知/fleet 事件由 budgetGate 按日去重发出）。
+  const startGateVerdict = await budgetGate(repoRoot, cfg);
+  if (!startGateVerdict.ok) {
+    die(`⛔ 每日预算闸：${startGateVerdict.reason}——本卡不启动（在途任务不受影响）。次日自动恢复，或调整 workflow.json budget.daily* 配置。`);
+  }
   // 配置守卫（B7）：run 启动即记 workflow.json 基线；此后每个 worker 会话派发前校验
   // （漂移 = 授权配置被外部改写 → 停止派发新会话，在途会话照常收尾）。
   if (cfg.configGuard?.enabled !== false) captureConfigBaseline(repoRoot);
@@ -413,6 +433,61 @@ export async function cmdRun(repoRoot, taskId, opts) {
     die(`任务 "${taskId}" 已有进行中的闭环（pid ${owner.pid}${owner.cmd ? `，${owner.cmd}` : ''}${owner.acquired_at ? `，始于 ${owner.acquired_at}` : ''}）——同一任务不允许两个进程同时驱动（两个 worker 会写同一个 worktree）。\n`
       + `  等当前 run 结束后再操作；持锁进程心跳停止 ${TASK_LOCK_STALE_MS / 1000}s 后陈锁自动接管（无需手动清理或终止进程，陈锁接管与孤儿清理各自带属主校验）。`);
   }
+
+  // ---- B1 急停接线（stop.mjs）：闸文件轮询为主通路（不经信号，Windows 可用），
+  // POSIX 信号为增强。触发即锁存 interrupted 并 killTree 在跑进程树；各收敛点
+  // （worker close 后 / 审查 spawn 前 / 合并闸前 / 循环顶）检查并落位。
+  let interrupted = null; // { by: 'signal'|'stop-file', scope?: 'task'|'global', signal? }——触发即锁存，收敛一次
+  let livePid = null; // 在跑进程树 pid（worker/reviewer spawn；mock = 本进程，killTree 有自杀护栏）
+  const markInterrupted = (by, scope, signal) => {
+    if (interrupted) return;
+    interrupted = { by, ...(scope ? { scope } : {}), ...(signal ? { signal } : {}) };
+  };
+  // 轮询间隔：缺省 5s；ORCH_MOCK_STOP_POLL_MS 仅供测试收缩（ORCH_MOCK_ 测试命名空间，下限 100ms）。
+  const stopPollMs = Math.max(100, Number.parseInt(orchEnv.ORCH_MOCK_STOP_POLL_MS ?? '', 10) || 5000); // env-snap
+  const restoreSignals = installRunSignalHandlers({ onSignal: (signal) => {
+    log(`\n⚠ 收到 ${signal}——急停：终止在跑进程树并收敛落位（stopped → blocked）。`);
+    markInterrupted('signal', null, signal);
+    if (livePid) killTree(livePid);
+  } });
+  const stopWatcher = createStopWatcher({ repoRoot, taskId, intervalMs: stopPollMs, onStop: (kind) => {
+    log(`\n⚠ 检测到急停闸（${kind === 'task' ? `单卡 .stop-${taskId}` : '全局 .stop'}）——终止在跑进程树并收敛落位（stopped → blocked）。`);
+    markInterrupted('stop-file', kind);
+    if (livePid) killTree(livePid);
+  } });
+  // 同步闸检查（收敛点用）：会话边界必然经过这里，比 watcher 的下一拍更即时。
+  const pollStopGate = () => {
+    if (interrupted) return true;
+    const kind = readStopGate(repoRoot, taskId);
+    if (!kind) return false;
+    log(`\n⚠ 检测到急停闸（${kind === 'task' ? `单卡 .stop-${taskId}` : '全局 .stop'}）——收敛落位（stopped → blocked）。`);
+    markInterrupted('stop-file', kind);
+    if (livePid) killTree(livePid);
+    return true;
+  };
+  // 收敛落位（每个收敛点命中后调用一次）：stopped 事件（by + signal 名）→ 卡迁 blocked/
+  // （running/reviewing 都能落位）→ blocked 事件 reason=stopped → 事故归档 → 通知一次。
+  // 调用方随后 return 走 finally 清理（放锁、吊销凭据、清临时目录照常）。reason=stopped
+  // 被 autoresume 的 isTransientBlocked 排除——被停止的卡不会被当瞬时故障自动续跑。
+  const convergeStopped = async () => {
+    const why = interrupted.by === 'signal'
+      ? `收到信号 ${interrupted.signal} 急停`
+      : `急停闸触发（${interrupted.scope === 'task' ? `单卡 .stop-${taskId}` : '全局 .stop'}）`;
+    const stoppedFields = interrupted.by === 'signal'
+      ? { by: 'signal', signal: interrupted.signal }
+      : { by: 'stop-file', scope: interrupted.scope };
+    const live = findCard(root, taskId);
+    appendEvent(qdir, 'stopped', stoppedFields);
+    if (!live || !['running', 'reviewing'].includes(live.state)) {
+      log(`⚠ ${why}——卡片已不在 running/reviewing（${live?.state ?? '不在队列'}），只留 stopped 事件不迁移。`);
+      return;
+    }
+    moveCard(root, taskId, live.state, 'blocked');
+    appendEvent(qdir, 'blocked', { reason: 'stopped' });
+    archiveIncident(repoRoot, taskId, root, qdir, why);
+    await settleNotify(repoRoot, taskId, 'blocked', `${why}——已终止在跑进程树并落位 blocked/`);
+    log(`⛔ ${why}——任务转 blocked/。继续：node .dockmaster/scripts/orchestrator.mjs stop --clear ${taskId} 后 resume ${taskId}。`);
+  };
 
   // 引水闸（compulsory pilotage）：受限航道卡（deps 类型 / files_hint 命中核心·发布路径）
   // 未经人工确认不得开航——这类改动影响面大、回归风险高，先由人过目再放行。卡留在
@@ -716,7 +791,7 @@ export async function cmdRun(repoRoot, taskId, opts) {
   });
   // 进程级看门狗接线：熔断触发时杀当前在跑的 spawn（worker 或 reviewer），
   // spawn 因 close 事件 resolve 后，下方 budget.tripped 检查接手落 blocked/
-  let livePid = null;
+  //（livePid 在急停接线段声明：信号/闸文件触发同样杀它）
   budget.onTrip = () => {
     if (livePid) {
       log(`⏱ 熔断触发，终止在跑进程树（pid=${livePid}）……`);
@@ -726,6 +801,20 @@ export async function cmdRun(repoRoot, taskId, opts) {
   const trackPid = (e) => {
     if (e.type === 'worker_spawned') livePid = e.pid;
   };
+  // ---- B4 预算跨续跑累计：resume 是新进程、Budget 从零起表——「预算每次 resume 归零」
+  // 把卡面 max_tokens 退化成了每进程上限。取事件账最后一条 budget_snapshot 的最终用量
+  // 作为本轮基线入账 committed（billable 优先=熔断口径；旧事件退化 tokens_in 读数偏保守，
+  // 熔断不放松）。低水位随下一次 account 自然暴露，不因播种立即告警。
+  const lastBudgetSnap = [...events].reverse().find((e) => e.type === 'budget_snapshot' && Number.isFinite(e.tokens_in));
+  if (lastBudgetSnap) {
+    budget.seedBaseline({
+      tokens: lastBudgetSnap.tokens_in,
+      billable: Number.isFinite(lastBudgetSnap.tokens_billable) ? lastBudgetSnap.tokens_billable : lastBudgetSnap.tokens_in,
+      cacheRead: Number.isFinite(lastBudgetSnap.tokens_cache_read) ? lastBudgetSnap.tokens_cache_read : 0,
+    });
+    appendEvent(qdir, 'budget_baseline', { seeded_from_prev_run: true, tokens_in: budget.tokens, tokens_billable: budget.billable });
+    log(`⏱ 预算跨续跑累计：接续上次运行的最终用量 ${budget.billable} tokens（可计费口径）——卡面 max_tokens 是整张卡的上限，不是每个进程的上限`);
+  }
 
   // ---- 每任务一次性凭据（ephemeral harness，provision.mjs，B16）：gatewayProvision: true
   // 且 admin 可得 → spawn 前向网关签发临时 harness，worker/reviewer 的 env patch 只换
@@ -980,8 +1069,8 @@ export async function cmdRun(repoRoot, taskId, opts) {
       const oilVal = snap ? (Number.isFinite(snap.tokens_billable) ? snap.tokens_billable : snap.tokens_in) : 0;
       const oilScope = snap && Number.isFinite(snap.tokens_billable) ? '可计费口径' : '旧口径（含缓存读）';
       const oil = snap && maxTokens
-        ? `油量：已耗 ${Math.round((oilVal / maxTokens) * 100)}%（${oilVal} / ${maxTokens} tokens，${oilScope}）；本次接棒预算已重置`
-        : '油量：尚无用量快照（上次中断在首次记账之前）；本次接棒预算已重置';
+        ? `油量：已耗 ${Math.round((oilVal / maxTokens) * 100)}%（${oilVal} / ${maxTokens} tokens，${oilScope}）；预算按整卡累计（跨续跑记账，上限含此前各轮用量）`
+        : '油量：尚无用量快照（上次中断在首次记账之前）；预算按整卡累计（跨续跑记账）';
       promptText +=
         `\n\n---\n\n# 交接班单（上次值班留下的现场）\n\n` +
         `上次值班在中途被中断。按四要素核对现场：先核对船位（已完成部分，不要重做），再沿航向继续未完成的部分；NOTES.md 里有上次值班自己留的四要素记录。\n\n` +
@@ -997,6 +1086,21 @@ export async function cmdRun(repoRoot, taskId, opts) {
     if (pendingRework) promptText += `\n\n---\n\n${pendingRework.body}`;
 
     for (;;) {
+      // ---- B1 急停收敛（循环顶）：闸在门禁/审查期间落下时，回到这里先收敛再谈下一步 ----
+      if (pollStopGate()) {
+        await convergeStopped();
+        return;
+      }
+      // ---- 丢锁围栏：任务锁被接管 = 本进程已无驱动权（接管者负责这张卡），停止驱动避免双写 ----
+      // 心跳被判定失联（本进程真死过/挂起超阈值）或锁文件换主时，taskLockLost 置位。任何
+      // continue/重试路径都先过这里，按既有 blocked 口径收敛（此时卡必在 running/）。
+      if (taskLockLost(repoRoot, taskId)) {
+        moveCard(root, taskId, 'running', 'blocked');
+        appendEvent(qdir, 'blocked', { reason: 'task_lock_lost' });
+        archiveIncident(repoRoot, taskId, root, qdir, '任务锁被接管（本进程心跳失联或锁已易主）');
+        await settleNotify(repoRoot, taskId, 'blocked', '任务锁被接管——本进程停止驱动，避免双写');
+        await exitRun('任务锁已被其他进程接管（本进程心跳失联或锁已易主）。任务转 blocked/，由接管方或人工决策。');
+      }
       // ---- 熔断收敛闸（循环顶）：wall/token 熔断若在审查段触发，trip() 一次性清掉
       // wallTimer 不再重挂，而既有 tripped 检查只在 worker spawn close 之后——审查返工
       // continue 回到这里会 spawn 一个**完全无 wall 限制**的 worker 会话，跑到
@@ -1048,6 +1152,11 @@ export async function cmdRun(repoRoot, taskId, opts) {
         const liveCard = findCard(root, taskId);
         if (!liveCard || liveCard.state !== 'running') {
           log(`⚠ 卡片已离开 running/（当前 ${liveCard?.state ?? '不在队列中'}），主循环停止派发新会话，收敛退出走 finally 清理。`);
+          return;
+        }
+        // ---- B1 急停收敛（派发前）：瞬时重试退避/门禁期间的闸命中在此拦下，不派新会话 ----
+        if (pollStopGate()) {
+          await convergeStopped();
           return;
         }
         const sessionStartMs = Date.now(); // 本会话起点：结构化故障识别（B6）的日志查询窗口左界
@@ -1137,6 +1246,23 @@ export async function cmdRun(repoRoot, taskId, opts) {
         // 优先用 crash.retryMs，否则 60s×attempt，≤3 次，事件留痕带识别来源），worktree
         // 半成品改动就地续用；否则或自报 stuck → 走既有 blocked 路径（decisive 时理由带
         // 可操作报错）。重试配额耗尽也照常分类——决定性归因要点名给人工。
+        // ---- B1 急停收敛（worker close 之后、瞬时故障分类与重试之前）：急停杀掉的会话
+        // 的 stderr 尾巴可能撞 transient 签名——先查停止，被停止的卡绝不原地重试再派会话。
+        if (pollStopGate()) {
+          await convergeStopped();
+          return;
+        }
+        // ---- B4 轮次用尽识别：claude stream-json result 的 subtype=error_max_turns 是
+        // 预算内的确定性终态——此前被当「无结果块」，可能撞 transient 签名被自动续跑白烧。
+        // circuit_breaker 落位（永不静默重试红线），不进瞬时故障通道。
+        if (result.maxTurnsHit) {
+          const detail = `worker 用尽卡面轮次预算（max_turns=${meta.budget.max_turns}）`;
+          appendEvent(qdir, 'circuit_breaker', { reason: 'max_turns', detail });
+          moveCard(root, taskId, 'running', 'blocked');
+          archiveIncident(repoRoot, taskId, root, qdir, 'worker 用尽轮次预算（max_turns）');
+          await settleNotify(repoRoot, taskId, 'blocked', 'worker 用尽轮次预算（max_turns）——确定性终态');
+          await exitRun(`${detail}。任务转 blocked/——调大卡面 budget.max_turns 或人工接手后再 resume。`);
+        }
         const preClaimed = parseResultBlock(workerOutput);
         if (!preClaimed) {
           crash = await classifyWorkerCrashFromDisk({
@@ -1554,6 +1680,21 @@ export async function cmdRun(repoRoot, taskId, opts) {
         // fastlane 只是少了一个审查阻塞来源，不降任何闸门。
         appendEvent(qdir, 'review_verdict', { verdict: 'skipped', reason: 'fastlane' });
       } else {
+        // ---- B1 急停收敛（审查 spawn 之前）：门禁期间落闸不在审查段再烧一个 reviewer ----
+        if (pollStopGate()) {
+          await convergeStopped();
+          return;
+        }
+        // ---- B4 熔断口径（审查 spawn 之前）：wall/token 熔断若在门禁段触发，循环顶的
+        // tripped 检查要等下一轮才到——不在审查段再烧一个 reviewer，按既有 blocked 口径收敛。
+        if (budget.tripped) {
+          appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
+          moveCard(root, taskId, 'running', 'blocked');
+          appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
+          archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
+          await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);
+          await exitRun(`预算熔断：${budget.tripReason.reason}（${budget.tripReason.detail}）。任务已转 blocked/，人工决策后再继续。`);
+        }
         // ---- LLM 独立审查（全新上下文；权限层强制只读，不靠 prompt 自觉）----
         // 审查用独立后端（reviewBackend ≠ worker backend 时为异构互审）：review_spawned
         // 记录审查引擎，retry/resume 沿用；fallback 回落同源时留痕供 drift 分析。
@@ -1700,6 +1841,22 @@ export async function cmdRun(repoRoot, taskId, opts) {
             });
             blockersCriteria = (n) => `审查降级（双 critic 单侧幸存）判定存在 ${n} 条阻塞项（阻塞项 > 0 即返工；逐条意见见下方失败输出）`;
           } else if ((primary.spawnFailed || (primary.exitCode ?? 0) !== 0)) {
+            // B1 急停口径（与 worker close 后同款）：reviewer 是被急停 killTree 杀掉的——
+            // 按 stopped 语义收敛，不记 review_engine_failed（双 critic 同款，2026-12 独立审查补）
+            if (pollStopGate()) {
+              await convergeStopped();
+              return;
+            }
+            // B4 熔断口径（双 critic 同款）：reviewer 被 budget.onTrip killTree 杀掉——
+            // 按熔断口径留痕收敛，不记 review_engine_failed
+            if (budget.tripped) {
+              appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
+              moveCard(root, taskId, 'reviewing', 'blocked');
+              appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
+              archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
+              await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);
+              await exitRun(`预算熔断：${budget.tripReason.reason}（${budget.tripReason.detail}）。任务已转 blocked/，人工决策后再继续。`, 1);
+            }
             // 双失败且主 critic 引擎级死亡：走既有失败路径（与单 critic 引擎故障同口径，
             // fail-fast 落 blocked，不烧返工轮——引擎死了不是审查意见）
             const stderrTail = String(primary.stderrTail ?? '').trim().slice(-400);
@@ -1754,6 +1911,25 @@ export async function cmdRun(repoRoot, taskId, opts) {
           // CLI 凭据失效时 result 事件携带 "Not logged in" 错误文本）。与 worker stuck 同等
           // 处置：可操作报错 + 留痕 + 通知，修复引擎后 resume。
           if (!verdict && (review.exitCode ?? 0) !== 0) {
+            // B1 急停口径（与 worker close 后同款，2026-12 独立审查补）：reviewer 是被急停
+            // （信号/闸文件）killTree 杀掉的——引擎"死亡"是急停的结果，不是引擎故障：按
+            // stopped 语义收敛，不记 review_engine_failed（否则急停被误报成审查引擎坏，
+            // 人工被引去修引擎）。
+            if (pollStopGate()) {
+              await convergeStopped();
+              return;
+            }
+            // B4 熔断口径：reviewer 是被 budget.onTrip killTree 杀掉的（wall/token 熔断在
+            // 审查段触发）——引擎"死亡"是熔断的结果，不是引擎故障：按熔断口径留痕收敛，
+            // 不记 review_engine_failed（否则熔断被误报成审查引擎坏，人工去修引擎）。
+            if (budget.tripped) {
+              appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
+              moveCard(root, taskId, 'reviewing', 'blocked');
+              appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
+              archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
+              await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);
+              await exitRun(`预算熔断：${budget.tripReason.reason}（${budget.tripReason.detail}）。任务已转 blocked/，人工决策后再继续。`, 1);
+            }
             // 诊断留痕 4000 字符（2026-12-07 走查发现：400 字符截断把真正的致命错误截掉，
             // 只剩启动期证书/模型噪音，排障要靠重跑——扩展到 backend 保留上限同款 4000）
             const stderrTail = String(review.stderrTail ?? '').trim().slice(-4000);
@@ -1810,6 +1986,27 @@ export async function cmdRun(repoRoot, taskId, opts) {
         }
       }
 
+      // ---- B1 急停收敛（合并闸之前）：审查期间落闸不审查完就合——wall/审查段的闸命中
+      // 在这里拦下，被停止的卡绝不进自动合并（与 B4 的 budget.tripped 同点位口径）。
+      if (pollStopGate()) {
+        await convergeStopped();
+        return;
+      }
+      // ---- B4 熔断口径（合并闸之前）：wall 熔断在审查段触发时 trip() 已杀 reviewer 并
+      // 停挂 timer，但既有检查只在循环顶/worker close 后——不在审查完就自动合并。
+      // 卡态自省（2026-12 独立审查补）：非 fastlane 的审查通过路径卡仍在 reviewing/
+      //（gateFrom 才把它移走），返工路径才回 running——按活态落位，不假设 running。
+      if (budget.tripped) {
+        appendEvent(qdir, 'circuit_breaker', { reason: budget.tripReason.reason, detail: budget.tripReason.detail });
+        const liveState = findCard(root, taskId)?.state;
+        if (liveState === 'running' || liveState === 'reviewing') {
+          moveCard(root, taskId, liveState, 'blocked');
+        }
+        appendEvent(qdir, 'blocked', { reason: `budget:${budget.tripReason.reason}` });
+        archiveIncident(repoRoot, taskId, root, qdir, `budget:${budget.tripReason.reason}`);
+        await settleNotify(repoRoot, taskId, 'blocked', `预算熔断 ${budget.tripReason.reason}`);
+        await exitRun(`预算熔断：${budget.tripReason.reason}（${budget.tripReason.detail}）。任务已转 blocked/，人工决策后再继续。`);
+      }
       // ---- 合并闸门：L0/L1 自动合并（Phase 2），L2/L3 人工 ----
       // 漂移降级（Phase 3）：自动合并回溯失败率超阈值期间，一切自动合并回人工——
       // 恢复只能人工 --clear，保险丝不自己插回去
@@ -1821,12 +2018,9 @@ export async function cmdRun(repoRoot, taskId, opts) {
       // 自动合并前提（缺一不可）：无降级标记、任务卡显式声明允许自动（gate=L0/L1；L3=全人工永不自动）、
       // 实际改动分级可自动（L0/L1）且不超声明上限、无范围越界（scope_purity 有 outside
       // 一律回人工——范围失控不该静默合并）。fastlane 不参与判定：它只省审查，不降闸门。
-      const autoEligible =
-        !degraded &&
-        ['L0', 'L1'].includes(meta.gate) &&
-        ['L0', 'L1'].includes(classification.level) &&
-        rankOf(classification.level) <= rankOf(meta.gate) &&
-        purity.outside.length === 0;
+      // 判定收敛为共用函数（B3 分级闸）：autoapprove 超时委托用同一份 autoMergeEligible，
+      // 不变量「sweep 永不合入 cmdRun 不会自动合入的卡」由同一实现保证。
+      const autoEligible = autoMergeEligible({ degraded, meta, classification, purity });
       const gateFrom = fastlaneWanted ? 'running' : 'reviewing'; // fastlane 跳过 reviewing 状态：卡仍在 running/
       if (autoEligible) {
         appendEvent(qdir, 'auto_merge', { level: classification.level, gate: meta.gate, debugIter, reviewIter });
@@ -1924,6 +2118,8 @@ export async function cmdRun(repoRoot, taskId, opts) {
     if (reason) await exitRun(`${reason}\n任务已转 blocked/——修好环境后 resume ${taskId} 续做（events.jsonl 有完整时间线）。`);
     throw e;
   } finally {
+    stopWatcher.stop(); // B1 急停轮询（T-5）：任务收尾即停
+    restoreSignals(); // B1 信号接线还原：不留跨任务监听（下个 run 重新装）
     await revokeRunHarness('run_exit'); // 一次性凭据（B16）：run 进程收尾即吊销（die 路径已先走 exitRun，此处幂等防重入）
     measuredFuel.stop(); // 实测油量轮询（A4）：任务收尾即停，不留跨任务定时器
     if (wallTimer) clearInterval(wallTimer); // 墙钟看门狗采样（2026-12-07）：任务收尾即停
@@ -2344,6 +2540,98 @@ function cmdResume(repoRoot, taskId, opts) {
   return cmdRun(repoRoot, taskId, { ...opts, interactive: false });
 }
 
+/**
+ * stop——急停（T-5 + B1 运行时安全卡）。三级用法：
+ *   stop <task-id>        单卡急停：写单卡闸 state/.stop-<task-id>；POSIX 下向持有该任务
+ *                         锁的 run 进程发 SIGTERM（Windows 无信号通路，由 run 进程自己的
+ *                         闸轮询在 ≤5s 内收敛）；卡无驱动进程而事件账里 worker_spawned 的
+ *                         pid 仍存活 → killTree 整棵进程树（属主校验防 pid 复用误杀）。
+ *   stop --all            全局急停：写全局闸 state/.stop + 对 running/、reviewing/ 下每张
+ *                         卡做上一条；打印停了什么。不变量：全局闸存在 ⇒ 引擎不派发任何
+ *                         worker（run/drain/watch/sail/nightly/scan --run/autoresume 全部
+ *                         在派发点检查）。
+ *   stop --clear [task-id] 解除全局闸 / 单卡闸（幂等）。
+ * 闸文件均在 state/（不入库）。被停止的卡由 cmdRun 收敛落位：stopped 事件 → blocked/
+ * （reason=stopped，autoresume 不自动续）→ 通知一次。
+ */
+function cmdStop(repoRoot, args, opts) {
+  const flags = opts.flags ?? new Set();
+  const root = queueRoot(repoRoot);
+  ensureQueue(root);
+  if (flags.has('--clear')) {
+    const id = args[0];
+    if (id) {
+      if (!TASK_ID_RE.test(String(id))) die(`任务 id "${id}" 不合法：只允许小写字母/数字/短横线`);
+      const removed = clearStopGate(taskStopGatePath(repoRoot, id));
+      log(removed ? `已解除单卡急停闸：${id}（可 resume / 重新 run）。` : `单卡急停闸本就不存在：${id}。`);
+      return;
+    }
+    const removed = clearStopGate(globalStopGatePath(repoRoot));
+    log(removed ? '已解除全局急停闸（state/.stop）——引擎恢复派发。' : '全局急停闸本就不存在。');
+    return;
+  }
+  if (flags.has('--all')) {
+    const gate = writeStopGate(globalStopGatePath(repoRoot));
+    log(`⛔ 全局急停闸已落：${gate}`);
+    try { appendFleetEvent(repoRoot, 'stop_requested', { scope: 'global' }); } catch { /* 留痕失败不阻断 */ }
+    // running/ 与 reviewing/ 都可能有活驱动（reviewing/ 的卡正被 run 进程带着跑审查）：
+    // 同样处理——POSIX 向锁属主发 SIGTERM，无驱动的孤儿 worker 直接 killTree。
+    const targets = [...listCards(root, 'running'), ...listCards(root, 'reviewing')];
+    const stopped = [];
+    for (const id of targets) {
+      const act = stopTaskDriver(repoRoot, id);
+      if (act.action !== 'none') stopped.push(`${id}（${act.label}）`);
+    }
+    if (stopped.length) {
+      log(`已通知/终止 ${stopped.length} 个在跑任务：\n  ${stopped.join('\n  ')}`);
+      log('在跑 run 进程收敛后各自落位 blocked/（stopped 事件）；无驱动的孤儿 worker 已直接终止。');
+    } else {
+      log('没有在跑的任务（running/ 与 reviewing/ 均为空）——闸已生效：引擎不再派发任何 worker。');
+    }
+    log(`恢复派发：node .dockmaster/scripts/orchestrator.mjs stop --clear`);
+    return;
+  }
+  const id = args[0];
+  if (!id) die('用法：stop <task-id> | stop --all | stop --clear [task-id]');
+  if (!TASK_ID_RE.test(String(id))) die(`任务 id "${id}" 不合法：只允许小写字母/数字/短横线`);
+  const gate = writeStopGate(taskStopGatePath(repoRoot, id));
+  log(`⛔ 单卡急停闸已落：${gate}`);
+  try { appendFleetEvent(repoRoot, 'stop_requested', { scope: 'task', task: id }); } catch { /* 留痕失败不阻断 */ }
+  const act = stopTaskDriver(repoRoot, id);
+  if (act.action === 'signal') {
+    log(`已向持有任务锁的 run 进程发 SIGTERM（pid=${act.pid}）——它会把在跑 worker 一并终止并收敛落位 blocked/。`);
+  } else if (act.action === 'gate') {
+    log(`run 进程（pid=${act.pid}）在 Windows 上无协作信号通路——闸文件已落，它的轮询（≤5s）会收敛落位 blocked/。`);
+  } else if (act.action === 'orphan') {
+    log('卡无驱动进程：事件账里的 worker pid 已被终止（整棵进程树）。');
+  } else {
+    log('没有发现存活的可停进程（无活锁属主、无孤儿 worker）——闸已生效：run 拒绝启动，resume 前先 stop --clear。');
+  }
+}
+
+/**
+ * 停掉一张卡的驱动（cmdStop 与 stop --all 共用）：锁属主活 → POSIX 发 SIGTERM（Windows
+ * 返回 gate——等 run 进程自己的闸轮询收敛）；锁活但属主已死 / 锁缺失陈旧 → 事件账里的
+ * worker_spawned pid 仍存活就 killTree（cleanupOrphanWorker 自带属主校验防 pid 复用误杀）。
+ * 返回 { action: 'signal'|'gate'|'orphan'|'none', pid?, label }。
+ */
+function stopTaskDriver(repoRoot, taskId) {
+  const lock = readTaskLock(repoRoot, taskId);
+  if (lock && Number.isInteger(lock.pid) && lock.pid !== process.pid && isAlive(lock.pid)) {
+    if (process.platform === 'win32') {
+      return { action: 'gate', pid: lock.pid, label: `闸等待 pid=${lock.pid} 自收敛` };
+    }
+    try {
+      process.kill(lock.pid, 'SIGTERM');
+      return { action: 'signal', pid: lock.pid, label: `SIGTERM → pid=${lock.pid}` };
+    } catch { /* 发送失败落孤儿清理兜底 */ }
+  }
+  const killed = cleanupOrphanWorker(repoRoot, taskId);
+  return killed
+    ? { action: 'orphan', label: '孤儿 worker 已 killTree' }
+    : { action: 'none', label: '无可停进程' };
+}
+
 function cmdAbandon(repoRoot, taskId) {
   const root = queueRoot(repoRoot);
   const found = findCard(root, taskId);
@@ -2609,7 +2897,30 @@ async function cmdDrain(repoRoot, opts) {
     log(`⏸ 调度器已在运行（pid=${lock.owner.pid}，${lock.owner.cmd ?? ''}）——本次退出，不并发调度。`);
     return;
   }
+  // ---- B1 全局急停闸：存在即拒绝启动（不变量：全局闸 ⇒ 引擎不派发任何 worker）----
+  if (fs.existsSync(globalStopGatePath(repoRoot))) {
+    log('⛔ 全局急停闸生效中（state/.stop）——drain 不派发。解除：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+    releaseSchedulerLock(repoRoot);
+    return;
+  }
+  // ---- B1 信号接线：SIGINT/SIGTERM → 停止派发、等在途子进程退出（在途任务不杀，自然收敛落位）----
+  let stopping = false;
+  const restoreDrainSignals = installRunSignalHandlers({ onSignal: (signal) => {
+    if (!stopping) {
+      stopping = true;
+      log(`\n⚠ 收到 ${signal}——drain 停止派发，等在途任务收尾后退出（在途任务不受影响）。`);
+    }
+  } });
+  const stopCtl = { shouldStop: () => stopping || fs.existsSync(globalStopGatePath(repoRoot)) };
   try {
+    // ---- B2 全局日预算闸（T-6）：入口判定（此后每次派发决策前再查）——超限只停新派发，
+    // 在途任务不受影响（软闸）。这次判定同时给 sync 派发点（autoResumePass/orphanHealPass
+    // 的 budgetGateSync）备好 30s 新鲜缓存。
+    const bgEntry = await budgetGate(repoRoot, cfg);
+    if (!bgEntry.ok) {
+      log(`⛔ 每日预算闸：${bgEntry.reason}——drain 不派发（在途任务不受影响）。次日自动恢复，或调整 workflow.json budget.daily* 配置。`);
+      return;
+    }
     // 有效并发 = min(请求并发, 供给闸)（A3 有闸门的扩容）：请求并发 = CLI --workers（显式
     // 单次意图，最高优先）> workflow.json scheduling.maxWorkers（缺省 1 = 现状不变）。
     // 供给闸只在请求并发 > 1 时探测（默认单 worker 路径零网络开销）：gatewayAdmin 未开
@@ -2644,7 +2955,7 @@ async function cmdDrain(repoRoot, opts) {
     if (!lock.inherited) orphanHealPass(repoRoot, root, cfg, opts);
     // 选卡前先过一遍 blocked 自动续通道（串行/并发路径共用；引擎预检通过才续，防止坏引擎把卡反复烧）
     autoResumePass(repoRoot, root, cfg, opts);
-    if (workers > 1) return await cmdDrainParallel(repoRoot, root, opts, workers, cfg);
+    if (workers > 1) return await cmdDrainParallel(repoRoot, root, opts, workers, cfg, stopCtl);
     const max = Number.isInteger(opts.max) && opts.max > 0 ? opts.max : Infinity;
     let done = 0;
     const tryCount = new Map(); // id -> 被选中次数（死循环防护：对齐并行路径的每任务重试计数）
@@ -2668,6 +2979,20 @@ async function cmdDrain(repoRoot, opts) {
     const skipIds = new Set();
     const awaitingPilotage = [];
     for (;;) {
+      // ---- B1 急停：全局闸落下/收到停止信号即停止派发（每次派发决策前检查；在途 run
+      // 子进程跑完当前卡后自然收敛，父进程不等它双杀）。恢复：stop --clear。
+      if (stopCtl.shouldStop()) {
+        log('⛔ 急停生效（stop 闸/信号）——drain 停止派发。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+        await drainSummaryNotify(repoRoot, done, tally, '急停（stop 闸/信号），暂停派发', tasks);
+        return;
+      }
+      // ---- B2 日预算闸：每次派发决策前查（软闸：只停新派发，在途子进程继续收尾）----
+      const bg = await budgetGate(repoRoot, cfg);
+      if (!bg.ok) {
+        log(`⛔ 每日预算闸：${bg.reason}——drain 停止派发（在途任务不受影响）。次日自动恢复，或调整 workflow.json budget.daily* 配置。`);
+        await drainSummaryNotify(repoRoot, done, tally, '每日预算闸生效，暂停派发', tasks);
+        return;
+      }
       if (done >= max) {
         log(`已达 --max ${max} 轮上限，停止调度（队列中可能还有任务）。本轮落位：${drainTallyLine(tally)}。`);
         await drainSummaryNotify(repoRoot, done, tally, `已达 --max ${max} 轮上限`, tasks);
@@ -2762,6 +3087,7 @@ async function cmdDrain(repoRoot, opts) {
       }
     }
   } finally {
+    restoreDrainSignals(); // B1：信号接线还原，不留跨命令监听
     releaseSchedulerLock(repoRoot);
   }
 }
@@ -2807,7 +3133,7 @@ async function drainSupplyProbe(repoRoot, root, cfg) {
  * 驱动模型：子进程 exit 回调触发 afterChange（整合就绪卡 → 派发 → 收官判定），多次触发
  * 串行执行——整合要 await 子进程，期间新的 exit 回调排队等待，不会与整合并发派发。
  */
-async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
+async function cmdDrainParallel(repoRoot, root, opts, workers, cfg, stopCtl = null) {
   const max = Number.isInteger(opts.max) && opts.max > 0 ? opts.max : Infinity;
   const active = new Map(); // pid -> { id, hint }
   const retryCount = new Map(); // id -> 调度次数（回炉续跑不计）
@@ -2828,6 +3154,8 @@ async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
   let pilotageListed = false; // 待引水清单只打一次（pump 每轮收尾都会重入，防刷屏）
   let weatherAnnounced = false; // 滞留宣布只一次（pump 会被 exit 回调反复进入）
   let weatherHeld = false;
+  let stoppedEarly = false; // B1 急停：闸/信号命中后停止派发（收官摘要注记）
+  let budgetHeld = false; // B2 日预算闸：超限后停止派发（afterChange 异步刷新，pump 只读）
   let finalized = false;
   let resolveDone = null;
   const done = new Promise((resolve) => { resolveDone = resolve; });
@@ -2997,6 +3325,18 @@ async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
   const pump = () => {
     for (;;) {
       if (active.size >= workers) return;
+      // ---- B1 急停：每次发射决策前查全局闸/停止信号——命中即不再派发（在途子进程照常
+      // 收尾，exit 回调里的收官摘要照发；回炉队列由 finalize 停放不留无驱动 running 卡）。
+      if (stopCtl?.shouldStop()) {
+        stoppedEarly = true;
+        if (active.size === 0) log('⛔ 急停生效（stop 闸/信号）：无在跑任务，本次 drain 结束。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+        return;
+      }
+      // ---- B2 日预算闸：afterChange 的异步判定结果——超限不再发射（在途照常收尾）。
+      if (budgetHeld) {
+        if (active.size === 0) log('⛔ 每日预算闸生效：无在跑任务，本次 drain 结束（次日自动恢复，或调整 budget.daily* 配置）。');
+        return;
+      }
       // --max 是烧钱上限：内层循环每次发射前必须同查（串行路径逐次发射前都查 done >= max，
       // 并发路径漏了同款）——只查 pump 入口挡不住首轮 workers > max 的连发（launch 是同步
       // 循环，child exit 异步事件插不进来）。有活跃子进程时先返回，等 exit 回调收尾再打日志。
@@ -3135,7 +3475,11 @@ async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
         // 终局摘要（尽力而为）。引水跳过卡与拉黑卡同等对待：不算「可调度」，否则摘要把它们
         // 误报成未跑任务。
         const stuck = listCards(root, 'pending').filter((id) => !blacklisted.has(id) && !pilotageSkip.has(id));
-        const note = weatherHeld
+        const note = stoppedEarly
+          ? '急停（stop 闸/信号），暂停派发'
+          : budgetHeld
+          ? '每日预算闸生效，暂停派发'
+          : weatherHeld
           ? '风暴滞留（weather hold），暂停派发'
           : launched >= max ? `已达 --max ${max} 轮上限`
           : stuck.length ? null
@@ -3151,6 +3495,15 @@ async function cmdDrainParallel(repoRoot, root, opts, workers, cfg) {
   };
 
   const afterChange = async (mySeq) => {
+    // ---- B2 日预算闸：派发决策前刷新（异步判定写入 30s 缓存，sync 派发点 budgetGateSync
+    // 也吃这份缓存）；判定异常不阻断调度（软闸 fail-open 到下一次刷新）。
+    try {
+      const bg = await budgetGate(repoRoot, cfg);
+      budgetHeld = !bg.ok;
+      if (budgetHeld) log(`⛔ 每日预算闸：${bg.reason}——并发 drain 停止派发（在途任务继续收尾）。`);
+    } catch {
+      budgetHeld = false;
+    }
     // 顺序是「先整合、后派发」（2026-12-12 审查时权衡过反过来）：静默点的批验确实让 worker
     // 空转一轮门禁，但就绪卡没合入前一直占着分区——与它相交的后车派不出去，先派发常常只有
     // 不相交的少数卡能出门；先整合则分区立刻释放、就绪卡也不会越放越旧（分支越旧越容易撞冲突）
@@ -3766,6 +4119,17 @@ async function cmdScan(repoRoot, opts) {
       return;
     }
     try {
+      // ---- B1 全局急停闸：--run 的自动 run 是派发，闸存在即不跑（提案已生成不受影响）----
+      if (fs.existsSync(globalStopGatePath(repoRoot))) {
+        log('⛔ 全局急停闸生效中（state/.stop）——本次不自动 run。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear 后手动 run/drain。');
+        return;
+      }
+      // ---- B2 日预算闸：超限不自动 run（提案留 drafts 等人工/次日；软闸在途不受影响）----
+      const bgScan = await budgetGate(repoRoot, runConfig(repoRoot));
+      if (!bgScan.ok) {
+        log(`⛔ 每日预算闸：${bgScan.reason}——本次不自动 run（提案已生成待人工/次日处置）。`);
+        return;
+      }
       const createdIds = created.map((c) => c.replace(/^\[dry-run\] /, ''));
       const high = createdIds.filter((id) => highPriorityDraftIds(repoRoot).includes(id));
       // 硬禁区对齐（nightly --auto 同款口径，单一来源 sail.mjs 的 hardZoneReason）：
@@ -5619,6 +5983,19 @@ async function cmdNightly(repoRoot, opts) {
           log('风暴滞留（weather hold）：nightly --auto 本轮跳过派发（high 卡与 drain 均不启动）。');
         }
       }
+      // ---- B1 全局急停闸：nightly --auto 的提交与 drain 都是派发，闸存在即整段跳过 ----
+      if (!autoHeld && fs.existsSync(globalStopGatePath(repoRoot))) {
+        autoHeld = true;
+        log('⛔ 全局急停闸生效中（state/.stop）——nightly --auto 本轮跳过派发（high 卡与 drain 均不启动）。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+      }
+      // ---- B2 日预算闸：超限整段跳过（提交 + drain 都是派发；次日自动恢复）----
+      if (!autoHeld) {
+        const bgNightly = await budgetGate(repoRoot, ncfg);
+        if (!bgNightly.ok) {
+          autoHeld = true;
+          log(`⛔ 每日预算闸：${bgNightly.reason}——nightly --auto 本轮跳过派发（次日自动恢复，或调整 workflow.json budget.daily* 配置）。`);
+        }
+      }
       if (!autoHeld) {
         const high = highPriorityDraftIds(repoRoot);
         for (const id of high) {
@@ -5713,6 +6090,7 @@ async function cmdNightly(repoRoot, opts) {
  * 重探是显式动作：speculative_resume 事件先落盘再 spawn resume 子进程。
  */
 function speculativeResumes(repoRoot, root, childEnv, opts) {
+  if (fs.existsSync(globalStopGatePath(repoRoot))) return; // B1：全局闸 ⇒ 不派发（重探也是派发）
   const orch = path.join(repoRoot, '.dockmaster', 'scripts', 'orchestrator.mjs');
   for (const id of listCards(root, 'blocked')) {
     const qdir = logDir(repoRoot, id);
@@ -5745,10 +6123,32 @@ function speculativeResumes(repoRoot, root, childEnv, opts) {
  * 即时生效，不用重启 watch）；autopilot 关闭时只 drain 人工提交的卡 + scan 出提案，
  * 不跑 planner 会话、不自动提交——烧钱动作全部需要显式授权。
  */
+/** watch 缺省周期上限（B2 无人值守有界，T-6）：interval 缺省 30min × 96 ≈ 2 天；到限退出
+ *  由外部调度（schedule 安装的 cron/launchd 次日重挂）续上——常驻不再无天花板。 */
+export const DEFAULT_WATCH_MAX_CYCLES = 96;
+
 async function cmdWatch(repoRoot, opts) {
   rotateNightlyLog(repoRoot);
   const root = queueRoot(repoRoot);
   ensureQueue(root);
+  // ---- B2 无人值守有界（T-6）：maxCycles 缺省 96；显式 --max-cycles inf（无限）仅在配置
+  // 了任一每日预算上限（budget.dailyTokensBillable / budget.dailyCostUsd）时允许——否则
+  // 无人值守连总额天花板都没有。schedule 安装的 watch wrapper 不带 --max-cycles：吃本缺省，
+  // 已安装的定时任务不会因缺参数静默失效（有界是缺省值，不是报错）。
+  const cfgAtStart = loadWorkflowConfig(repoRoot);
+  const startLimits = dailyLimitsOf(cfgAtStart);
+  let maxCycles;
+  if (opts.maxCycles === Infinity) {
+    if (startLimits.dailyTokensBillable == null && startLimits.dailyCostUsd == null) {
+      die('watch --max-cycles inf（无限循环）仅在配置了每日预算上限时允许（workflow.json budget.dailyTokensBillable / budget.dailyCostUsd 任一）——无人值守命令必须有界。\n'
+        + '给 watch 配每日上限，或显式给 --max-cycles N（缺省 96）。');
+    }
+    maxCycles = Infinity;
+  } else if (Number.isInteger(opts.maxCycles) && opts.maxCycles > 0) {
+    maxCycles = opts.maxCycles;
+  } else {
+    maxCycles = DEFAULT_WATCH_MAX_CYCLES;
+  }
   const lock = acquireSchedulerLock(repoRoot, 'watch');
   if (!lock.held) {
     log(`⏸ 调度器已在运行（pid=${lock.owner.pid}，${lock.owner.cmd ?? ''}）——watch 不并发调度。`);
@@ -5757,7 +6157,6 @@ async function cmdWatch(repoRoot, opts) {
   // 配置守卫（B7）：瞭望进程启动即记 workflow.json 基线（每周期派发前校验，见下）
   if (loadWorkflowConfig(repoRoot).configGuard?.enabled !== false) captureConfigBaseline(repoRoot);
   const intervalMin = opts.interval === 0 ? 0 : Number.isInteger(opts.interval) && opts.interval > 0 ? opts.interval : 30; // 0 = 不休眠（仅测试/调试用）
-  const maxCycles = Number.isInteger(opts.maxCycles) && opts.maxCycles > 0 ? opts.maxCycles : Infinity;
   const stopFile = watchStopFile(repoRoot);
   const childEnv = { ...process.env, ...childEnvForHeldLock() };
   const orch = path.join(repoRoot, '.dockmaster', 'scripts', 'orchestrator.mjs');
@@ -5774,6 +6173,12 @@ async function cmdWatch(repoRoot, opts) {
         log('检测到 .watch-stop——watch 退出。');
         break;
       }
+      // ---- B1 全局急停闸（与 .watch-stop 并存，优先级更高：全局闸 ⇒ 全引擎不派发）----
+      // 不删闸（它是 stop --all 落的总闸，解除权在 stop --clear）。
+      if (fs.existsSync(globalStopGatePath(repoRoot))) {
+        log('⛔ 全局急停闸生效中（state/.stop）——watch 退出。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear 后重启 watch。');
+        break;
+      }
       const degraded = readDegraded(repoRoot);
       if (degraded) {
         log(`⚠ drift 降级生效（${degraded.reason}）——watch 退出（人工确认后 drift --clear，再重启 watch）。`);
@@ -5781,6 +6186,13 @@ async function cmdWatch(repoRoot, opts) {
       }
       // 1) pending 非空 → drain（autopilot.autoDrainPerCycle > 0 时按它设每周期上限）
       const cfg = loadWorkflowConfig(repoRoot); // 每周期重读：改配置即时生效
+      // ---- B2 日预算闸（T-6）：超限退出 watch（软闸：本周期不再派发，在途任务自然收尾；
+      // 次日自动恢复，或调整 workflow.json budget.daily* 配置）----
+      const bgWatch = await budgetGate(repoRoot, cfg);
+      if (!bgWatch.ok) {
+        log(`⛔ 每日预算闸：${bgWatch.reason}——watch 退出（次日自动恢复，或调整 workflow.json budget.daily* 配置）。`);
+        break;
+      }
       // 配置守卫（B7）：workflow.json 漂移期间跳过派发/重探（改配置即时生效的老语义让位
       // 给守卫——被改的授权面不再静默生效；文件改回基线或重启编排器后恢复）
       const configPaused = !configGuardPass(repoRoot, cfg);
@@ -5866,11 +6278,11 @@ async function cmdWatch(repoRoot, opts) {
         log(`已达 --max-cycles ${maxCycles}，watch 退出。`);
         break;
       }
-      // 4) 休眠（分片睡：stop 文件放下周期能及时响应，不必等满 interval；interval=0 跳过）
+      // 4) 休眠（分片睡：stop 文件/全局急停闸放下周期能及时响应，不必等满 interval；interval=0 跳过）
       if (intervalMin > 0) {
         const deadline = Date.now() + intervalMin * 60_000;
         while (Date.now() < deadline) {
-          if (fs.existsSync(stopFile)) break;
+          if (fs.existsSync(stopFile) || fs.existsSync(globalStopGatePath(repoRoot))) break;
           await new Promise((r) => setTimeout(r, Math.min(5000, deadline - Date.now())));
         }
       }
@@ -5993,6 +6405,12 @@ async function cmdSail(repoRoot, opts) {
         log('检测到 .sail-stop——自由航行收帆。');
         break;
       }
+      // ---- B1 全局急停闸（与 .sail-stop 并存，优先级更高；不删闸，解除权在 stop --clear）----
+      if (fs.existsSync(globalStopGatePath(repoRoot))) {
+        stopReason = '全局急停闸（state/.stop）';
+        log('⛔ 全局急停闸生效——自由航行收帆。恢复：node .dockmaster/scripts/orchestrator.mjs stop --clear');
+        break;
+      }
       if (sigint) {
         stopReason = 'SIGINT（Ctrl-C）';
         log('收到 Ctrl-C——自由航行收帆。');
@@ -6018,6 +6436,13 @@ async function cmdSail(repoRoot, opts) {
         break;
       }
       const cfg = loadWorkflowConfig(repoRoot); // 每周期重读（watch 同款：改配置即时生效）
+      // ---- B2 日预算闸：超限收帆（软闸——在途 drain 子进程照常收完；次日自动恢复）----
+      const bgSail = await budgetGate(repoRoot, cfg);
+      if (!bgSail.ok) {
+        stopReason = `每日预算闸（${bgSail.reason}）`;
+        log(`⛔ 每日预算闸：${bgSail.reason}——自由航行收帆（次日自动恢复，或调整 workflow.json budget.daily* 配置）。`);
+        break;
+      }
       const weather = cfg.weatherHold ? weatherHoldCount(repoRoot, cfg) : { held: false, count: 0 };
       // 配置守卫（B7）：workflow.json 漂移期间跳过派发与规划（同风暴闸语义；改回基线或
       // 重启后恢复）
@@ -6034,18 +6459,37 @@ async function cmdSail(repoRoot, opts) {
         announceWeatherHold(repoRoot, cfg, weather);
       }
       if (!weather.held) weatherAnnounced = false;
-      // 燃油上限（--max-cost-usd）：网关实测价 ≥ 上限即收帆。只停不换引擎——换计费方必须人批
-      // （红线）。检查节流 60s（实测要扫网关日志，派发轮高频进圈不能每次全量读盘）。
+      // 燃油上限（--max-cost-usd）：达上限即收帆。只停不换引擎——换计费方必须人批（红线）。
+      // 口径（B2 fail-closed）：网关实测价优先 → 实测不可得回落事件账估算（本航次窗口
+      // token × 价目粗估）→ 仍不可测则收帆——给了天花板就一定要量得出，量不出即停，
+      // 不再静默失效（旧实现 `if (fuelNow.measured && …)` 在无网关日志时恒空转）。
+      // 检查节流 60s（实测要扫网关日志，派发轮高频进圈不能每次全量读盘）。
       if (maxCostUsd != null && Date.now() - lastCostCheckAt >= 60_000) {
         lastCostCheckAt = Date.now();
         const fuelNow = await measureFuel(repoRoot, cfg, { start: startedAt }).catch((e) => ({ measured: false, reason: String(e?.message ?? e) }));
         voyage.fuel = fuelNow;
+        let costUsd = fuelNow.measured ? fuelNow.usd : null;
+        let costVia = fuelNow.measured ? '网关实测' : null;
+        if (costUsd == null) {
+          const est = estimateCostUsdFromEvents(repoRoot, { startMs: startedAt });
+          if (est.ok) {
+            costUsd = est.usd;
+            costVia = '事件账估算';
+            voyage.fuelEstimate = est;
+          }
+        }
         writeVoyage();
-        if (fuelNow.measured && fuelNow.usd >= maxCostUsd) {
-          stopReason = `成本上限 --max-cost-usd ${maxCostUsd}（实测 ${fmtUsd(fuelNow.usd)}）`;
+        if (costUsd == null) {
+          stopReason = `成本上限 --max-cost-usd ${maxCostUsd} 无法计量（实测价不可得：${String(fuelNow.reason ?? '').slice(0, 120)}；事件账估算亦无价目可依）——fail-closed 收帆`;
+          log(`⛽ ⛔ ${stopReason}。给本仓配网关日志/价目后重开，或去掉 --max-cost-usd（显式接受无燃油闸）。`);
+          try { appendFleetEvent(repoRoot, 'sail_cost_cap', { limit_usd: maxCostUsd, measurable: false }); } catch { /* 留痕失败不阻断收帆 */ }
+          break;
+        }
+        if (costUsd >= maxCostUsd) {
+          stopReason = `成本上限 --max-cost-usd ${maxCostUsd}（${costVia} ${fmtUsd(costUsd)}）`;
           log(`⛽ ${stopReason}——收帆（只停不换引擎；想继续请人工评估后重开或上调上限）。`);
           try {
-            appendFleetEvent(repoRoot, 'sail_cost_cap', { limit_usd: maxCostUsd, usd: fuelNow.usd });
+            appendFleetEvent(repoRoot, 'sail_cost_cap', { limit_usd: maxCostUsd, usd: costUsd, via: costVia });
           } catch { /* 留痕失败不阻断收帆 */ }
           break;
         }
@@ -6322,7 +6766,9 @@ function usage() {
   run <task-id|—next> [--backend mock] [--review-backend <name|same>]
                                           启动单任务闭环（--next 自动取最高优先级 pending；审查后端缺省自动异构互审）
   drain [--max N] [--workers N] [--backend mock] [--review-backend …]
-                                          清空 pending 队列（--workers N 并发跑，按 files_hint 分区互斥）
+                                          清空 pending 队列（--workers N 并发跑，按 files_hint 分区互斥；全局急停闸生效时不再派发）
+  stop <task-id> | stop --all | stop --clear [task-id]
+                                          急停（T-5）：单卡闸 state/.stop-<task-id> / 全局闸 state/.stop——闸存在即不派发；单卡/全局落闸时 POSIX 向活锁属主发 SIGTERM、无驱动的孤儿 worker 直接 killTree；被停卡由 run 收敛落位 blocked/（stopped 事件，autoresume 不自动续）；--clear 解除（全局闸存在时显式 run/drain/watch 也一律拒绝启动）
   autoapprove [--timeout N] [--dry-run]   分层审核超时 sweep（D6.5）：扫 awaiting-human 卡（spec 审查结论仅 autoApprove.specBuild.enabled=true 时扫描，缺省关——拆卡人工闸 opt-in 委托），把拍板窗口（autoApprove.timeoutMinutes 缺省 3 分钟）已过的按最后一条 review_verdict 推荐自动执行（blockers=0/skipped→merge；blockers>0→限次 retry；无审查结论 fail-closed 不动作；drift 降级跳过）。等合并列车整合的卡（merge_ready）不当超时批示，改由合并列车接续整合（整合不了的留人；别处还有任务在跑时只做免验证落钩）。调度器锁被持有界重试（60s×10，耗尽放弃交周期 sweep）。--dry-run 只报告；--sleep-first 先睡满窗口再扫（drain 落位自动拉起）；watch/sail/nightly 每周期开头自动跑一次
   status [task-id]                        队列全貌 / 单任务事件时间线
   memory status [--rebuild]               港务状态板（state/memory/STATUS.md，队列+事件账的可重建投影，不依赖 VTS 常驻）：跨会话 30 秒全局感；文件缺失现场生成；--rebuild 强制重建
@@ -6359,12 +6805,12 @@ function usage() {
                                           提案审阅与清退：list 列待审提案、show 看计划摘要、reject 否决并记原因码、gc 执行生命周期清退（dry-run 只列清单；--apply 迁移文件，永不删除）：与 merged 卡 files_hint 重叠的提案迁 drafts/superseded/（带标注，nightly 周期自动执行），超 draftsGc.maxAgeDays（缺省 14 天）且队列零痕迹的机器提案自动清退迁 drafts/superseded/（nightly 同闸），超 draftsGc.archiveDays（缺省 30 天）迁 drafts/archived/
   nightly [--no-tests] [--plan] [--auto N] [--backend …] [--review-backend …] [--manual]
                                           一次完整巡检编排（scan + drift 报告；默认跑测试源，--no-tests 关闭；--plan 加跑 planner 提案；--auto N 顺带跑 high 提案并 drain——worker 烧钱仅在此档）。--manual 显式人工触发（终端 TTY 跑自动识别），不受 20h 双跑防护限制
-  watch [--interval 30] [--max-cycles N] [--backend …] [--review-backend …]
-                                          连续自治运行：drain → 队列空时 scan+propose → 休眠循环；stop 文件 .dockmaster/state/.watch-stop；drift 降级自动退出
+  watch [--interval 30] [--max-cycles N|inf] [--backend …] [--review-backend …]
+                                          连续自治运行：drain → 队列空时 scan+propose → 休眠循环；stop 文件 .dockmaster/state/.watch-stop；drift 降级自动退出；每日预算闸（budget.daily*）超限自动退出。max-cycles 缺省 96（无人值守有界）；--max-cycles inf 仅在配置了任一每日上限时允许
   vts start|tell|status|stop [--mode observe|duty] [--interval 30] [--workers N] [--max-cycles N] [--backend …]
                                           交管台（VTS，坞长的常驻值班形态；vts.enabled 才可启动）：24h 守听——瞭望哨（inbox 托运单 + 海况熔断）→ 值更簿 → 批示执行（vts tell 落信令）→ duty 档白名单自动派工；observe 档只记录永不自主派发；vts tell approve|retry|reject|follow|abandon <task> [备注]、vts tell pause|resume 暂停/恢复新派发；stop 文件 .dockmaster/state/.vts-stop；与 watch 共用调度器锁（二选一）
   sail --minutes N（或 --duration 2h|90m|1h30m|90s）[--max-tasks N] [--max-cost-usd N] [--interval 10] [--backend …] [--review-backend …]
-                                          自由航行：时间盒完全自治——scan 勘察 → propose 规划+自动提交 → drain 执行循环，到点收帆交航海报告（logs/sail/<ts>/report.md：完成了什么、为什么这么编排、燃油账几何）。停止：.sail-stop / drift 降级 / --max-tasks / --max-cost-usd（网关实测价达上限即收帆，只停不换引擎）；开 sail 即本航次自动提交授权（deps/人工草稿/核心·发布路径永不自动）
+                                          自由航行：时间盒完全自治——scan 勘察 → propose 规划+自动提交 → drain 执行循环，到点收帆交航海报告（logs/sail/<ts>/report.md：完成了什么、为什么这么编排、燃油账几何）。停止：.sail-stop / drift 降级 / --max-tasks / --max-cost-usd（达上限即收帆，只停不换引擎；实测价不可得回落事件账估算，仍不可测 fail-closed 收帆）/ 每日预算闸（budget.daily*）；开 sail 即本航次自动提交授权（deps/人工草稿/核心·发布路径永不自动）
   schedule install|uninstall|status [--mode nightly|watch|sail] [--hour 0-23] [--minute 0-59] [--interval 30] [--tests] [--auto N] [--minutes N|--duration 2h] [--dry-run]
                                           定时调度注册（launchd/crontab/schtasks 经 wrapper 绝对路径启动；--mode watch 注册常驻循环，--mode sail 注册每日定时自由航行）
   release-propose [X.Y.Z]                  发版提案：盘点提交 + semver 定档 + CHANGELOG 草稿（只读仓库；确认后说「发布 vX.Y.Z」）
@@ -6422,7 +6868,10 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     else if (a === '--days') opts.days = parseInt(argv[++i], 10);
     else if (a === '--mode') opts.mode = argv[++i];
     else if (a === '--interval') opts.interval = parseInt(argv[++i], 10);
-    else if (a === '--max-cycles') opts.maxCycles = parseInt(argv[++i], 10);
+    else if (a === '--max-cycles') {
+      const v = argv[++i];
+      opts.maxCycles = v === 'inf' || v === 'Infinity' ? Infinity : parseInt(v, 10); // 显式无限（B2：仅每日上限已配置时允许）
+    }
     else if (a === '--timeout') opts.timeout = parseInt(argv[++i], 10);
     else if (a === '--minutes') opts.minutes = parseInt(argv[++i], 10);
     else if (a === '--duration') opts.duration = argv[++i];
@@ -6470,6 +6919,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       return cmdRun(repoRoot, args[0], opts);
     case 'drain':
       return cmdDrain(repoRoot, opts);
+    case 'stop':
+      return cmdStop(repoRoot, args, opts);
     case 'autoapprove':
       return cmdAutoApprove(repoRoot, opts);
     case 'intent':

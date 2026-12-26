@@ -8,10 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
-import { queueRoot, ensureQueue, listCards, findCard, mergeReadyDecision } from './queue.mjs';
+import { queueRoot, ensureQueue, listCards, findCard, parseCard, mergeReadyDecision } from './queue.mjs';
 import { appendEvent, readEvents, logDir } from './events.mjs';
 import { loadWorkflowConfig, displayProjectName } from '../workflow-config.mjs';
 import { readDegraded } from './drift.mjs';
+import { autoMergeEligible } from './gates.mjs';
 import { acquireSchedulerLockRetry, releaseSchedulerLock, SCHED_LOCK_ENV } from './run-lock.mjs';
 import { listSpecs, specDir } from './spec.mjs';
 import { queueDigestItem, maybeSpawnDigestFlush } from './notify-digest.mjs';
@@ -26,13 +27,20 @@ import { die, log, orchEnv, specIdOfTask, cmdSpecBuild } from '../orchestrator.m
 //
 // L2/L3 卡落 awaiting-human 后人工有拍板窗口（autoApprove.timeoutMinutes，缺省 3 分钟）；
 // 超时未批示的卡由本 sweep 按最后一条 review_verdict 的推荐自动执行：
-//   blockers===0 / verdict==='skipped'（fastlane）→ 自动合并（doApprove source='auto'）
+//   blockers===0 → 过自动合并资格复核（B3 分级闸：与 cmdRun 合并闸门共用 autoMergeEligible，
+//                 分类/纯度取事件账最后一条 change_classification / scope_purity gate_result）
+//                 通过才自动合并（doApprove source='auto'）
 //   blockers>0 → 自动返工（doRetry），每卡限 autoApprove.maxAutoRetry 次，超限留人
-//   无 review_verdict / 最后是 review_engine_failed / blockers 不可解析 → fail-closed 不动作
+//   无 review_verdict / verdict==='skipped'（fastlane 不再凭「审查跳过」委托合并）/ 最后是
+//   review_engine_failed / blockers 不可解析 → fail-closed 不动作
+//   推荐合并但资格不符（分级超上限、gate=L3、范围越界等）→ 只升级提醒不批准：
+//   autoapprove_escalated 事件（去重）+ 通报「仍在等人工批示」
 // 红线（不可关闭）：① feature 提案的 intake 自动提交拒绝逻辑零改动；② drift 降级期间
 // sweep 整体跳过（恢复只能人工 drift --clear）；③ blockers>0 的卡永不自动合并，只返工；
 // ④ 没有审查结论的卡超时也绝不合并；⑤ scope_outside（范围失控）落位的卡超时也绝不
-// 自动批示——范围失控不该静默合并（与合并闸门同一条不变量），留人工拍板。
+// 自动批示——范围失控不该静默合并（与合并闸门同一条不变量），留人工拍板；
+// ⑥ 超时委托合并的资格判定与 cmdRun 合并闸门是同一份实现（autoMergeEligible）——
+// sweep 永不合入 cmdRun 不会自动合入的卡；分类/纯度记录缺失一律 fail-closed 不动作。
 // spec 环节 opt-in（2026-11-11 巡航修复：86cb8b3 曾把缺省开等效关掉 D1.5「拆卡人工闸」
 // ——拆卡进真实施工，委托必须显式开启）：autoApprove.specBuild.enabled=true 才扫描规格，
 // review-verdict.json 结论 approve_to_build 且超时且未 build 过的规格按推荐自动拆卡；
@@ -53,13 +61,23 @@ function lastReviewVerdictEvent(events) {
   return null;
 }
 
-/** 审查结论 → sweep 推荐动作：'merge' | 'retry' | null（null = fail-closed 不动作）。 */
+/** 审查结论 → sweep 推荐动作：'merge' | 'retry' | null（null = fail-closed 不动作）。
+ *  B3 分级闸：verdict='skipped'（fastlane）不再建议合并——「审查有意跳过」不是合并授权，
+ *  超时委托合并必须另过与 cmdRun 同款的 autoMergeEligible 资格复核。 */
 function recommendFromVerdict(ev) {
   if (!ev) return null;
-  if (ev.verdict === 'skipped') return 'merge'; // fastlane 轻卡：审查有意跳过，非缺结论
+  if (ev.verdict === 'skipped') return null; // fastlane 轻卡：不凭跳过委托，留人工
   if (ev.blockers === 0) return 'merge';
   if (Number.isInteger(ev.blockers) && ev.blockers > 0) return 'retry';
   return null; // blockers 缺失/-1（审查输出无契约块）等同无结论，保守不动作
+}
+
+/** 事件账里最后一条指定 gate 的 gate_result（合并资格复核的原料）；无记录返回 null。 */
+function lastGateResultEvent(events, gate) {
+  for (let i = (events?.length ?? 0) - 1; i >= 0; i--) {
+    if (events[i]?.type === 'gate_result' && events[i]?.gate === gate) return events[i];
+  }
+  return null;
 }
 
 /**
@@ -140,7 +158,7 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
   // 可执行 = 功能开 && 非 dry-run && 无降级；留痕 = 功能开 && 非 dry-run（降级跳过也留痕）
   const act = enabled && !dryRun && !degraded;
   const trace = enabled && !dryRun;
-  const report = { merged: [], retried: [], retryLimit: [], noVerdict: [], waiting: [], scopeOutside: [], conflict: [], verifyFailed: [], specBuilt: [], specWaiting: [], mergeReady: [], trainMerged: [] };
+  const report = { merged: [], retried: [], retryLimit: [], noVerdict: [], waiting: [], scopeOutside: [], conflict: [], verifyFailed: [], specBuilt: [], specWaiting: [], mergeReady: [], trainMerged: [], escalated: [], noEligibility: [] };
   const timeoutMs = timeoutMinutes * 60_000;
   try {
     if (degraded) {
@@ -163,7 +181,8 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
         // 逐卡动作前复查卡位（DM-01）：awaiting-human 清单只在循环入口快照一次，而本轮里
         // 前面的卡可能刚跑完整段 finish / 自动返工——期间这张卡可能已被人工批示。卡不在
         // 闸门 = 已被处理，跳过（不再对它二次批示）。
-        if (findCard(root, taskId)?.state !== 'awaiting-human') {
+        const live = findCard(root, taskId);
+        if (live?.state !== 'awaiting-human') {
           log(`闸门卡 ${taskId} 在本轮 sweep 轮到它之前已离开 awaiting-human/——跳过。`);
           continue;
         }
@@ -172,7 +191,8 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
           continue;
         }
         const qdir = logDir(repoRoot, taskId);
-        const verdict = lastReviewVerdictEvent(readEvents(qdir));
+        const events = readEvents(qdir);
+        const verdict = lastReviewVerdictEvent(events);
         const rec = recommendFromVerdict(verdict);
         if (!verdict || !rec) {
           // 红线④：没有可执行的审查结论——超时也绝不自动动作
@@ -200,6 +220,33 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
           continue;
         }
         if (rec === 'merge') {
+          // 红线⑥（B3 分级闸）：超时委托合并先过与 cmdRun 合并闸门**同一份** autoMergeEligible
+          // 资格复核——分类/纯度取事件账最后一条 change_classification / scope_purity gate_result，
+          // 卡面 gate 取卡 frontmatter；缺记录（含卡读不了）fail-closed 不动作；有记录但资格不符
+          // （分级超上限 / gate=L3 / 范围越界）只升级提醒（autoapprove_escalated，去重）不批准。
+          const clsEv = lastGateResultEvent(events, 'change_classification');
+          const purityEv = lastGateResultEvent(events, 'scope_purity');
+          let cardMeta = null;
+          try { cardMeta = parseCard(fs.readFileSync(live.path, 'utf8'), `${taskId}.md`).meta; } catch { cardMeta = null; }
+          const classification = clsEv ? { level: clsEv.result } : null;
+          const purity = purityEv ? { outside: Array.isArray(purityEv.outside) ? purityEv.outside : [] } : null;
+          const eligible = Boolean(cardMeta && classification && purity
+            && autoMergeEligible({ degraded: false, meta: cardMeta, classification, purity }));
+          if (!eligible) {
+            if (!cardMeta || !clsEv || !purityEv) {
+              report.noEligibility.push(taskId);
+              if (act && !lastEventIs(qdir, 'autoapprove_skipped', 'no_eligibility')) {
+                appendEvent(qdir, 'autoapprove_skipped', { reason: 'no_eligibility' });
+              }
+            } else {
+              report.escalated.push(taskId);
+              if (act && !lastEventIs(qdir, 'autoapprove_escalated')) {
+                appendEvent(qdir, 'autoapprove_escalated', { reason: 'not_eligible', level: classification.level, gate: cardMeta.gate });
+                await notifyAutoApproveAction(repoRoot, cfg, { taskId, state: 'pending', detail: `审查推荐合并但不符合自动合并资格（改动分级 ${classification.level} / gate ${cardMeta.gate}）——仍在等人工批示` });
+              }
+            }
+            continue;
+          }
           report.merged.push(taskId);
           if (!act) continue;
           appendEvent(qdir, 'autoapprove_decision', { decision: 'merge', source: 'timeout', verdict_ts: verdict.ts });
@@ -288,15 +335,17 @@ export async function cmdAutoApprove(repoRoot, opts = {}) {
   if (report.merged.length) log(`  自动合并${acted}：${fmt(report.merged)}`);
   if (report.retried.length) log(`  自动返工${acted}：${fmt(report.retried)}`);
   if (report.retryLimit.length) log(`  返工超限留人：${fmt(report.retryLimit)}`);
-  if (report.noVerdict.length) log(`  fail-closed（无审查结论，不动作）：${fmt(report.noVerdict)}`);
+  if (report.noVerdict.length) log(`  fail-closed（无审查结论/审查跳过，不动作）：${fmt(report.noVerdict)}`);
   if (report.waiting.length) log(`  拍板窗口未过：${fmt(report.waiting)}`);
   if (report.scopeOutside.length) log(`  范围失控留人（scope_outside 不自动批示）：${fmt(report.scopeOutside)}`);
+  if (report.noEligibility.length) log(`  缺分级/纯度记录 fail-closed（不动作）：${fmt(report.noEligibility)}`);
+  if (report.escalated.length) log(`  资格不符只升级提醒（不合入）：${fmt(report.escalated)}`);
   if (report.conflict.length) log(`  rebase 冲突留人：${fmt(report.conflict)}`);
   if (report.verifyFailed.length) log(`  整合验证失败留人：${fmt(report.verifyFailed)}`);
   if (report.mergeReady.length) log(`  等合并列车整合${report.trainMerged.length ? `（已接续合并：${fmt(report.trainMerged)}）` : acted}：${fmt(report.mergeReady)}`);
   if (report.specBuilt.length) log(`  spec 自动拆卡${acted}：${fmt(report.specBuilt)}`);
   if (report.specWaiting.length) log(`  spec 拍板窗口未过：${fmt(report.specWaiting)}`);
-  if (!report.merged.length && !report.retried.length && !report.retryLimit.length && !report.noVerdict.length && !report.waiting.length && !report.scopeOutside.length && !report.conflict.length && !report.verifyFailed.length && !report.mergeReady.length && !report.specBuilt.length && !report.specWaiting.length) {
+  if (!report.merged.length && !report.retried.length && !report.retryLimit.length && !report.noVerdict.length && !report.waiting.length && !report.scopeOutside.length && !report.conflict.length && !report.verifyFailed.length && !report.mergeReady.length && !report.specBuilt.length && !report.specWaiting.length && !report.escalated.length && !report.noEligibility.length) {
     log('  无待批示项。');
   }
   if (dryRun) log('  （dry-run：以上为建议动作，未实际执行）');

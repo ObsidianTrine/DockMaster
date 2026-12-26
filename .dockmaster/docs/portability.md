@@ -44,8 +44,12 @@
 | `release` | `{sectionLang}`：CHANGELOG「未发布」段头词 | 中文「未发布」 |
 | `engineGuard` | 可移植门禁的项目字面量清单 `{bannedLiterals,allowlist}` | 空 |
 
-JSON Schema 在 `.dockmaster/workflow.schema.json`（编辑器补全/校验）；`init doctor` 另做轻量
-类型检查（不引入第三方 schema 校验器）。
+JSON Schema 在 `.dockmaster/workflow.schema.json`（编辑器补全/校验）。配置校验与引擎运行时是同一把尺
+（`loadWorkflowConfig`，不引入第三方 schema 校验器）：**未知顶层键 fail-closed**——拼错的键不会被
+静默忽略，所有引擎命令与 hook 拒绝加载并列出近似键（如 `testComnd（你是不是想写 testCmd？）`）；
+`version` 比引擎支持的新同样拒绝（配置来自更新的引擎，先升级引擎）；嵌套对象里的未知键只告警
+（数据源就是 schema 里声明了 `additionalProperties: false` 的对象节点）。`init doctor` 用同一套校验
+归类：顶层未知键 / `version` 超界 = error，嵌套未知键 = warn。
 
 `engineGuard` 是**项目数据**：旧项目名、旧端口、兼容承诺写在 `workflow.json`，不写进引擎清单。
 `portability-lint` 还会从 `projectName`、`protectedPorts`、`obs.homeDir`、`knownIssuesDoc`
@@ -76,7 +80,7 @@ node .dockmaster/scripts/init.mjs init --defaults # 非交互
 node .dockmaster/scripts/init.mjs profile         # 只看探测结果，不写盘
 node .dockmaster/scripts/init.mjs migrate         # 只补缺失的可移植键
 node .dockmaster/scripts/init.mjs doctor          # 自检（CI 可跑，error 退出 1）
-node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run]
+node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run] [--no-prune] [--skip-doctor]
 ```
 
 `new`（新项目接入）四步闭环：① `project/` 重置为骨架（`templates/project-skeleton/`，
@@ -106,7 +110,8 @@ node .dockmaster/scripts/init.mjs upgrade --from <引擎源> [--dry-run]
 
 - `workflow.json` 已存在：**原样保留**，只补缺失的 `layout/onboardingDocs/productPaths/
   securityScan/ci/knownIssuesDoc/engineGuard`；不自动改命令与红线。
-- `--force`：按问答重建，覆盖前写 `.bak`。
+- `--force`：按问答重建，覆盖前把旧配置备份到 `.dockmaster/state/backups/config/`（运行态，
+  不入库；`.dockmaster/` 根只放契约文件，不出现备份文件）。`migrate` / `upgrade` 补键前的备份同处。
 - 宿主 hook：真源 `.dockmaster/hosts/*.json`，合并式写入，不覆盖用户其他配置。
 - `.gitignore`：只补缺失行，放进托管段，已覆盖则不动。托管清单含运行期目录与 `.zcode/`
   （`.zcode/config.json` 由宿主 ZCode 应用接管改写，默认不入库；想跟踪的团队删除对应行即可，
@@ -121,6 +126,7 @@ node .dockmaster/scripts/portability-lint.mjs           # 引擎代码项目字�
 node .dockmaster/scripts/host-sync.mjs --check          # 宿主注册漂移
 node .dockmaster/scripts/init.mjs doctor          # 上述 + 配置/分支/layout/lock/gitignore
 node .dockmaster/scripts/run-tests.mjs                  # 引擎自测（node:test，零依赖）
+node .dockmaster/scripts/run-tests.mjs --coverage --check  # 跨进程覆盖率棘轮（降即红；基线 .dockmaster/project/coverage-baseline.json）
 ```
 
 `portability-lint` 的基线在 `.dockmaster/portability-baseline.json`，**双向棘轮**：
@@ -139,6 +145,26 @@ node .dockmaster/scripts/run-tests.mjs                  # 引擎自测（node:te
 `engine.lock.json` 漂移默认是 **error**（引擎面只读的机器门禁）：确认 diff 属有意改动后跑
 `node .dockmaster/scripts/init.mjs refresh-lock` 重签；开发期临时放行用
 `AGENTS_ALLOW_LOCK_DRIFT=1`（doctor 降级为 warn）。
+
+漂移报告**点名到文件**：`doctor` 对 missing（锁里有、盘上没有）/ changed（内容与锁不符）/ extra
+（不在锁里）各列清单，每类最多 20 个 + 计数，`--json` 的 `checks[].files` 带完整清单。`extra` 多半是
+引擎旧版本的遗骸（`init upgrade` 按旧锁修剪）或宿主放进引擎目录的自有文件（移出引擎目录或登记进
+`engine-manifest.json`）。
+
+### worker 子进程的环境是白名单
+
+worker / reviewer / researcher 子进程拿到的环境变量是一份白名单：进程 / OS 基础（`PATH`、`HOME`、
+临时目录、Windows 的 `SystemRoot` / `APPDATA` 等）、locale 与终端（`LANG`、`LC_*`、`TZ`、`TERM`、`CI`）、
+网络代理与 CA（`HTTP(S)_PROXY` / `NO_PROXY` 及小写形态、`SSL_CERT_*`、`NODE_EXTRA_CA_CERTS`、
+`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE`）、`XDG_*`，以及各 headless CLI 的认证与定位变量
+（`ANTHROPIC_*` 的凭据 / 路由项、`OPENAI_API_KEY` / `OPENAI_BASE_URL` / `CODEX_HOME`、zcode CLI 的路由与
+provider 配置定位项（`ZCODE_BASE_URL` / `ZCODE_OFFICIAL_ENDPOINT` / `ZCODE_*_PROVIDER_CONFIG_FILE` / `ZAI_*`）、`ORCH_*_CLI`；
+逐项理由见 `scripts/orchestrator/backends/spawn-support.mjs`）。清单之外一律不下传——`SSH_AUTH_SOCK`、
+`GPG_*`、`GITHUB_TOKEN`、`NPM_TOKEN`、`DOCKER_*`、`KUBECONFIG`、各档位 token 的原始变量名都不在其中。
+
+宿主项目自己的工具链若需要别的变量（私服 token、SDK 定位、强制签名用的 `GPG_*`……），写进
+`workflow.json` 的 `worker.envPassthrough`（精确名或 `PREFIX_*`）：**放行 = 把该凭据交给自治 worker**。
+同时每个子进程环境都带 `<envPrefix>_AUTONOMOUS_SESSION=1`，hook 据此判定自治会话。
 
 ## 5. 移植到新项目
 
@@ -172,20 +198,38 @@ unborn HEAD 指向 `develop`，首次提交即落集成分支。显式配置了�
 5. 若项目用网关观测，补 `obs`；不用网关则保持缺失（观测全关）；
 6. 确认画像声明的格式模板已落盘（如根 `.clang-format`）——`init` 会自动补，缺失时 `doctor` 给 warn。
 
-## 6. 升级：当前项目 → 模板 / 模板 → 当前项目
+## 6. 升级：宿主 → 新引擎版本
 
-宿主项目以 Dockmaster 母仓为源升级引擎面：
+宿主项目以 Dockmaster 母仓（任一完整的引擎发行面）为源升级引擎面：
 
 ```bash
 # 在宿主项目根
-node .dockmaster/scripts/init.mjs upgrade --from <Dockmaster 母仓路径> --dry-run
-node .dockmaster/scripts/init.mjs upgrade --from <Dockmaster 母仓路径>
-node .dockmaster/scripts/init.mjs doctor
+node .dockmaster/scripts/init.mjs upgrade --from <Dockmaster 母仓路径> --dry-run   # 只看计划，不落盘
+node .dockmaster/scripts/init.mjs upgrade --from <Dockmaster 母仓路径>             # 执行，结束自动自检
+node .dockmaster/project/gate/test-gate.mjs                                       # 下一步：宿主门禁
 ```
 
-`upgrade` 只覆盖源清单的 `engine.*` 路径；目标的 `project.*` 路径一律跳过。`workflow.json`
-只做增量迁移。升级是**加法**：源清单里已删除的引擎文件不会从目标仓删除——需要清理时按
-`doctor` 的锁漂移报告人工处理。
+`upgrade` 只覆盖源清单的 `engine.*` 路径；目标的 `project.*` 路径一律跳过，`workflow.json`
+只做增量迁移。它是一个**事务**：
+
+1. **预检（不写盘）**：引擎源必须是完整的发行面（自带锁、锁与文件一致，否则拒绝）；版本门——
+   拒绝降级（同版本允许重跑），`descriptorVersion` / `layout.version` 与本仓不同且引擎没有对应
+   迁移步骤时拒绝并说明；
+2. **备份**：将被覆盖/删除的每个文件拷到 `.dockmaster/state/backups/upgrade-<时间戳>/`（运行态，
+   不入库），同目录的 `transaction.json` 记录被覆盖/新建的文件——进程中途被杀也据此恢复；
+3. **暂存并校验**：源文件先落到暂存目录，逐个按引擎源的锁校验 sha256，通过后才碰目标；
+4. **应用 → 用新锁校验 → 落锁**：任一步失败即从备份回滚到升级前并报错，目标不会停在半新半旧。
+
+**修剪**：升级前宿主的 `engine.lock.json`（旧锁）里有、引擎源的锁里没有的文件 = 引擎删掉或改名的
+陈旧文件，默认删除并逐个打印，因此变空的目录一并清理（`--no-prune` 保留；此后它们不在任何锁里，
+只能手工处理）。不在任何锁里的文件**不动**——可能是宿主自有，结尾提示并由 `doctor` 点名。升级后
+宿主引擎面与引擎源的锁一致。
+
+**自检**：升级结束自动跑一次 `doctor`（`--skip-doctor` 跳过）。自检发现 error 不改变升级的退出码
+（事务本身已成功），按提示修复即可——多数是升级前就存在的宿主配置问题。
+
+**回退**：升级前的副本在上述备份目录里（按仓库相对路径存放），把其中文件拷回即回到升级前；
+`upgrade` 本身不做降级。
 
 > 注意：`upgrade` 会复制源项目的引擎文档/测试。跨项目升级前先确认源仓的
 > `engine-manifest.json` 已把项目专属手册放进 `project.docs`，否则会把领域手册带过去。

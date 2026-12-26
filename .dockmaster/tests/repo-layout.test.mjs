@@ -97,3 +97,28 @@ test('I5 引擎面无旧状态面字面量（仅跨组件 marker 契约文件豁
   }
   assert.deepEqual(hits, [], `引擎代码出现旧状态面路径：${hits.join(', ')}`);
 });
+
+test('I6 已跟踪的引擎面文件全部在 engine.lock.json 里（漏登记 = 不进发行包、不受锁保护）', (t) => {
+  let tracked = [];
+  try {
+    tracked = execFileSync('git', ['ls-files', '-z', '.dockmaster'], { cwd: REPO, encoding: 'utf8' }).split('\0').filter(Boolean);
+  } catch {
+    t.skip('非 git 工作树');
+    return;
+  }
+  if (!tracked.length) {
+    t.skip('git 工作树里没有已跟踪的 .dockmaster 文件');
+    return;
+  }
+  // 引擎面 = manifest 自身 + 顶层只读引擎目录（见 docs/repo-layout.md §1）；project/、state/、worktrees/ 与其余契约 JSON 不算。
+  // 点条目与 node_modules 与锁的 walk() 同口径跳过（它们本来就不进锁）。
+  const top = (rel) => rel.split('/')[1];
+  const NON_ENGINE_DIRS = new Set(['project', 'state', 'worktrees']);
+  const skippedByLockWalk = (rel) => rel.split('/').slice(1).some((p) => p.startsWith('.') || p === 'node_modules');
+  const isEngineFace = (rel) => rel === '.dockmaster/engine-manifest.json'
+    || (rel.startsWith('.dockmaster/') && ROOT_DIRS.has(top(rel)) && !NON_ENGINE_DIRS.has(top(rel)));
+  const lock = JSON.parse(fs.readFileSync(path.join(AGENTS, 'engine.lock.json'), 'utf8'));
+  const locked = new Set(Object.keys(lock.files ?? {}));
+  const unlocked = tracked.filter(isEngineFace).filter((rel) => !skippedByLockWalk(rel) && !locked.has(rel));
+  assert.deepEqual(unlocked, [], `以下引擎面文件已跟踪却不在锁里（engine-manifest.json 漏登记，改后未 refresh-lock）：\n${unlocked.join('\n')}`);
+});

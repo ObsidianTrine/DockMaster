@@ -140,6 +140,20 @@ node .dockmaster/scripts/run-tests.mjs                  # 引擎自测（node:te
 `node .dockmaster/scripts/init.mjs refresh-lock` 重签；开发期临时放行用
 `AGENTS_ALLOW_LOCK_DRIFT=1`（doctor 降级为 warn）。
 
+### worker 子进程的环境是白名单
+
+worker / reviewer / researcher 子进程拿到的环境变量是一份白名单：进程 / OS 基础（`PATH`、`HOME`、
+临时目录、Windows 的 `SystemRoot` / `APPDATA` 等）、locale 与终端（`LANG`、`LC_*`、`TZ`、`TERM`、`CI`）、
+网络代理与 CA（`HTTP(S)_PROXY` / `NO_PROXY` 及小写形态、`SSL_CERT_*`、`NODE_EXTRA_CA_CERTS`、
+`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE`）、`XDG_*`，以及各 headless CLI 的认证与定位变量
+（`ANTHROPIC_*` 的凭据 / 路由项、`OPENAI_API_KEY` / `OPENAI_BASE_URL` / `CODEX_HOME`、`ORCH_*_CLI`；
+逐项理由见 `scripts/orchestrator/backends/spawn-support.mjs`）。清单之外一律不下传——`SSH_AUTH_SOCK`、
+`GPG_*`、`GITHUB_TOKEN`、`NPM_TOKEN`、`DOCKER_*`、`KUBECONFIG`、各档位 token 的原始变量名都不在其中。
+
+宿主项目自己的工具链若需要别的变量（私服 token、SDK 定位、强制签名用的 `GPG_*`……），写进
+`workflow.json` 的 `worker.envPassthrough`（精确名或 `PREFIX_*`）：**放行 = 把该凭据交给自治 worker**。
+同时每个子进程环境都带 `<envPrefix>_AUTONOMOUS_SESSION=1`，hook 据此判定自治会话。
+
 ## 5. 移植到新项目
 
 ```bash

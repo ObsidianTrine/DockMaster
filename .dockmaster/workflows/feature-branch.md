@@ -54,8 +54,9 @@ node .dockmaster/project/gate/test-gate.mjs    # 引擎自测 + host 自检（�
 node .dockmaster/scripts/feature-branch.mjs finish <task-id>
 ```
 
-**禁止手工 `git merge`**：policy 会拦截（绕过 rebase/testCmd/`.finish.lock`/清理）；确需例外用
-`AGENTS_ALLOW_MANUAL_MERGE=1` 前缀单条执行并说明理由。
+**禁止手工 `git merge`**：policy 会拦截（绕过 rebase/testCmd/`.finish.lock`/清理）；确需例外由人在环里用
+`<envPrefix>_ALLOW_MANUAL_MERGE=1` 前缀单条执行并说明理由（名字随 workflow.json 的 `envPrefix`，缺省即
+`AGENTS_ALLOW_MANUAL_MERGE`；编排器派发的自治会话里逃生口一律无效）。
 
 **headless worker 会话不跑 start / finish**：编排器拉起的自治会话里，policy 直接拒绝
 `feature-branch.mjs` 的 `start` / `finish` / `queue` / `train` / `backport` 与 `orchestrator.mjs` 的任何
@@ -158,7 +159,7 @@ node .dockmaster/scripts/feature-branch.mjs backport <task-id>             # 实
 ## 约束与例外
 
 - 主目录（基准分支检出）只做只读浏览和合并落点，不直接改代码文件；合并目标分支（本仓 `develop`）上的非源代码文档可直改，其余受保护分支（含发布侧 `main`）连文档也只接受合入。
-- 确实需要直接改基准分支的罕见情况（如本工作流自身的配置文件），设环境变量 `AGENTS_ALLOW_BASE_EDIT=1` 后 hook 放行——必须能向用户说明理由。
+- 确实需要直接改基准分支的罕见情况（如本工作流自身的配置文件），设环境变量 `<envPrefix>_ALLOW_BASE_EDIT=1`（随 workflow.json 的 `envPrefix`，缺省即 `AGENTS_ALLOW_BASE_EDIT`）后 hook 放行——必须能向用户说明理由。编排器派发的自治会话（worker / reviewer）里逃生口不生效：worker 不得自我授权，做不了的事按契约块自报 stuck。
 - 派发并行任务时，尽量按文件归属划分任务（如一个 agent 只动某几个模块目录），从源头减少 rebase 冲突。
 
 ## 分支卫生规则（2026-10-02 起，hook 强制）

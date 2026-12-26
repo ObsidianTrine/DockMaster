@@ -45,6 +45,7 @@
 | 键 | 类型 | 本仓取值 | 语义 |
 |---|---|---|---|
 | `worker.{backend,model}` | string | claude-headless / 未配置（引擎默认模型） | 执行船引擎与模型 |
+| `worker.envPassthrough` | string[] | `[]` | worker 子进程额外下传的环境变量（精确名或 `PREFIX_*`）。worker 环境是白名单构造，清单外的变量（`SSH_AUTH_SOCK`、云凭据、各档位 token 的原始变量名……）一律不下传；**放行 = 把该凭据交给自治 worker**。控制面变量（审批 token / webhook / 管理 token / 调度锁豁免）有第二道闸，列进来也放不出 |
 | `review.{backend,model}` | string | claude-headless / 未配置（引擎默认模型） | 审查船（未配时缺省自动异构互审防同底座共因盲区） |
 | `scan.{smartFilter,smartModel}` | bool,string | 未配置（缺省 true / 引擎默认模型） | 巡检提案语义过滤（LLM 去噪） |
 | `research.{model,snapshotMax,maxDims,arbitration}` | — | 未配置（缺省 16 / 4 / 开） | 调研船模型、引用快照上限、多维调研维度上限、联网仲裁轮开关 |

@@ -239,8 +239,8 @@ const FINISH_LOCK_PROGRESS_MS = 30_000;
 // 关键动作前仍复查归属（owned）：被接管就作废重来、不碰别人的现场与基准分支。
 function createWorktreeLock(file, texts) {
   const mutex = createMutex(file);
-  // 等锁循环写成生成器：同步入口按 yield 的毫秒数睡（sleepSyncMs）；异步入口 await 同样的毫秒并让出
-  // 事件循环——本进程持有的别的锁、后台收尾都照常走
+  // 等锁循环写成生成器：异步入口 await 每轮的毫秒数并让出事件循环——本进程持有的别的锁、
+  // 后台收尾都照常走
   function* acquireSteps(owner) {
     const capSeconds = Math.round(lockWaitCapMs() / 1000);
     let waitStartMs = null;
@@ -269,16 +269,7 @@ function createWorktreeLock(file, texts) {
   }
   return {
     file,
-    /** 同步等锁：等待期间主线程冻结（短暂持锁、不持别的锁的场景用）。 */
-    acquire: (owner) => {
-      const steps = acquireSteps(owner);
-      for (;;) {
-        const { value, done } = steps.next();
-        if (done) return value;
-        sleepSyncMs(value);
-      }
-    },
-    /** 异步等锁：等待期间让出事件循环（持着别的锁等它时用——比如拿着现场锁等整合锁）。 */
+    /** 异步等锁：等待期间让出事件循环（调用方都在 async 流程里；持着别的锁等它时尤其重要）。 */
     acquireAsync: async (owner) => {
       const steps = acquireSteps(owner);
       for (;;) {
@@ -849,8 +840,9 @@ function readCollisionMarker(markerPath) {
   return data;
 }
 
-// 持锁期间每次让出事件循环 / 同步长阻塞之后、继续动基准分支之前复查：锁仍是自己的，否则 die。
-// 醒来时锁已易主 = 另一个 finish 正在自己的 rebase/merge，本进程再往下走就是双 finish 同撞 git。
+// 持锁期间的关键动作（rebase / 验证 / 逐张回放）之前复查：锁仍是自己的，否则 die。
+// 心跳在工作线程续租，被接管只剩持有者真死 / 真卡死——此刻锁已易主 = 接管者正在自己的
+// rebase/merge，本进程再往下走就是双 finish 同撞 git。
 /** rerun：接管者完成后该怎么重跑（feature-branch.mjs 之后的子命令与参数）。 */
 function dieUnlessFinishLockOwned(stage, rerun) {
   if (finishLock.owned()) return; // 盘上锁文件仍是自己的（原语同时带丢锁状态）
@@ -1187,8 +1179,8 @@ async function integrateTask(taskId, { skipTest = false, gateHead = null, abortO
           }
           console.log(`rerere 已按既往解法自动解决 ${conflicted} 个冲突文件，rebase 续跑完成。`);
         }
-        // 锁内模式：同步 rebase 期间心跳同样停更（通常秒级，但卡顿超陈锁阈值就会被接管）——
-        // 继续跑门禁/合并前先复查锁归属
+        // 锁内模式：心跳在工作线程续租（rebase 期间照常），此处复查属真实接管的围栏（持有者真死了）——
+        // 继续跑门禁/合并前先确认锁还是自己的
         if (inLock) dieUnlessFinishLockOwned('git rebase', `finish ${taskId}`);
         // rebase 会丢弃已在上游的提交：复查零提交
         if (commitsAhead() === 0) die(zeroCommitMessage(taskId, branch, base, wtPath));
@@ -1619,8 +1611,8 @@ function replayMergeIntoBase(c, base, landedCount) {
  * （与基准/前序候选冲突被隔离）、{ status: 'gone' }（分支已不在）。每个候选必有结果。
  * 锁纪律（两把锁，见 createWorktreeLock 头注）：
  *   · 批验现场锁罩「建现场 → 验证 → 回放」全程——现场是固定路径，验证又在整合锁之外进行；
- *     拿着它期间凡是同步的长动作（撤 / 建现场、建链、等整合锁）都会让它的心跳停更，过了陈锁
- *     阈值就会被别的批接管——每段长动作之后都要复查归属，不归自己就不碰现场；
+ *     心跳在工作线程续租（同步长动作不再让它停更），被接管只剩持有者真死一种可能——但每段
+ *     长动作之后仍复查归属（围栏），不归自己就不碰现场；
  *   · 整合锁只罩「复查 → 回放合并」（秒级）：逐张回退在放锁之后才跑（逐张整合自己要拿这把
  *     锁，持着批锁去调它会和自己的锁对撞），worktree 清理也挪到放锁之后（删目录可能很慢）。
  */
@@ -1722,7 +1714,7 @@ async function integrateBatch(candidates, { base, gateHeads = new Map(), batchId
           chainTree: gitInDir(QUEUE_WORKTREE, ['rev-parse', 'HEAD^{tree}']).trim(),
         });
       }
-      // 撤 / 建现场与建链是同步的（现场锁心跳停更）：建完先确认现场锁还在自己手里，
+      // 撤 / 建现场与建链是同步的长动作：建完确认现场锁还在自己手里（持有者真死才会易主），
       // 丢了就不在这个（已归别人的）现场里跑验证
       if (!batchLock.owned()) {
         console.log('  建批验现场期间批验现场锁被接管——本批作废，重新排队。');
@@ -1738,8 +1730,8 @@ async function integrateBatch(candidates, { base, gateHeads = new Map(), batchId
         return results;
       }
       const lock = await acquireFinishLock(batchId);
-      // 等整合锁是同步等待（事件循环冻结、现场锁心跳停更）：等得超过陈锁阈值，现场锁会被别的批
-      // 接管、现场归它用——本批的验证结果作废，且在重新拿到现场锁之前不得再动现场
+      // 等整合锁期间让出事件循环（异步等锁）：现场锁心跳照常；此处复查属真实接管的围栏
+      // （持有者死了才会易主）——现场归它用，本批的验证结果作废，且在重新拿到现场锁之前不得再动现场
       const lostScratch = !batchLock.owned();
       let landed = false;
       try {

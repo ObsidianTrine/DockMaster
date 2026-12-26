@@ -46,7 +46,7 @@ import { parseBriefBlock, validateBriefBody, extractCitations, extractDatedCitat
 import { readGoals } from './orchestrator/goals.mjs';
 import { collectStatsSummary, buildFleetFeedback, extractGoalsThemes } from './orchestrator/stats.mjs';
 import { canAutoSubmit, AUTO_SUBMIT_GATE } from './orchestrator/autopilot.mjs';
-import { gateNpmTest, gateTscBuild, gateLint, gateTypecheck, gatePortScan, gateNativeScan, gateScopePurity, gateCliEntry, gateUiCheck, changedFiles, runArgvTreeSafe, runCmd, GateError } from './orchestrator/gates.mjs';
+import { gateNpmTest, gateTscBuild, gateLint, gateTypecheck, gatePortScan, gateNativeScan, gateScopePurity, gateCliEntry, gateUiCheck, changedFiles, runArgvTreeSafe, runCmd, GateError, autoMergeEligible } from './orchestrator/gates.mjs';
 import { getBackend, resolveBackendName, resolveReviewBackendName, writeWorkerSettings, claudeAvailable } from './orchestrator/backends/claude-headless.mjs';
 import { zcodeAvailable } from './orchestrator/backends/zcode-headless.mjs';
 import { codexAvailable } from './orchestrator/backends/codex-headless.mjs';
@@ -1821,12 +1821,9 @@ export async function cmdRun(repoRoot, taskId, opts) {
       // 自动合并前提（缺一不可）：无降级标记、任务卡显式声明允许自动（gate=L0/L1；L3=全人工永不自动）、
       // 实际改动分级可自动（L0/L1）且不超声明上限、无范围越界（scope_purity 有 outside
       // 一律回人工——范围失控不该静默合并）。fastlane 不参与判定：它只省审查，不降闸门。
-      const autoEligible =
-        !degraded &&
-        ['L0', 'L1'].includes(meta.gate) &&
-        ['L0', 'L1'].includes(classification.level) &&
-        rankOf(classification.level) <= rankOf(meta.gate) &&
-        purity.outside.length === 0;
+      // 判定收敛为共用函数（B3 分级闸）：autoapprove 超时委托用同一份 autoMergeEligible，
+      // 不变量「sweep 永不合入 cmdRun 不会自动合入的卡」由同一实现保证。
+      const autoEligible = autoMergeEligible({ degraded, meta, classification, purity });
       const gateFrom = fastlaneWanted ? 'running' : 'reviewing'; // fastlane 跳过 reviewing 状态：卡仍在 running/
       if (autoEligible) {
         appendEvent(qdir, 'auto_merge', { level: classification.level, gate: meta.gate, debugIter, reviewIter });

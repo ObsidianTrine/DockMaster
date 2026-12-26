@@ -346,3 +346,20 @@ export function gateCliEntry(cwd, baseBranch = 'develop', corePaths = []) {
   const changed = changedFiles(cwd, baseBranch);
   return (corePaths ?? []).filter((p) => changed.some((f) => isPathUnder(f, p)));
 }
+
+/**
+ * 自动合并资格判定（B3 分级闸）：cmdRun 合并闸门与 autoapprove 超时委托 sweep 共用**同一个**
+ * 函数——不变量「autoapprove 永不合入任何 cmdRun 不会自动合入的卡」。缺一不可：
+ * 无 drift 降级、卡面 gate=L0/L1、实际改动分级可自动（L0/L1）且不超声明上限、无范围越界。
+ * classification / purity 传 null/缺记录（sweep 侧事件账无据可查）一律 false——fail-closed，
+ * 调用方按「缺记录不动作」处置；本函数只判资格，不解释原因。
+ */
+export function autoMergeEligible({ degraded, meta, classification, purity } = {}) {
+  if (degraded) return false;
+  if (!meta || !['L0', 'L1'].includes(meta.gate)) return false;
+  if (!classification || !['L0', 'L1'].includes(classification.level)) return false;
+  const rankOf = (l) => ['L0', 'L1', 'L2', 'L3'].indexOf(l);
+  if (rankOf(classification.level) > rankOf(meta.gate)) return false;
+  if (!purity || !Array.isArray(purity.outside) || purity.outside.length > 0) return false;
+  return true;
+}

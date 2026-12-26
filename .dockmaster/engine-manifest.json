@@ -68,6 +68,7 @@
       ".dockmaster/workflow.json",
       ".dockmaster/project/profiles/",
       ".dockmaster/project/metrics.json",
+      ".dockmaster/project/coverage-baseline.json",
       ".dockmaster/project/rules.json"
     ],
     "code": [

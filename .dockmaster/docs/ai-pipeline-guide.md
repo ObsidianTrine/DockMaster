@@ -244,6 +244,7 @@ node .dockmaster/scripts/init.mjs profile [--json]               # 只看命中�
 node .dockmaster/scripts/init.mjs doctor [--json]                # 配置/host/门禁/锁自检（error 退 1）
 node .dockmaster/scripts/init.mjs upgrade --from <引擎源>         # 引擎面替换，项目面不动
 node .dockmaster/scripts/run-tests.mjs                                  # 引擎自测（node:test，零依赖）
+node .dockmaster/scripts/run-tests.mjs --coverage --check               # 跨进程覆盖率棘轮（CI coverage job 阻断）
 ```
 
 已存在的 `workflow.json` 默认**原样保留**，只补缺失键；红线值只能手工改或 `--force` 重建

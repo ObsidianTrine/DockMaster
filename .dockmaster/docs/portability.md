@@ -126,6 +126,7 @@ node .dockmaster/scripts/portability-lint.mjs           # 引擎代码项目字�
 node .dockmaster/scripts/host-sync.mjs --check          # 宿主注册漂移
 node .dockmaster/scripts/init.mjs doctor          # 上述 + 配置/分支/layout/lock/gitignore
 node .dockmaster/scripts/run-tests.mjs                  # 引擎自测（node:test，零依赖）
+node .dockmaster/scripts/run-tests.mjs --coverage --check  # 跨进程覆盖率棘轮（降即红；基线 .dockmaster/project/coverage-baseline.json）
 ```
 
 `portability-lint` 的基线在 `.dockmaster/portability-baseline.json`，**双向棘轮**：

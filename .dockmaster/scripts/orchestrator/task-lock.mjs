@@ -8,16 +8,18 @@
 // 锁防"调度器双开"，任务锁防"同任务双驱动"；并行 drain 的不同任务各持各的任务
 // 锁，互不影响。
 //
-// 语义（与 run-lock.mjs / feature-branch 的 .finish.lock 同款哲学）：
+// 实现收敛到 lib/mutex.mjs（与调度器锁、交管台单实例、feature-branch 的 .finish.lock /
+// .batch.lock 同一个原语）。语义：
 //   - 锁文件 .dockmaster/state/.run-<task-id>.lock 记 { pid, task, cmd, acquired_at, beat }
-//   - 判活按心跳 beat（持有进程每 15s 续写）：beat 静默超 60s = 陈锁，自动接管——
-//     崩溃不死锁，无需人工清理。pid 仅作诊断记录：纯 isAlive(pid) 判活会被 pid 复用
-//     骗过（陈锁属主早已退出、pid 被新进程顶掉 = 假活锁，后来者永远拿不到锁，还会
-//     把无辜进程当属主误杀；与 feature-branch finish 锁 2026-10-30 实证同型，故取同款
-//     心跳方案）。无 beat 字段的锁视为陈锁，直接接管。
-//   - 释放只删自己持有的锁；进程退出（含 die/process.exit、SIGKILL 之外的一切
-//     正常退出路径）经 exit handler 兜底；SIGKILL/断电残留的陈锁由下次进入接管
+//   - 判活按心跳 beat（15s 一拍，工作线程续租——主线程被 spawnSync 冻住也照常）：
+//     beat 静默超 60s = 陈锁，自动接管——崩溃不死锁，无需人工清理。pid 仅作诊断记录：
+//     纯 isAlive(pid) 判活会被 pid 复用骗过（陈锁属主早已退出、pid 被新进程顶掉 = 假活
+//     锁，后来者永远拿不到锁，还会把无辜进程当属主误杀）。无 beat 字段的锁视为陈锁。
+//   - 释放只删自己持有的锁；进程退出（含 die/process.exit）由原语的 exit handler 兜底，
+//     SIGKILL/断电残留的陈锁由下次进入接管
 //   - 闭环正常落位（merged/awaiting-human/blocked/failed）由 cmdRun finally 显式释放
+//   - 丢锁可感知：锁被别人接管后，持有者的下一次心跳即置 lost 并触发 onLost；
+//     驱动方在关键动作前查 taskLockLost()（围栏）——丢锁者必须停止驱动
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,18 +27,15 @@ import { taskLockFile as stateTaskLockFile } from './paths.mjs';
 
 import { invalidateSeqCache, logDir } from './events.mjs';
 import { TASK_ID_RE } from './queue.mjs';
-import { readLockJson, writeLockAtomic } from './lockio.mjs';
+import { createMutex, mutexLooksLive, readMutex } from '../lib/mutex.mjs';
 
-/** 持有期间心跳间隔 / 心跳静默判陈阈值（连续 ~3 个心跳未续；与 finish 锁同数值）。 */
+/** 持有期间心跳间隔 / 心跳静默判陈阈值（连续 ~3 个心跳未续）。 */
 export const TASK_LOCK_BEAT_MS = 15_000;
 export const TASK_LOCK_STALE_MS = 60_000;
-/**
- * 锁判活（acquire 与 follow/abandon 守卫共用）：beat 新鲜 = 活；无 beat 字段或损坏锁
- * = 陈锁，可接管。
- */
+
+/** 锁判活（等待方与旁观方共用）：beat 新鲜 = 活；无 beat 字段或损坏锁 = 陈锁。 */
 export function taskLockLooksLive(info) {
-  if (!info || !Number.isInteger(info.pid)) return false;
-  return Number.isFinite(info.beat) && Date.now() - info.beat < TASK_LOCK_STALE_MS;
+  return mutexLooksLive(info, TASK_LOCK_STALE_MS);
 }
 
 export function taskLockPath(repoRoot, taskId) {
@@ -47,51 +46,88 @@ export function taskLockPath(repoRoot, taskId) {
   return stateTaskLockFile(repoRoot, taskId);
 }
 
-// 读锁：坏 JSON（写窗口撞上的半个 JSON）短退避重读一次再定——直接按损坏判陈锁会
-// 在毫秒级窗口里误接管活锁 → 同任务双驱动（lockio.mjs 双保险，写侧已原子化仍保留）。
-function readLock(p) {
-  return readLockJson(p);
-}
-
 /** 读任务锁（abandon 守卫用）：无锁/损坏锁返回 null。 */
 export function readTaskLock(repoRoot, taskId) {
-  return readLock(taskLockPath(repoRoot, taskId));
+  return readMutex(taskLockPath(repoRoot, taskId));
 }
 
-// 心跳定时器（按锁路径）：持有期间每 15s 续写 beat。unref 不拖进程退出——主流程
-// 结束后事件循环若被泄漏句柄钉住，心跳停更，下一位等待者 60s 内即可安全接管。
-const beatTimers = new Map();
+// 本进程持有的任务锁句柄（按锁文件路径）与同进程嵌套闭环的重入深度
+const mutexes = new Map();
+const reentrantDepth = new Map();
 
-function stopBeat(p) {
-  const t = beatTimers.get(p);
-  if (t) {
-    clearInterval(t);
-    beatTimers.delete(p);
+function mutexFor(repoRoot, taskId, p) {
+  let m = mutexes.get(p);
+  if (!m) {
+    m = createMutex(p, {
+      beatMs: TASK_LOCK_BEAT_MS,
+      staleMs: TASK_LOCK_STALE_MS,
+      onTakeover: (prev) => {
+        const why = Number.isFinite(prev?.beat) ? '心跳已静默' : '属主已退出';
+        console.log(`[orchestrator] 接管陈旧任务锁（task=${taskId}，pid=${prev?.pid ?? '?'} ${why}）`);
+        // 接管者的下一次 appendEvent 重新从盘上对齐 seq——防同任务跨进程双写 seq 冲突（events.mjs 缓存配套）
+        invalidateSeqCache(logDir(repoRoot, taskId));
+      },
+    });
+    mutexes.set(p, m);
+  }
+  return m;
+}
+
+/** 心跳单拍（导出供测试直驱）：给本进程持有的这把锁立刻续一拍，返回是否仍在持有。 */
+export function taskLockBeatOnce(p) {
+  return mutexes.get(p)?.beat() ?? false;
+}
+
+/**
+ * 围栏查询：本进程曾持有这把任务锁、但已被别人接管（心跳已确认）——调用方见到 true 必须停止驱动。
+ * 还没感知到的瞬间以 owned 为准：本进程此刻确实持有（以盘上锁文件为准）。
+ */
+export function taskLockLost(repoRoot, taskId) {
+  try {
+    return mutexes.get(taskLockPath(repoRoot, taskId))?.isLost() === true;
+  } catch {
+    return false;
+  }
+}
+
+export function taskLockOwned(repoRoot, taskId) {
+  try {
+    return mutexes.get(taskLockPath(repoRoot, taskId))?.owned() === true;
+  } catch {
+    return false;
   }
 }
 
 /**
- * 心跳单拍（startBeat 的 interval 体，导出供测试直驱）：续写 beat 用 tmp+rename 原子
- * 落盘——原地截断重写会让并发读方在毫秒级窗口读到半个 JSON、误判陈锁接管 → 双驱动。
- * 写失败（win 目标被占 EPERM/EBUSY 等）静默丢拍：锁文件仍是上一拍完整 JSON，
- * 下个 tick 重试，不得让属主因此崩。
+ * 抢任务锁。返回 { held: true } 或 { held: false, owner, unremovable? }——
+ * 调用方按 held 分流：false 即 die（带 owner pid 的可操作提示）。
+ * opts.onLost(reason)：锁被别人接管后的回调（围栏）；此后 taskLockLost() 为真。
+ * 本进程已持同把锁 → 重入豁免（held:true，深度计数保护锁文件生命周期）——按本进程内存里的
+ * 持有状态判，不读盘上的 pid（陈锁属主恰好是复用到的同号 pid 时，读盘会把别人的死锁当成重入）。
  */
-export function taskLockBeatOnce(p) {
-  try {
-    const info = readLock(p);
-    if (info?.pid !== process.pid) {
-      stopBeat(p); // 锁已易主（防御，理论不可达）
-      return;
-    }
-    writeLockAtomic(p, JSON.stringify({ ...info, beat: Date.now() }));
-  } catch { /* 下一个 tick 重试 */ }
-}
-
-function startBeat(p) {
-  if (beatTimers.has(p)) return; // 重入：外层已在跳
-  const t = setInterval(() => taskLockBeatOnce(p), TASK_LOCK_BEAT_MS);
-  t.unref();
-  beatTimers.set(p, t);
+export function acquireTaskLock(repoRoot, taskId, name = 'run', { onLost = null } = {}) {
+  const p = taskLockPath(repoRoot, taskId);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const m = mutexFor(repoRoot, taskId, p);
+  // 重入深度表（按锁文件路径）：同进程嵌套 acquire/release 的配对计数。
+  // 场景：交互闸门 [b] 打回重试（humanGateInteractive → doRetry）在外层 cmdRun 仍持锁时
+  // 再调 cmdRun——同一驱动者嵌套闭环，不是「双开」。此前无豁免：acquire 见到自己的 pid
+  // 也按「他人持有」die 自指报错，卡滞留 running/、临时目录泄漏。
+  if (m.isHeld()) {
+    reentrantDepth.set(p, (reentrantDepth.get(p) ?? 0) + 1);
+    return { held: true, reentrant: true };
+  }
+  if (onLost) m.onLost(onLost);
+  const r = m.acquire({ info: { task: taskId, cmd: name, acquired_at: new Date().toISOString() } });
+  if (r.held) {
+    reentrantDepth.set(p, 1);
+    return { held: true };
+  }
+  return {
+    held: false,
+    owner: r.owner ?? { pid: null, task: taskId, cmd: name },
+    ...(r.unremovable ? { unremovable: true } : {}),
+  };
 }
 
 export function releaseTaskLock(repoRoot, taskId) {
@@ -103,74 +139,6 @@ export function releaseTaskLock(repoRoot, taskId) {
     return;
   }
   reentrantDepth.delete(p);
-  stopBeat(p); // 最外层释放：心跳一并停（unref 定时器不删也会随进程退出消亡，显式删防泄漏）
-  const cur = readTaskLock(repoRoot, taskId);
-  // 只释放自己持有的锁（陈锁已被别人接管时不误删）
-  if (cur?.pid === process.pid) fs.rmSync(p, { force: true });
-}
-
-// 重入深度表（按锁文件路径）：同进程嵌套 acquire/release 的配对计数。
-// 场景：交互闸门 [b] 打回重试（humanGateInteractive → doRetry）在外层 cmdRun 仍持锁时
-// 再调 cmdRun——同一驱动者嵌套闭环，不是「双开」。此前无豁免：acquire 见到自己的 pid
-// 也按「他人持有」die 自指报错，卡滞留 running/、临时目录泄漏。
-const reentrantDepth = new Map();
-// exit handler 每路径只注册一次：重复注册只是无害累积，没必要堆
-const exitHooked = new Set();
-
-/**
- * 抢任务锁。返回 { held: true } 或 { held: false, owner, unremovable? }——
- * 调用方按 held 分流：false 即 die（带 owner pid 的可操作提示）。
- * 本进程已持同把锁 → 重入豁免（held:true，深度计数保护锁文件生命周期）。
- * 陈锁（属主已死，或心跳静默——含 pid 被复用的假活锁）最多重试接管 2 次（与
- * feature-branch 的 finish 锁同款防抖）；删不掉返回 unremovable 让调用方提示
- * 手动清理，不死循环。
- */
-export function acquireTaskLock(repoRoot, taskId, name = 'run') {
-  const p = taskLockPath(repoRoot, taskId);
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  const self = readLock(p);
-  if (self && Number.isInteger(self.pid) && self.pid === process.pid) {
-    reentrantDepth.set(p, (reentrantDepth.get(p) ?? 0) + 1);
-    return { held: true };
-  }
-  for (let takeovers = 0; ; takeovers++) {
-    try {
-      fs.writeFileSync(p, JSON.stringify({ pid: process.pid, task: taskId, cmd: name, acquired_at: new Date().toISOString(), beat: Date.now() }, null, 2), { flag: 'wx' });
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      const cur = readLock(p);
-      if (cur && Number.isInteger(cur.pid) && cur.pid === process.pid) {
-        // wx 竞态窗口里的自锁（本进程刚 release 又立刻重抢）：同重入豁免
-        reentrantDepth.set(p, (reentrantDepth.get(p) ?? 0) + 1);
-        return { held: true };
-      }
-      if (taskLockLooksLive(cur)) {
-        return { held: false, owner: cur };
-      }
-      if (takeovers >= 2) return { held: false, owner: cur ?? { pid: null, task: taskId }, unremovable: true };
-      let tookOver = false;
-      try { fs.rmSync(p, { force: true }); tookOver = true; } catch { /* 下一轮重查 */ }
-      if (tookOver) {
-        const why = cur && Number.isFinite(cur.beat) ? '心跳已静默' : '属主已退出';
-        console.log(`[orchestrator] 接管陈旧任务锁（task=${taskId}，pid=${cur?.pid ?? '?'} ${why}）`);
-        // 接管者的下一次 appendEvent 重新从盘上对齐 seq——防同任务跨进程双写 seq 冲突（events.mjs 缓存配套）
-        invalidateSeqCache(logDir(repoRoot, taskId));
-      }
-      continue;
-    }
-    startBeat(p);
-    if (!exitHooked.has(p)) {
-      exitHooked.add(p);
-      // 只删自己持有的锁：进程释放锁后到退出的毫秒窗口里锁可能已被他人接管，
-      // 无属主校验的 rmSync 会误删对方的活锁、放行第三者同任务双驱动
-      process.on('exit', () => {
-        try {
-          const cur = readLock(p);
-          if (cur?.pid === process.pid) fs.rmSync(p, { force: true });
-        } catch { /* best effort */ }
-      });
-    }
-    reentrantDepth.set(p, (reentrantDepth.get(p) ?? 0) + 1);
-    return { held: true };
-  }
+  // 只释放自己持有的锁（已被接管时不动接管者的锁）；没持有过则是空操作
+  mutexes.get(p)?.release();
 }

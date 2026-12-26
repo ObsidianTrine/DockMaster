@@ -251,18 +251,26 @@ function retireThreadIfIdle() {
 // 本进程当前持有的锁：进程退出时统一释放（die / process.exit 不跑 finally）
 const heldMutexes = new Set();
 
-process.on('exit', () => {
-  for (const m of [...heldMutexes]) {
+// 兜底钩子在首次成功持锁时才注册，而不是模块加载时：各模块在加载期注册的退出钩子（如
+// feature-branch 收尾时要先问 owned() 再撤批验现场）必须先于这里跑完，这里只兜「到最后还没放」的锁。
+let exitHooked = false;
+
+function ensureExitHook() {
+  if (exitHooked) return;
+  exitHooked = true;
+  process.on('exit', () => {
+    for (const m of [...heldMutexes]) {
+      try {
+        m.release();
+      } catch { /* best effort */ }
+    }
+    const w = heartbeatWorker;
+    heartbeatWorker = null; // 先摘引用：terminate 触发的 exit(非 0) 不得被当成线程故障
     try {
-      m.release();
+      w?.terminate();
     } catch { /* best effort */ }
-  }
-  const w = heartbeatWorker;
-  heartbeatWorker = null; // 先摘引用：terminate 触发的 exit(非 0) 不得被当成线程故障
-  try {
-    w?.terminate();
-  } catch { /* best effort */ }
-});
+  });
+}
 
 /** 清掉陈锁认领的残片：只有认领者 rename 成功后、删除之前崩掉才会留下，不影响正确性，顺手扫掉。 */
 function sweepClaims(file, staleMs) {
@@ -486,7 +494,7 @@ export function createMutex(file, {
         }
         // 接管回调只在确认持有之后触发：认领了陈锁不等于拿到了锁（窗口里可能被别人抢先建锁）
         if (tookOver) onTakeover?.(claimedPrev);
-        return { held: true, tookOver };
+        return { held: true, tookOver, previous: claimedPrev };
       }
       contended = true;
       const cur = readMutex(file);
@@ -521,6 +529,7 @@ export function createMutex(file, {
       beatFailures = 0;
       gen += 1;
       heldMutexes.add(api);
+      ensureExitHook();
       startHeartbeat();
     }
     return r;
@@ -556,7 +565,8 @@ export function createMutex(file, {
     /**
      * 抢锁（同步；等待期间主线程冻结——本进程别的锁若用 timer 驱动会停心跳，thread 驱动不受影响）。
      * waitMs > 0 时对活锁有界等待（每轮 onPoll({ owner, elapsedMs })），到期返回 { held:false, owner }。
-     * 成功返回 { held:true, tookOver, waitMs }；拿不返回 { held:false, owner, unremovable?, waitMs }。
+     * 成功返回 { held:true, tookOver, previous, waitMs }（previous = 接管时被顶掉的旧属主信息）；
+     * 拿不到返回 { held:false, owner, unremovable?, waitMs }。
      */
     acquire,
     /** 抢锁（异步）：等待期间让出事件循环，本进程持有的其它锁（无论哪种驱动）心跳照走。 */
